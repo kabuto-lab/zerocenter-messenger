@@ -1,0 +1,21 @@
+# 16 KB page-size alignment for Android native libraries.
+#
+# Android 15+ devices with a 16 KB memory page size (e.g. Pixel 9/10, and the
+# `*_16k` emulator system images) require shared objects whose ELF LOAD
+# segments are 16 KB-aligned. NDK r28+ links this way by default; NDK r27 (what
+# we build with) does NOT, so libME55_messenger.so ends up 4 KB-aligned and the
+# OS shows an "Android App Compatibility / LOAD segment not aligned" warning and
+# falls back to a slower page-size-compat mode. The linker flag below aligns the
+# LOAD segments to 16 KB. Scoped to the Android targets only — the desktop
+# (MSVC) build is untouched.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.i686-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
