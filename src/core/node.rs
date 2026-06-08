@@ -239,8 +239,13 @@ impl P2PNode {
     /// at-rest blobs (currently ratchet session state). Obtain it from
     /// [`crate::crypto::keyring::load_or_create_dek`] using the same
     /// profile name as `config.profile`.
-    pub async fn new(config: Config, identity: Identity, dek: [u8; 32]) -> Result<Self> {
-        let message_store = MessageStore::open(&config.data_dir, dek)?;
+    pub async fn new(
+        config: Config,
+        identity: Identity,
+        dek: [u8; 32],
+        dek_source: crate::crypto::keyring::DekSource,
+    ) -> Result<Self> {
+        let message_store = MessageStore::open_with_source(&config.data_dir, dek, dek_source)?;
 
         Ok(Self {
             config,

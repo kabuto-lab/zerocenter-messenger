@@ -53,7 +53,18 @@ impl MessageStore {
     /// Open or create database. `dek` is the 32-byte symmetric key used
     /// to AEAD-encrypt at-rest blobs — obtain it via
     /// [`crate::crypto::keyring::load_or_create_dek`].
+    /// Open with the default (keyring) DEK source. Convenience wrapper used by
+    /// tests and any path that doesn't track DEK provenance.
     pub fn open<P: AsRef<Path>>(data_dir: P, dek: [u8; 32]) -> Result<Self> {
+        Self::open_with_source(data_dir, dek, crate::crypto::keyring::DekSource::Keyring)
+    }
+
+    /// Open, threading the DEK provenance for the F14 (WP-K) fingerprint gate.
+    pub fn open_with_source<P: AsRef<Path>>(
+        data_dir: P,
+        dek: [u8; 32],
+        dek_source: crate::crypto::keyring::DekSource,
+    ) -> Result<Self> {
         let db_path = data_dir.as_ref().join("messages.db");
         
         info!("Opening message store: {:?}", db_path);
@@ -498,6 +509,17 @@ impl MessageStore {
             tx.commit()?;
         }
 
+        // F14 (WP-K): single-row DEK-generation fingerprint. Seeded + checked at
+        // open time by `check_dek_fingerprint` (no user_version bump — idempotent
+        // DDL; the tag is runtime-managed, not backfilled).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS dek_fingerprint (
+                id  INTEGER PRIMARY KEY CHECK (id = 0),
+                tag BLOB NOT NULL
+            )",
+            [],
+        )?;
+
         // Create indexes
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_recipient ON messages(recipient)",
@@ -509,7 +531,89 @@ impl MessageStore {
             [],
         )?;
 
-        Ok(Self { conn, dek })
+        let store = Self { conn, dek };
+        // F14 (WP-K): refuse to open under a wrong DEK generation (rather than
+        // silently failing to decrypt every row and dropping history); seed the
+        // fingerprint on a fresh/legacy DB only after a trial-decrypt proves the
+        // DEK is right.
+        store.check_dek_fingerprint(dek_source)?;
+        Ok(store)
+    }
+
+    /// F14 (WP-K) DEK-generation fingerprint gate. Stores HMAC(dek, domain) once
+    /// and, on every open, refuses to proceed under a DEK that doesn't match —
+    /// instead of silently failing to decrypt every row.
+    fn check_dek_fingerprint(&self, source: crate::crypto::keyring::DekSource) -> Result<()> {
+        use crate::crypto::keyring::DekSource;
+        let fp = dek_fingerprint_tag(&self.dek);
+        let stored: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT tag FROM dek_fingerprint WHERE id = 0", [], |r| r.get(0))
+            .ok();
+        match stored {
+            Some(tag) if tag == fp => Ok(()), // same DEK generation
+            Some(_) => {
+                // Mismatch: a different DEK generation wrote this DB. An
+                // explicitly-ephemeral run may proceed (its data is already
+                // known-disposable); otherwise refuse rather than drop every row.
+                if source == DekSource::Ephemeral {
+                    tracing::warn!(
+                        "at-rest DEK fingerprint mismatch under an EPHEMERAL DEK — proceeding; \
+                         existing at-rest rows will be unreadable"
+                    );
+                    Ok(())
+                } else {
+                    anyhow::bail!(
+                        "at-rest DEK generation mismatch: this database was written under a \
+                         different DEK. Refusing to open (would silently drop all rows). Restore \
+                         the original keyring DEK, or start with a fresh profile."
+                    )
+                }
+            }
+            None => {
+                // No fingerprint yet (fresh DB, or legacy pre-F14). Seed it — but
+                // only after proving the current DEK actually decrypts an existing
+                // blob, so a transiently-unavailable keyring (fresh random DEK)
+                // can't adopt a populated DB and silently drop its history.
+                if self.has_at_rest_rows()? && !self.trial_decrypt_ok() {
+                    anyhow::bail!(
+                        "at-rest DEK does not decrypt this database's existing data and no \
+                         fingerprint is present — refusing to seed a wrong DEK (would drop all \
+                         history). Restore the original keyring DEK."
+                    );
+                }
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO dek_fingerprint (id, tag) VALUES (0, ?1)",
+                    params![fp],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// True iff the DB holds any at-rest-encrypted rows we could trial-decrypt.
+    fn has_at_rest_rows(&self) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM ratchet_sessions) + (SELECT COUNT(*) FROM messages)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// True iff at least one existing at-rest blob decrypts under the current DEK.
+    fn trial_decrypt_ok(&self) -> bool {
+        for sql in [
+            "SELECT state_blob FROM ratchet_sessions LIMIT 1",
+            "SELECT ciphertext FROM messages LIMIT 1",
+        ] {
+            if let Ok(blob) = self.conn.query_row(sql, [], |r| r.get::<_, Vec<u8>>(0)) {
+                if self.decrypt_at_rest(&blob).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Encrypt a blob for at-rest storage. Used for both ratchet session
@@ -1749,6 +1853,18 @@ fn outbox_peer_tag(dek: &[u8; 32], peer_id: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// F14 (WP-K) domain separator for the DEK-generation fingerprint.
+const DEK_FINGERPRINT_DOMAIN: &[u8] = b"ME55-dek-fingerprint-v1";
+
+/// HMAC-SHA256(dek, domain) — a one-way tag that identifies the DEK generation
+/// without storing the DEK. Lets `open` detect a wrong-DEK reopen (F14).
+fn dek_fingerprint_tag(dek: &[u8; 32]) -> Vec<u8> {
+    let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(dek)
+        .expect("HMAC-SHA256 accepts a key of any length");
+    mac.update(DEK_FINGERPRINT_DOMAIN);
+    mac.finalize().into_bytes().to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1932,10 +2048,12 @@ mod tests {
         store_a.save_session(&[3u8; 38], b"payload").unwrap();
         drop(store_a);
 
-        // Reopen with a different DEK — load_session must error.
-        let store_b = MessageStore::open(dir.path(), [2u8; 32]).unwrap();
-        let res = store_b.load_session(&[3u8; 38]);
-        assert!(res.is_err(), "decrypt should fail with wrong DEK, got {:?}", res);
+        // F14 (WP-K): reopening under a DIFFERENT DEK must FAIL CLOSED at open
+        // (fingerprint mismatch) — not silently fail to decrypt and drop rows.
+        assert!(
+            MessageStore::open(dir.path(), [2u8; 32]).is_err(),
+            "wrong-DEK reopen must be rejected by the fingerprint gate"
+        );
     }
 
     fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
@@ -2253,19 +2371,58 @@ mod tests {
 
     #[test]
     fn message_with_wrong_dek_is_skipped_not_errored() {
-        // A row encrypted with DEK_A becomes unreadable to DEK_B; the
-        // get_recent_messages call should still succeed and just skip it,
-        // not bubble an error.
+        // §10 row-level resilience: a single un-decryptable row (e.g. on-disk
+        // corruption) under the CORRECT DEK is skipped, not fatal. (Whole-DB
+        // wrong-DEK is now rejected at open by the F14 fingerprint gate — see
+        // `wrong_dek_fails_to_decrypt`.)
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        store
+            .store_message(&[1u8; 38], &[2u8; 38], b"hello", 60)
+            .unwrap();
+        // Corrupt the ciphertext in place (same DEK → fingerprint still matches).
+        store
+            .conn
+            .execute("UPDATE messages SET ciphertext = X'00010203'", [])
+            .unwrap();
+        let history = store.get_recent_messages(10).unwrap();
+        assert!(history.is_empty(), "corrupted row must be filtered, not error");
+    }
+
+    #[test]
+    fn same_dek_reopen_ok() {
+        // F14: reopening under the SAME DEK matches the fingerprint and succeeds.
         let dir = tempdir().unwrap();
         {
-            let store_a = MessageStore::open(dir.path(), [9u8; 32]).unwrap();
-            store_a
-                .store_message(&[1u8; 38], &[2u8; 38], b"hello", 60)
-                .unwrap();
+            let store = MessageStore::open(dir.path(), [5u8; 32]).unwrap();
+            store.save_session(&[8u8; 38], b"data").unwrap();
         }
-        let store_b = MessageStore::open(dir.path(), [3u8; 32]).unwrap();
-        let history = store_b.get_recent_messages(10).unwrap();
-        assert!(history.is_empty(), "row encrypted with wrong DEK should be filtered");
+        assert!(
+            MessageStore::open(dir.path(), [5u8; 32]).is_ok(),
+            "same-DEK reopen must succeed"
+        );
+    }
+
+    #[test]
+    fn legacy_db_without_fingerprint_rejects_wrong_dek_seed() {
+        // F14 trial-decrypt-before-seed: a populated DB with NO fingerprint (a
+        // pre-F14 legacy DB) must NOT adopt a wrong DEK and drop its history.
+        let dir = tempdir().unwrap();
+        {
+            let store = MessageStore::open(dir.path(), [1u8; 32]).unwrap();
+            store.save_session(&[7u8; 38], b"data").unwrap();
+            store.conn.execute("DELETE FROM dek_fingerprint", []).unwrap(); // simulate pre-F14
+        }
+        // Wrong DEK: trial-decrypt fails → refuse to seed (fail closed).
+        assert!(
+            MessageStore::open(dir.path(), [2u8; 32]).is_err(),
+            "must not seed a wrong-DEK fingerprint on a populated legacy DB"
+        );
+        // Correct DEK: trial-decrypt succeeds → seed + open.
+        assert!(
+            MessageStore::open(dir.path(), [1u8; 32]).is_ok(),
+            "correct DEK on a legacy DB must seed and open"
+        );
     }
 
     // ─────────────────── Phase 5 group-chat storage tests ───────────────────

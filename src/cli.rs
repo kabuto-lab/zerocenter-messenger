@@ -107,6 +107,13 @@ pub struct Cli {
     #[arg(long = "pq-mandatory")]
     pub pq_mandatory: bool,
 
+    /// WP-K (F14): permit starting with an EPHEMERAL DEK when the OS keyring is
+    /// unreachable. Off by default = fail-closed (refuse to start rather than
+    /// silently corrupt at-rest data after restart). Headless/test use only —
+    /// at-rest blobs written under an ephemeral DEK do NOT survive restart.
+    #[arg(long = "allow-ephemeral-dek")]
+    pub allow_ephemeral_dek: bool,
+
     /// Disable mDNS local-network discovery. Skip the 224.0.0.251
     /// multicast leg entirely — peer discovery then comes only from
     /// Kademlia (bootstrap + DHT). Use when testing two instances on

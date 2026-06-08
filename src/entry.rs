@@ -49,10 +49,11 @@ pub async fn run() -> Result<()> {
     let identity = Identity::load_or_create(&profile_dir)?;
     let peer_id = identity.peer_id();
 
-    // Look up (or generate) the at-rest data-encryption key in the OS
-    // keyring. Falls back to an ephemeral DEK with a loud warning if the
-    // keyring is unreachable — see `keyring::load_or_create_dek` docs.
-    let dek = me55_keyring::load_or_create_dek(&cli.profile)?;
+    // Look up (or generate) the at-rest data-encryption key in the OS keyring.
+    // F14 (WP-K): fail-closed — if the keyring is unreachable this returns Err
+    // and startup aborts (no silent ephemeral DEK), unless --allow-ephemeral-dek.
+    let dek_handle = me55_keyring::load_or_create_dek(&cli.profile, cli.allow_ephemeral_dek)?;
+    let dek = dek_handle.dek;
 
     // Parse the optional obfuscation key. Stored on Config for the
     // future transport wrapper; for now it's a no-op on the wire and
@@ -120,7 +121,7 @@ pub async fn run() -> Result<()> {
     };
 
     // Initialize P2P node
-    let mut node = P2PNode::new(config, identity, dek).await?;
+    let mut node = P2PNode::new(config, identity, dek, dek_handle.source).await?;
 
     // GUI push-refresh channel — only wired when the GUI surface runs.
     // CLI path leaves the sender None so `emit_gui` becomes a no-op.
