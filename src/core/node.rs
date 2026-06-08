@@ -1269,6 +1269,60 @@ impl P2PNode {
             .verify_strict(&prekey_signing_bytes(&resp.x25519_public), &sig)
             .map_err(|_| anyhow::anyhow!("prekey signature did not verify"))?;
 
+        // WP-W (F13/F17): if the responder asserted a capability set, verify it
+        // so a stripped/transplanted otpk/pq_prekey fails CLOSED. `suites == 0`
+        // = legacy peer with no assertion (per-field verify only, as before).
+        if resp.suites != 0 {
+            if !capability_consistent(resp.suites, resp.otpk.is_some(), resp.pq_prekey.is_some()) {
+                anyhow::bail!(
+                    "prekey capability mismatch from {} (suites={:#x}, otpk={}, pq={}) — \
+                     stripped or transplanted field",
+                    sender,
+                    resp.suites,
+                    resp.otpk.is_some(),
+                    resp.pq_prekey.is_some()
+                );
+            }
+            let cap_sig = resp
+                .capability_sig
+                .ok_or_else(|| anyhow::anyhow!("capability suites set but no capability_sig"))?;
+            let cap_bytes = crate::core::identity::prekey_capability_signing_bytes(
+                resp.suites,
+                &resp.x25519_public,
+                resp.otpk.as_ref().map(|o| o.id),
+                resp.otpk.as_ref().map(|o| &o.x25519_public),
+                resp.pq_prekey.as_ref().map(|p| p.ek.as_slice()),
+            );
+            verifying
+                .verify_strict(&cap_bytes, &Ed25519Sig::from_bytes(&cap_sig))
+                .map_err(|_| anyhow::anyhow!("prekey capability signature did not verify"))?;
+        }
+
+        // WP-W (F13) TOFU downgrade pin: if we have previously stored a PQ prekey
+        // from this peer, a later response that omits PQ is a downgrade — reject.
+        // (Reuses the existing pq-prekey persistence as the pin; first contact
+        // has no pin so it is allowed.)
+        let prev_pq_seen = self
+            .message_store
+            .as_ref()
+            .map(|s| matches!(s.load_pq_prekey(&sender.to_bytes()), Ok(Some(_))))
+            .unwrap_or(false);
+        if is_pq_downgrade(prev_pq_seen, resp.pq_prekey.is_some()) {
+            anyhow::bail!(
+                "PQ-capable peer {} sent a prekey response without PQ — downgrade rejected",
+                sender
+            );
+        }
+
+        // WP-W (F13/F17) PQ-mandatory cutover: when configured for a uniform PQ
+        // deployment, reject any response with no PQ prekey. This closes the
+        // full-strip-to-legacy gap (a stripped response that mimics a pre-PQ
+        // peer with suites=0) — at the cost of refusing genuinely pre-Phase-2
+        // peers. Off by default; flip on for the cutover.
+        if self.config.pq_mandatory && resp.pq_prekey.is_none() {
+            anyhow::bail!("pq_mandatory: peer {} offers no PQ prekey — rejecting", sender);
+        }
+
         if let Some(ref store) = self.message_store {
             store.save_prekey(&sender.to_bytes(), &resp.x25519_public, &resp.signature)?;
         }
@@ -4226,6 +4280,62 @@ fn skd_gate_decision(
         SkdGate::Accept
     } else {
         SkdGate::Replay
+    }
+}
+
+/// WP-W (F13/F17) prekey-capability consistency check (pure, unit-tested). True
+/// iff the asserted `suites` bitset exactly matches which optional fields are
+/// present: every set bit has its field, and every present field has its bit.
+/// A mismatch means a stripped field (bit set, field gone) or a transplant
+/// (field present, bit unset) — either way the assertion must be rejected.
+fn capability_consistent(suites: u32, has_otpk: bool, has_pq: bool) -> bool {
+    use crate::core::identity::{SUITE_OTPK, SUITE_PQ};
+    (suites & SUITE_OTPK != 0) == has_otpk && (suites & SUITE_PQ != 0) == has_pq
+}
+
+/// WP-W (F13) TOFU downgrade check (pure, unit-tested). True iff this is a PQ
+/// downgrade: we have previously seen this peer offer a PQ prekey but the
+/// current response omits it (a malicious/colluding responder dropping PQ to
+/// weaken harvest-now-decrypt-later protection). First contact (no prior PQ
+/// seen) is never a downgrade.
+fn is_pq_downgrade(prev_pq_seen: bool, resp_has_pq: bool) -> bool {
+    prev_pq_seen && !resp_has_pq
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+    use crate::core::identity::{SUITE_CLASSICAL, SUITE_OTPK, SUITE_PQ};
+
+    #[test]
+    fn matching_suites_and_fields_ok() {
+        assert!(capability_consistent(SUITE_CLASSICAL | SUITE_OTPK | SUITE_PQ, true, true));
+        assert!(capability_consistent(SUITE_CLASSICAL, false, false));
+        assert!(capability_consistent(SUITE_CLASSICAL | SUITE_PQ, false, true));
+    }
+
+    #[test]
+    fn stripped_field_detected() {
+        // Bit set but field gone (the F13 strip) → inconsistent.
+        assert!(!capability_consistent(SUITE_CLASSICAL | SUITE_PQ, false, false));
+        assert!(!capability_consistent(SUITE_CLASSICAL | SUITE_OTPK, false, false));
+    }
+
+    #[test]
+    fn transplanted_field_detected() {
+        // Field present but bit unset (re-add of a stripped field) → inconsistent.
+        assert!(!capability_consistent(SUITE_CLASSICAL, false, true));
+        assert!(!capability_consistent(SUITE_CLASSICAL, true, false));
+    }
+
+    #[test]
+    fn pq_downgrade_pin() {
+        // Previously PQ-capable, now no PQ → downgrade.
+        assert!(is_pq_downgrade(true, false));
+        // First contact (no pin) or still-PQ → not a downgrade.
+        assert!(!is_pq_downgrade(false, false));
+        assert!(!is_pq_downgrade(false, true));
+        assert!(!is_pq_downgrade(true, true));
     }
 }
 

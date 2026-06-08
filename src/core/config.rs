@@ -61,6 +61,13 @@ pub struct Config {
     /// other instantly via 224.0.0.251 multicast and the bootstrap
     /// path would never be exercised.
     pub disable_mdns: bool,
+
+    /// WP-W (F13/F17) PQ-mandatory cutover. When true, the initiator REJECTS a
+    /// prekey response that offers no PQ prekey — closing the full-strip-to-
+    /// legacy downgrade (a stripped response that mimics a pre-PQ peer). Off by
+    /// default for interop with genuinely pre-Phase-2 peers; recommended ON for
+    /// a uniform PQ deployment (no deployed pre-PQ userbase pre-release).
+    pub pq_mandatory: bool,
 }
 
 impl Default for Config {
@@ -77,6 +84,7 @@ impl Default for Config {
             use_default_bootstraps: true,
             deniable_dm: false,
             disable_mdns: false,
+            pq_mandatory: false,
         }
     }
 }

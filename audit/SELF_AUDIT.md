@@ -602,6 +602,17 @@ epoch gate). `cargo test --lib` = 159/159; aarch64-linux-android cross-build gre
 `skd_gate_decision`); a full two-node end-to-end group-replay integration test is a
 follow-up (needs M2+ multi-node harness).
 
+**Remediation status — WP-W (F13/F17) IMPLEMENTED 2026-06-08.** Per `plans/WP-W-SPEC.md`:
+identity capability-signing (`prekey_capability_signing_bytes`/`sign_prekey_capability`);
+`PrekeyResponse.suites`+`capability_sig`; responder signs the offered-suite assertion;
+initiator verify (`capability_consistent` bit↔field + signature) makes a stripped
+`pq_prekey`/`otpk` fail closed; TOFU pin (`is_pq_downgrade`, reusing persisted pq-prekey)
+rejects a cross-session PQ downgrade; `pq_mandatory` config flag (`--pq-mandatory`, default
+OFF) closes the full-strip-to-legacy gap by rejecting no-PQ responses. `cargo test --lib`
+164/164; aarch64 cross green. **Residual:** `/ME55/prekey/2.0.0` protocol-id cutover deferred
+(the `pq_mandatory` app-level reject already fails closed); flipping `pq_mandatory` default to
+ON is the recommended pre-release cutover (one-line, a deployment decision). F13 stays Medium.
+
 ### F20: Group founder takeover via unconditional `CreateGroup` upsert
 **Severity:** Critical · **Quorum:** 3/3 · **WP-G**
 **Location:** `src/core/node.rs:2651-2694` (CreateGroup arm); `src/storage/store.rs:1162-1168` (`group_upsert` `ON CONFLICT DO UPDATE SET founder_pid`).

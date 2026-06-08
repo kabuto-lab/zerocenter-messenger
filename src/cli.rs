@@ -101,6 +101,12 @@ pub struct Cli {
     #[arg(long = "deniable-dm")]
     pub deniable_dm: bool,
 
+    /// WP-W (F13/F17): require post-quantum prekeys. When set, the initiator
+    /// rejects any prekey response that offers no PQ prekey (closes the
+    /// full-strip-to-classical downgrade). Use for uniform PQ deployments.
+    #[arg(long = "pq-mandatory")]
+    pub pq_mandatory: bool,
+
     /// Disable mDNS local-network discovery. Skip the 224.0.0.251
     /// multicast leg entirely — peer discovery then comes only from
     /// Kademlia (bootstrap + DHT). Use when testing two instances on

@@ -48,3 +48,6 @@ dist-friend/
 
 # Local dev-tooling state
 .claude/
+
+# Foreign / non-product documents that landed in the tree (ENTITY.md §1)
+Managing_Public_Money_*.docx
