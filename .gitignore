@@ -89,4 +89,7 @@ emulator-*.png
 # M5 background-receive smoke-test artifacts (do not commit)
 m5-*.png
 m5-*.txt
+# M6 QR PeerId smoke-test artifacts (do not commit)
+m6-*.png
+m6-*.txt
 

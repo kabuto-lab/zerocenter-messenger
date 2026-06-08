@@ -75,6 +75,69 @@
             color: #3fb950;
         }
 
+        /* Row holding the (copyable) PeerId + the Show-QR icon button. */
+        .peer-id-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin-top: 5px;
+        }
+        .peer-id-row .peer-id {
+            margin-top: 0;
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .qr-btn {
+            flex: 0 0 auto;
+            width: 28px;
+            height: 28px;
+            border-radius: 6px;
+            border: 1px solid var(--border-color);
+            background: var(--bg-tertiary);
+            color: var(--accent-primary);
+            cursor: pointer;
+            font-size: 1rem;
+            line-height: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            transition: border-color 0.15s, background 0.15s;
+        }
+        .qr-btn:hover {
+            border-color: var(--accent-primary);
+            background: rgba(0, 240, 255, 0.12);
+        }
+
+        /* QR modal: centered code on a white quiet-zone card so it scans
+           reliably regardless of the dark app theme. */
+        .qr-canvas-wrap {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #ffffff;
+            padding: 16px;
+            border-radius: 12px;
+            margin-bottom: 16px;
+        }
+        .qr-canvas-wrap canvas {
+            display: block;
+            width: 240px;
+            height: 240px;
+            image-rendering: pixelated;
+        }
+        .qr-peerid-text {
+            font-family: monospace;
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            word-break: break-all;
+            text-align: center;
+            margin-bottom: 18px;
+            user-select: text;
+        }
+
         .contacts-list {
             flex: 1;
             overflow-y: auto;
@@ -477,6 +540,13 @@
             }
             .bottom-nav button .nav-icon { font-size: 1.35rem; line-height: 1; }
             .bottom-nav button.active { color: var(--accent-primary); }
+
+            /* On phones the QR card scales to the modal width; cap canvas size
+               so it never overflows the (90% max-width) modal. */
+            .qr-canvas-wrap canvas {
+                width: 200px;
+                height: 200px;
+            }
         }
     </style>
 </head>
@@ -486,7 +556,10 @@
         <div class="sidebar">
             <div class="sidebar-header">
                 <h1>📡 ME55</h1>
-                <div class="peer-id" id="peerId" title="Нажмите, чтобы скопировать ваш полный PeerId">Loading...</div>
+                <div class="peer-id-row">
+                    <div class="peer-id" id="peerId" title="Нажмите, чтобы скопировать ваш полный PeerId">Loading...</div>
+                    <button class="qr-btn" id="qrBtn" title="Показать мой PeerId как QR-код" onclick="showQrModal()">▦</button>
+                </div>
             </div>
             
             <div class="pane" id="contactsPane">
@@ -612,6 +685,26 @@
         </div>
     </div>
 
+    <!-- My PeerId QR Modal (display-only; scanning is OUT OF SCOPE — see TODO
+         in showQrModal()). Renders the full local PeerId so a peer can scan
+         it instead of pasting the 52-char base58 string. -->
+    <div class="modal-overlay" id="qrModal">
+        <div class="modal">
+            <h3>My PeerId</h3>
+            <div class="qr-canvas-wrap">
+                <canvas id="qrCanvas" width="240" height="240"></canvas>
+            </div>
+            <div class="qr-peerid-text" id="qrPeerIdText"></div>
+            <div class="modal-buttons">
+                <button class="modal-btn confirm" onclick="hideQrModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Vendored, offline QR generator (Kazuhiko Arase, MIT). NO CDN — loaded
+         locally from dist/qrcode.js so the offline webview can render the
+         PeerId QR. Exposes the global `qrcode(typeNumber, ecLevel)`. -->
+    <script src="qrcode.js"></script>
     <script>
         const { invoke } = window.__TAURI__.core;
         const { listen } = window.__TAURI__.event;
@@ -622,11 +715,14 @@
         let selectedGroup = null; // { group_id, name, is_founder }
         let contacts = [];
         let groups = [];
+        // Full local PeerId (base58), populated in init(); used by the QR modal.
+        let myPeerId = null;
 
         // Initialize app
         async function init() {
             try {
                 const peerId = await invoke('get_peer_id');
+                myPeerId = peerId;
                 const peerIdEl = document.getElementById('peerId');
                 const shortLabel = `ID: ${peerId.slice(0, 16)}…`;
                 peerIdEl.textContent = shortLabel;
@@ -984,6 +1080,69 @@
                 loadContacts();
             } catch (error) {
                 alert('Error adding contact: ' + error);
+            }
+        }
+
+        // ─── PeerId QR modal (display-only) ───
+        // TODO: scanning a peer's QR (camera access) is OUT OF SCOPE here —
+        // WebView camera access is device/permission-gated and complex. This
+        // only SHOWS the local PeerId so a peer can scan it with any reader.
+        function showQrModal() {
+            if (!myPeerId) {
+                alert('PeerId not loaded yet.');
+                return;
+            }
+            document.getElementById('qrPeerIdText').textContent = myPeerId;
+            document.getElementById('qrModal').classList.add('active');
+            // Render after the modal is laid out so the canvas has its size.
+            renderPeerIdQr(myPeerId);
+        }
+        function hideQrModal() {
+            document.getElementById('qrModal').classList.remove('active');
+        }
+        // Draw `text` as a QR code onto #qrCanvas using the vendored generator.
+        // typeNumber 0 = auto-pick the smallest version that fits; EC level 'M'
+        // gives ~15% recovery, plenty for a clean on-screen render.
+        function renderPeerIdQr(text) {
+            const canvas = document.getElementById('qrCanvas');
+            const ctx = canvas.getContext('2d');
+            try {
+                if (typeof qrcode !== 'function') {
+                    throw new Error('qrcode generator not loaded');
+                }
+                const qr = qrcode(0, 'M');
+                qr.addData(text);
+                qr.make();
+                const count = qr.getModuleCount();
+                const quiet = 4; // standard quiet-zone, in modules
+                const total = count + quiet * 2;
+                // Backing-store resolution: integer module size for crisp edges.
+                const cell = Math.max(2, Math.floor(240 / total));
+                const dim = total * cell;
+                canvas.width = dim;
+                canvas.height = dim;
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, dim, dim);
+                ctx.fillStyle = '#000000';
+                for (let r = 0; r < count; r++) {
+                    for (let c = 0; c < count; c++) {
+                        if (qr.isDark(r, c)) {
+                            ctx.fillRect(
+                                (c + quiet) * cell,
+                                (r + quiet) * cell,
+                                cell, cell
+                            );
+                        }
+                    }
+                }
+            } catch (e) {
+                console.error('QR render failed:', e);
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#b00';
+                ctx.font = '14px sans-serif';
+                ctx.fillText('QR render failed', 20, 120);
             }
         }
 
