@@ -154,9 +154,18 @@ async fn setup_and_run_node(
         crate::crypto::keyring::load_or_create_dek(&profile, &profile_dir, /* allow_ephemeral = */ false)?;
     let dek = dek_handle.dek;
 
+    // M3 demo: dial the maintainer's relay VPS so the phone (behind the
+    // emulator / carrier NAT) is reachable from the desktop over the internet —
+    // exactly the `bats/*-public.bat` desktop setup (`--relay <vps>`). mDNS
+    // can't bridge the emulator's NAT, so the relay is the rendezvous.
+    // Hardcoded for the demo; a production build would make this configurable.
     let config = Config {
         profile: profile.clone(),
         data_dir: profile_dir,
+        relay_addrs: vec![
+            "/ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9"
+                .to_string(),
+        ],
         ..Config::default()
     };
 
