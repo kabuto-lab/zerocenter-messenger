@@ -142,7 +142,7 @@
    - **F33** = accepted v1 limitation (identity key not revocable; documented in SELF_AUDIT). KeyTransition record = future.
    - Remaining-small: F14 GUI error-surface on windowless ME55AGUI.
 - [x] WP-N Network trust — **IMPLEMENTED** (174/174, aarch64 cross green): F29 PEX-eclipse core (peer_cache provenance + outbound-only recent_good + per-/24 cap + trim prefer-outbound + node gating); F35 min_client_version (`client_below_floor` + `--enforce-min-version`); F30 relay amplification bounds (`max_circuit_bytes`/duration/per-peer caps). Seed-rank (manifest>PEX) deferred — moot while MAINTAINER_PUBKEY=0 (WP-N-SPEC §7). Commit pending.
-- [~] WP-R Ratchet/megolm ordering — **design CONVERGED** (`plans/WP-R-SPEC.md`); F15 sound, F16 extended to `deliver_kind_to_member` (all emission sites)
+- [x] WP-R Ratchet/megolm ordering — **IMPLEMENTED** (175/175, aarch64 cross green): F15 `try_skipped` peek-then-remove-on-Ok (+ forged-skipped regression test); F16 `persist_session→bool` + persist-before-send hard-fail at all emission sites (encrypt_and_send_existing, deliver_kind_to_member, megolm group_send, offline try_encrypt_offline). Commit pending.
 - [~] WP-S Storage/mailbox — **design CONVERGED** (`plans/WP-S-SPEC.md`); F36 eviction made mailbox-poll-aware, F24 ACK gets per-drop discriminator
 - [x] WP-D Docs/hygiene — spec `plans/WP-D-SPEC.md` ✅
 

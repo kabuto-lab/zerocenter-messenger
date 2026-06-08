@@ -1657,13 +1657,21 @@ impl P2PNode {
             return;
         };
 
+        // F16 (WP-R): persist the advanced ratchet state BEFORE the ciphertext
+        // leaves the host. On persist failure, do NOT send — a reload would
+        // reuse the (message_key, zero-nonce) pair for a different plaintext.
+        if !self.persist_session(&peer) {
+            warn!("Aborting send to {}: session persist failed (nonce-reuse risk)", peer);
+            return;
+        }
+
         swarm
             .behaviour_mut()
             .request_response
             .send_request(&peer, DirectMessageRequest(wire_bytes));
 
-        // Persist the local plaintext copy (so history shows it) and the
-        // updated session state (so a restart doesn't break the chain).
+        // Local plaintext copy (so history shows it) — not session state, so
+        // fine to write after the send.
         if let Some(ref store) = self.message_store {
             if let Err(e) = store.store_message(
                 &self.identity.peer_id().to_bytes(),
@@ -1674,7 +1682,6 @@ impl P2PNode {
                 warn!("Failed to store local plaintext copy: {}", e);
             }
         }
-        self.persist_session(&peer);
 
         println!("📤 Encrypted message sent to {}", peer);
     }
@@ -1849,8 +1856,9 @@ impl P2PNode {
         // reuse a (message_key, zero-nonce) pair for a different plaintext
         // (the F16 two-time-pad). Mirrors the online path, which persists after
         // every ratchet advance (encrypt_and_send_existing).
-        if wire.is_some() {
-            self.persist_session(&peer);
+        if wire.is_some() && !self.persist_session(&peer) {
+            warn!("offline send: session persist failed for {}, dropping (nonce-reuse risk)", peer);
+            return None;
         }
         wire
     }
@@ -3205,9 +3213,18 @@ impl P2PNode {
 
         // Persist advanced chain state + local plaintext copy.
         if let Some(store) = self.message_store.as_ref() {
-            if let Ok(blob) = my_chain.to_json() {
-                if let Err(e) = store.my_sender_key_save(&group_id, &blob) {
-                    warn!("group_send: my_sender_key_save failed: {}", e);
+            // F16 (WP-R): persist the advanced sender chain BEFORE fan-out. On
+            // failure abort the send — a reload would reuse (message_key, nonce=0).
+            match my_chain.to_json() {
+                Ok(blob) => {
+                    if let Err(e) = store.my_sender_key_save(&group_id, &blob) {
+                        warn!("group_send: my_sender_key_save failed, aborting send: {}", e);
+                        return;
+                    }
+                }
+                Err(e) => {
+                    warn!("group_send: chain serialize failed, aborting send: {}", e);
+                    return;
                 }
             }
             let _ = store.group_message_store(
@@ -3298,11 +3315,16 @@ impl P2PNode {
         else {
             return false;
         };
+        // F16 (WP-R): persist the advanced DR ratchet BEFORE this group-fanout
+        // ciphertext leaves the host; on persist failure, do NOT send.
+        if !self.persist_session(&peer) {
+            warn!("deliver_kind: session persist failed for {}, not sending", peer);
+            return false;
+        }
         swarm
             .behaviour_mut()
             .request_response
             .send_request(&peer, DirectMessageRequest(wire_bytes));
-        self.persist_session(&peer);
         true
     }
 
@@ -4086,16 +4108,26 @@ impl P2PNode {
 
     /// Serialize the current ratchet state for a peer and write it to the
     /// store. Called after every encrypt and decrypt.
-    fn persist_session(&self, peer: &PeerId) {
-        let Some(store) = self.message_store.as_ref() else { return; };
-        let Some(session) = self.sessions.get(peer) else { return; };
+    /// Persist the in-memory session. Returns `true` if it is safe to proceed
+    /// with a send (state durable, or nothing to persist), `false` on an actual
+    /// persist failure. F16 (WP-R): send-critical callers MUST NOT emit a
+    /// ciphertext when this returns `false` — a reload could otherwise reuse a
+    /// (message_key, zero-nonce) pair. Receive-side callers may ignore it.
+    fn persist_session(&self, peer: &PeerId) -> bool {
+        let Some(store) = self.message_store.as_ref() else { return true; };
+        let Some(session) = self.sessions.get(peer) else { return true; };
         match session.to_json() {
-            Ok(json) => {
-                if let Err(e) = store.save_session(&peer.to_bytes(), json.as_bytes()) {
+            Ok(json) => match store.save_session(&peer.to_bytes(), json.as_bytes()) {
+                Ok(()) => true,
+                Err(e) => {
                     warn!("Failed to persist session for {}: {}", peer, e);
+                    false
                 }
+            },
+            Err(e) => {
+                warn!("Failed to serialize session for {}: {}", peer, e);
+                false
             }
-            Err(e) => warn!("Failed to serialize session for {}: {}", peer, e),
         }
     }
 

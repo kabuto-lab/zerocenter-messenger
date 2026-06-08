@@ -642,6 +642,18 @@ ON is the recommended pre-release cutover (one-line, a deployment decision). F13
   accepted; amplification bounded.
 - `cargo test --lib` 174/174; aarch64 cross green.
 
+**Remediation status — WP-R (F15/F16) 2026-06-08** (`plans/WP-R-SPEC.md`):
+- **F15 — FIXED:** `ratchet::try_skipped` now decrypts against a borrowed reference and removes the
+  cached one-shot key ONLY on AEAD success (peek → decrypt → remove-on-Ok). A forged/garbage
+  ciphertext at a skipped `(dh, n)` no longer evicts the legitimate key (regression test
+  `forged_skipped_message_does_not_evict_cached_key`).
+- **F16 — FIXED:** `persist_session` now returns `bool`; every send-critical emission site persists
+  the advanced ratchet state BEFORE the ciphertext leaves the host and ABORTS on persist failure —
+  `encrypt_and_send_existing`, `deliver_kind_to_member` (the per-member group fan-out, the site the
+  WP-R verify flagged), megolm `group_send` (sender-chain save before fan-out), and the offline
+  `try_encrypt_offline` path. A reload can no longer reuse a `(message_key, zero-nonce)` pair.
+  Receive-side `persist_session` calls remain advisory. `cargo test --lib` 175/175; aarch64 cross green.
+
 ### F20: Group founder takeover via unconditional `CreateGroup` upsert
 **Severity:** Critical · **Quorum:** 3/3 · **WP-G**
 **Location:** `src/core/node.rs:2651-2694` (CreateGroup arm); `src/storage/store.rs:1162-1168` (`group_upsert` `ON CONFLICT DO UPDATE SET founder_pid`).

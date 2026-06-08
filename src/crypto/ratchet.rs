@@ -320,9 +320,14 @@ impl RatchetState {
             .skipped
             .iter()
             .position(|s| s.dh_pub == msg.header.dh && s.n == msg.header.n)?;
-        // `remove` returns Option; we just confirmed `pos` is valid.
-        let entry = self.skipped.remove(pos).expect("position is valid");
-        aead_decrypt(&entry.mk, &msg.ciphertext, ad, &msg.header).ok()
+        // F15 (WP-R): decrypt against a BORROWED reference first; only remove the
+        // cached one-shot key on AEAD success. A forged/garbage ciphertext with a
+        // matching (dh, n) must NOT evict the legitimate key (a deniable-mode /
+        // sealed-path single-message DoS) — it fails and leaves the cache intact
+        // so the genuine message can still be decrypted later.
+        let pt = aead_decrypt(&self.skipped[pos].mk, &msg.ciphertext, ad, &msg.header).ok()?;
+        self.skipped.remove(pos);
+        Some(pt)
     }
 
     /// Advance the current receiving chain to `until` (exclusive),
@@ -627,6 +632,23 @@ mod tests {
         assert_eq!(bob.decrypt(&c2, AD).unwrap(), b"2"); // recovered from cache
         assert_eq!(bob.decrypt(&c5, AD).unwrap(), b"5"); // 4 skipped + cached
         assert_eq!(bob.decrypt(&c4, AD).unwrap(), b"4");
+    }
+
+    #[test]
+    fn forged_skipped_message_does_not_evict_cached_key() {
+        // F15 (WP-R): a forged ciphertext at a skipped index must NOT consume or
+        // evict the cached one-shot key — the genuine message must still decrypt.
+        let (mut alice, mut bob) = pair();
+        let c1 = alice.encrypt(b"one", AD).unwrap();
+        let c2 = alice.encrypt(b"two", AD).unwrap();
+        // Bob gets c2 first → c1's key is skipped + cached.
+        assert_eq!(bob.decrypt(&c2, AD).unwrap(), b"two");
+        // Forge a garbage ciphertext at c1's (dh, n).
+        let mut forged = c1.clone();
+        forged.ciphertext[0] ^= 0xff;
+        assert!(bob.decrypt(&forged, AD).is_err(), "forged AEAD must fail");
+        // Pre-F15 this evicted the cached key; post-fix the genuine c1 still works.
+        assert_eq!(bob.decrypt(&c1, AD).unwrap(), b"one");
     }
 
     #[test]
