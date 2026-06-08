@@ -60,27 +60,42 @@ pub fn mobile_entry_point() {
     let handle = runtime.handle().clone();
     tauri::async_runtime::set(handle.clone());
 
-    // Bring up the node on the runtime, synchronously, before handing
-    // control to Tauri. `setup_node` returns the channels the webview
-    // talks over.
-    let (cmd_tx, gui_event_rx) = match handle.block_on(setup_node()) {
-        Ok(pair) => pair,
-        Err(e) => {
-            error!("ME55 node startup failed: {e:#}");
-            // Without a node there is nothing for the UI to talk to.
-            // Panicking surfaces the failure in logcat rather than
-            // showing a silently-dead shell.
-            panic!("ME55 node startup failed: {e:#}");
-        }
-    };
-
     // `runtime` must outlive the Tauri run loop, otherwise the reactor
     // shuts down and every spawned task (node loop, forwarder) dies. We
     // intentionally leak it for the lifetime of the process — the app
     // owns it until the OS tears the process down.
     std::mem::forget(runtime);
 
-    if let Err(e) = crate::gui::build_app::<tauri::Wry>(cmd_tx, gui_event_rx)
+    // Channels are created up front so the webview command surface and the
+    // GuiEvent forwarder are wired immediately. The NODE itself is bootstrapped
+    // LATER — inside Tauri's `setup` hook via `on_ready` — because node
+    // bootstrap reaches the Android Keystore over JNI, which needs the live
+    // JavaVM + Activity `Context`. tao publishes those (via
+    // `main_android_context()`) only from its `onActivityCreate` JNI callback,
+    // which has run by the time Tauri creates the webview window and fires
+    // `setup`. (Note: the `ndk_context` crate's global is NEVER populated by
+    // Tauri/wry/tao, so the Keystore code sources the VM/Context from tao, not
+    // from `ndk_context` — see `crate::crypto::keyring`.)
+    let (cmd_tx, cmd_rx) = mpsc::channel::<NodeCommand>(32);
+    let (gui_tx, gui_event_rx) = mpsc::channel::<GuiEvent>(32);
+
+    // Move the node-side endpoints + a runtime handle into the one-shot hook.
+    let boot = (cmd_rx, gui_tx, handle);
+    let on_ready = move || {
+        let (cmd_rx, gui_tx, handle) = boot;
+        // Spawn on our multi-thread runtime — works from any thread; the
+        // Keystore JNI code attaches the current worker thread to the JVM.
+        handle.spawn(async move {
+            if let Err(e) = setup_and_run_node(cmd_rx, gui_tx).await {
+                // Surfaces in logcat. The UI shell still renders; it just has
+                // no node to talk to (commands will error), which is far more
+                // debuggable than a silent SIGABRT before first paint.
+                error!("ME55 node startup failed: {e:#}");
+            }
+        });
+    };
+
+    if let Err(e) = crate::gui::build_app::<tauri::Wry, _>(cmd_tx, gui_event_rx, on_ready)
         .run(tauri::generate_context!())
     {
         error!("tauri mobile runtime error: {e}");
@@ -101,13 +116,22 @@ fn init_logging() {
         .try_init();
 }
 
-/// Build + start the `P2PNode` and return the `mpsc` command channel the
-/// webview drives plus the `GuiEvent` receiver the forwarder consumes.
+/// Bootstrap the `P2PNode` and run its command loop to completion, taking
+/// the node-side endpoints of the channels the caller already created: the
+/// `NodeCommand` receiver the webview drives, and the `GuiEvent` sender the
+/// node pushes refresh events to.
 ///
-/// Mirrors the node-bootstrap portion of [`crate::entry::run`] minus all
-/// CLI handling. Uses defaults appropriate for a mobile client (random
-/// listen port, mDNS on for LAN proof in M2, default bootstraps on).
-async fn setup_node() -> anyhow::Result<(mpsc::Sender<NodeCommand>, mpsc::Receiver<GuiEvent>)> {
+/// Spawned from Tauri's `setup` hook (see [`mobile_entry_point`]) so the
+/// Android Keystore DEK init runs only AFTER tao has published the live
+/// JavaVM + Activity Context (via `main_android_context()`) — running it
+/// before `.run()` aborts the app. Owns the node for the process
+/// lifetime; mirrors the node-bootstrap portion of [`crate::entry::run`] minus
+/// all CLI handling, with mobile defaults (random port, mDNS on for the M2 LAN
+/// proof, default bootstraps on, relay/obfs deferred to M3).
+async fn setup_and_run_node(
+    cmd_rx: mpsc::Receiver<NodeCommand>,
+    gui_tx: mpsc::Sender<GuiEvent>,
+) -> anyhow::Result<()> {
     let profile = "default".to_string();
     let profile_dir = android_profile_dir(&profile)?;
 
@@ -117,21 +141,19 @@ async fn setup_node() -> anyhow::Result<(mpsc::Sender<NodeCommand>, mpsc::Receiv
 
     // Identity (Ed25519) — created on first run, loaded thereafter.
     let identity = Identity::load_or_create(&profile_dir)?;
-    let peer_id = identity.peer_id();
-    info!("Peer ID: {peer_id}");
+    info!("Peer ID: {}", identity.peer_id());
 
     // Data-encryption key (M4). On Android the DEK is protected by a
     // non-exportable AES-GCM KEK in the Android Keystore (the `keyring`
     // crate has no Android backend); the wrapped DEK blob lives in the
     // app-private profile dir, and the at-rest AEAD format is unchanged.
-    // This is now DURABLE (DekSource::AndroidKeystore) and fail-closed —
-    // we no longer pass the M1 `allow_ephemeral` stopgap.
+    // This is DURABLE (DekSource::AndroidKeystore) and fail-closed. It MUST
+    // run after tao's onActivityCreate has published the Android Context —
+    // guaranteed by being spawned from the Tauri `setup` hook.
     let dek_handle =
         crate::crypto::keyring::load_or_create_dek(&profile, &profile_dir, /* allow_ephemeral = */ false)?;
     let dek = dek_handle.dek;
 
-    // Mobile defaults: random port, mDNS on (LAN proof, M2), default
-    // bootstraps on, no relay/obfs yet (M3 wires relay_addrs).
     let config = Config {
         profile: profile.clone(),
         data_dir: profile_dir,
@@ -139,24 +161,12 @@ async fn setup_node() -> anyhow::Result<(mpsc::Sender<NodeCommand>, mpsc::Receiv
     };
 
     let mut node = P2PNode::new(config, identity, dek, dek_handle.source).await?;
-
-    // GUI push-refresh channel — always wired on mobile (the UI is the
-    // only surface).
-    let (gui_tx, gui_event_rx) = mpsc::channel::<GuiEvent>(32);
     node.set_gui_event_sender(gui_tx);
-
     node.start().await?;
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<NodeCommand>(32);
-
-    // Spawn the node loop on the shared runtime.
-    tokio::spawn(async move {
-        if let Err(e) = P2PNode::run_with_commands(node, cmd_rx).await {
-            error!("Node error: {e}");
-        }
-    });
-
-    Ok((cmd_tx, gui_event_rx))
+    // Run the node's command loop to completion (it lives for the process
+    // lifetime). Errors propagate to the caller, which logs them.
+    P2PNode::run_with_commands(node, cmd_rx).await
 }
 
 /// Resolve the per-profile data directory inside the Android app-private

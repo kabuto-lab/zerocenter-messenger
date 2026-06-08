@@ -44,16 +44,31 @@ struct AppState {
 ///
 /// `R` is the Tauri runtime — generic so this works for both the default
 /// desktop `Wry` runtime and whatever runtime the mobile harness injects.
-pub fn build_app<R: tauri::Runtime>(
+/// `on_ready` runs ONCE at the end of the Tauri `setup` closure — i.e. AFTER
+/// the platform runtime is initialized. On Android this is the earliest point
+/// at which `ndk_context` (the JavaVM / Activity handle) is registered by the
+/// Tauri Android runtime, so the mobile entry point uses it to defer node
+/// bootstrap — which touches the Android Keystore via `ndk_context` — until the
+/// context is live. Bootstrapping the node BEFORE `.run()` (as M1 did) panics
+/// with "android context was not initialized" and aborts the process. Desktop
+/// passes a no-op because it bootstraps the node before `build_app`.
+pub fn build_app<R, F>(
     cmd_tx: mpsc::Sender<NodeCommand>,
     gui_event_rx: mpsc::Receiver<GuiEvent>,
-) -> tauri::Builder<R> {
+    on_ready: F,
+) -> tauri::Builder<R>
+where
+    R: tauri::Runtime,
+    F: FnOnce() + Send + 'static,
+{
     let state = AppState { cmd_tx };
     // The setup closure runs once at startup; it consumes `gui_event_rx`
     // into a forwarder task. Wrap in Mutex<Option<_>> so the FnMut
     // signature `setup` requires is satisfied even though we move out
     // exactly once.
     let rx_slot = std::sync::Mutex::new(Some(gui_event_rx));
+    // Same one-shot pattern for the post-init hook.
+    let ready_slot = std::sync::Mutex::new(Some(on_ready));
 
     tauri::Builder::<R>::new()
         .manage(state)
@@ -82,10 +97,15 @@ pub fn build_app<R: tauri::Runtime>(
 
             // Pump node-side GuiEvents onto the webview's event bus.
             // AppHandle is Clone+Send, so a tokio task can hold it for
-            // the lifetime of the receiver.
+            // the lifetime of the receiver. Use `tauri::async_runtime::spawn`
+            // (NOT `tokio::spawn`): on Android the `setup` closure runs on the
+            // platform main thread with no entered tokio runtime context, so a
+            // bare `tokio::spawn` panics ("no reactor running"). The tauri
+            // helper spawns on the handle registered via `async_runtime::set`,
+            // which is correct on both desktop and mobile.
             if let Some(mut rx) = rx_slot.lock().ok().and_then(|mut g| g.take()) {
                 let handle = app.handle().clone();
-                tokio::spawn(async move {
+                tauri::async_runtime::spawn(async move {
                     while let Some(ev) = rx.recv().await {
                         match ev {
                             GuiEvent::DmReceived { peer } => {
@@ -107,6 +127,14 @@ pub fn build_app<R: tauri::Runtime>(
                     }
                 });
             }
+
+            // Run the caller's post-init hook once, now that the platform
+            // runtime (and on Android, `ndk_context`) is live. The mobile
+            // entry point uses this to bootstrap the node + Android Keystore;
+            // desktop passes a no-op.
+            if let Some(on_ready) = ready_slot.lock().ok().and_then(|mut g| g.take()) {
+                on_ready();
+            }
             Ok(())
         })
 }
@@ -120,7 +148,9 @@ pub async fn run(
     cmd_tx: mpsc::Sender<NodeCommand>,
     gui_event_rx: mpsc::Receiver<GuiEvent>,
 ) -> Result<()> {
-    build_app::<tauri::Wry>(cmd_tx, gui_event_rx)
+    // Desktop bootstraps the node before this call, so the post-init hook
+    // is a no-op here.
+    build_app::<tauri::Wry, _>(cmd_tx, gui_event_rx, || {})
         .run(tauri::generate_context!())
         .map_err(|e| anyhow::anyhow!("tauri runtime error: {}", e))?;
 

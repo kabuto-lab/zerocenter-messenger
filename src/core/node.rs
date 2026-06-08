@@ -323,7 +323,7 @@ impl P2PNode {
         // XX upgrade. Without that injection point, DPI boxes can still
         // recognise the Noise handshake signature. See `audit/INVARIANTS.md`
         // §17 (Phase 4b).
-        let mut swarm = SwarmBuilder::with_existing_identity(keypair)
+        let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_other_transport(|kp| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
                 use libp2p::core::muxing::StreamMuxerBox;
@@ -364,8 +364,27 @@ impl P2PNode {
                     .authenticate(noise_cfg)
                     .multiplex(yamux::Config::default())
                     .map(|(p, c), _| (p, StreamMuxerBox::new(c))))
-            })?
-            .with_dns()?
+            })?;
+
+        // DNS resolver layer. `with_dns()` reads the system resolver config
+        // (`/etc/resolv.conf`). On Android that file does NOT exist, so the
+        // upstream `system_conf::read_system_conf()` returns
+        // `No such file or directory (os error 2)` (libp2p-dns even documents
+        // this can panic) and the whole node fails to start. Android has no
+        // `/etc/resolv.conf`; the system DNS servers live behind the
+        // ConnectivityManager. Rather than reach through JNI for them, we hand
+        // libp2p an explicit public-resolver config (Cloudflare 1.1.1.1) via
+        // `with_dns_config`, which never touches the filesystem. Desktop keeps
+        // the system resolver so it honours the user's DNS settings/VPN.
+        #[cfg(target_os = "android")]
+        let swarm = swarm.with_dns_config(
+            libp2p::dns::ResolverConfig::cloudflare(),
+            libp2p::dns::ResolverOpts::default(),
+        );
+        #[cfg(not(target_os = "android"))]
+        let swarm = swarm.with_dns()?;
+
+        let mut swarm = swarm
             // Splice in the relay-client transport (used when dialing
             // `/p2p/<relay>/p2p-circuit/p2p/<target>` multiaddrs).
             // The companion `relay::client::Behaviour` lands in the

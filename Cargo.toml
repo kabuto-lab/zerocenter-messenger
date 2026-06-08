@@ -162,12 +162,17 @@ keyring = "3"
 #                     KeyGenerator / Cipher. v0.21 is already in Cargo.lock
 #                     (pulled transitively by the Android `ndk` stack), so
 #                     this adds no new major version to the graph.
-#   - `ndk-context` : exposes `android_context()` → the JavaVM + Activity
-#                     `Context` that Tauri's Android runtime registers, so we
-#                     can attach a JNIEnv and read the app-private files dir.
+#
+# The JavaVM + Activity `Context` are obtained from `tao` (re-exported by
+# `tauri`), NOT from the `ndk-context` crate: neither Tauri, wry, nor tao ever
+# call `ndk_context::initialize_android_context()`, so `ndk_context::android_
+# context()` panics ("android context was not initialized") on every run. tao's
+# Android backend instead stores the live JavaVM + Activity `GlobalRef` in
+# `tao::platform::android::prelude::main_android_context()` (populated by its
+# `onActivityCreate` JNI callback). We read that. The Android build always
+# enables `gui` (Tauri), so `tao` is always present for this target.
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-ndk-context = "0.1"
 
 [build-dependencies]
 # `tauri-build` runs at build time when `gui` is on; it parses

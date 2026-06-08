@@ -169,12 +169,30 @@ fn load_or_create_dek_android(
     data_dir: &Path,
     allow_ephemeral: bool,
 ) -> Result<DekHandle> {
-    let blob_path = data_dir.join("dek.kek");
-    let alias = format!("ME55-dek-kek-{profile}");
+    // The Keystore JNI backend reaches the JavaVM/Activity via tao, which is
+    // only present when the Tauri (`gui`) feature is enabled. The real Android
+    // app is always built `--features gui`; a hypothetical Android build without
+    // it has no way to reach the Keystore, so fall back to the ephemeral gate.
+    #[cfg(feature = "gui")]
+    {
+        let blob_path = data_dir.join("dek.kek");
+        let alias = format!("ME55-dek-kek-{profile}");
 
-    match android::run(profile, &alias, &blob_path) {
-        Ok(dek) => Ok(DekHandle { dek, source: DekSource::AndroidKeystore }),
-        Err(e) => ephemeral_or_fail(allow_ephemeral, format!("Android Keystore DEK failed: {e:#}")),
+        match android::run(profile, &alias, &blob_path) {
+            Ok(dek) => Ok(DekHandle { dek, source: DekSource::AndroidKeystore }),
+            Err(e) => {
+                ephemeral_or_fail(allow_ephemeral, format!("Android Keystore DEK failed: {e:#}"))
+            }
+        }
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = data_dir;
+        ephemeral_or_fail(
+            allow_ephemeral,
+            "Android build without the `gui` (Tauri) feature cannot reach the Android Keystore"
+                .to_string(),
+        )
     }
 }
 
@@ -251,8 +269,10 @@ fn parse_wrapped_dek(blob: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 // KEK held in the `AndroidKeyStore`. Everything here is JNI and therefore
 // only compiled/linked for `target_os = "android"`; none of it is reachable
 // from a desktop build, and the JNI calls themselves can only run on-device.
+// Gated on `gui` too: the JavaVM/Activity come from tao (re-exported by
+// `tauri`), which is only in the graph when the Tauri feature is enabled.
 // ─────────────────────────────────────────────────────────────────────────
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "gui"))]
 mod android {
     use super::{
         frame_wrapped_dek, parse_wrapped_dek, random_dek, DEK_LEN, GCM_IV_LEN, GCM_TAG_LEN,
@@ -261,10 +281,52 @@ mod android {
     use jni::objects::{JByteArray, JObject, JValue};
     use jni::JNIEnv;
     use std::path::Path;
+    use std::time::{Duration, Instant};
     use tracing::info;
 
     /// GCM authentication-tag length advertised to `GCMParameterSpec`, in BITS.
     const GCM_TAG_BITS: i32 = (GCM_TAG_LEN * 8) as i32;
+
+    /// How long to wait for tao to publish the Android context before giving up.
+    /// The node bootstrap is deferred to Tauri's `setup` hook (after the webview
+    /// window — and thus `onActivityCreate`, which populates the context — has
+    /// run), so this is normally satisfied on the first probe. The bounded poll
+    /// only guards a narrow race where the bootstrap task is scheduled on a
+    /// worker thread a hair before tao finishes publishing.
+    const CONTEXT_WAIT: Duration = Duration::from_secs(5);
+    const CONTEXT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+    /// The live JavaVM + Activity `Context` for this Android process.
+    ///
+    /// Neither Tauri, wry, nor tao initialize the `ndk_context` crate's global
+    /// (`ndk_context::android_context()` would panic "android context was not
+    /// initialized"). tao instead stores the real JavaVM pointer and the
+    /// Activity `GlobalRef` in its own registry, populated by its
+    /// `onActivityCreate` JNI callback and exposed via
+    /// `tao::platform::android::prelude::main_android_context()`. `tauri`
+    /// re-exports `tao`, and the Android build always enables `gui` (Tauri), so
+    /// this path is always available on-device.
+    ///
+    /// Fails closed with a clear error if the context is still absent after
+    /// [`CONTEXT_WAIT`] — far better than the upstream `ndk_context` panic that
+    /// aborted the whole process.
+    fn android_context() -> Result<tauri::tao::platform::android::prelude::AndroidContext> {
+        use tauri::tao::platform::android::prelude::main_android_context;
+        let deadline = Instant::now() + CONTEXT_WAIT;
+        loop {
+            if let Some(ctx) = main_android_context() {
+                return Ok(ctx);
+            }
+            if Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "tao has not published the Android JavaVM/Activity context after {:?}; \
+                     cannot reach the Android Keystore",
+                    CONTEXT_WAIT
+                ));
+            }
+            std::thread::sleep(CONTEXT_POLL_INTERVAL);
+        }
+    }
 
     // KeyProperties constants (stable integer values from the Android SDK; we
     // hardcode them to avoid extra JNI static-field reads):
@@ -275,15 +337,15 @@ mod android {
     /// generating + wrapping a fresh one (and creating the KEK) on first run,
     /// or unwrapping the persisted blob on subsequent runs.
     pub fn run(profile: &str, alias: &str, blob_path: &Path) -> Result<[u8; DEK_LEN]> {
-        // Attach to the JVM the Tauri Android runtime registered with
-        // `ndk_context`. `android_context()` panics if called before the
-        // runtime sets it up; that only happens on-device after the Activity
-        // is live, which is always true by the time the node boots.
-        let ctx = ndk_context::android_context();
-        // SAFETY: the pointer is the JavaVM Tauri's runtime registered for
-        // this process; it is valid for the process lifetime.
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-            .context("failed to adopt the process JavaVM from ndk_context")?;
+        // Adopt the live JavaVM tao registered for this process (see
+        // `android_context()` below). `attach_current_thread` binds *this*
+        // tokio worker thread to the JVM so the Keystore JNI calls run on a
+        // valid `JNIEnv`.
+        let ctx = android_context()?;
+        // SAFETY: `ctx.java_vm` is the JavaVM pointer tao captured in its
+        // `onActivityCreate` JNI callback; it is valid for the process lifetime.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.java_vm.cast()) }
+            .context("failed to adopt the process JavaVM from tao's android context")?;
         let mut env = vm
             .attach_current_thread()
             .context("failed to attach JNIEnv to the current thread")?;
@@ -558,11 +620,12 @@ mod android {
 
     /// Detect StrongBox support:
     /// `context.getPackageManager().hasSystemFeature("android.hardware.strongbox_keystore")`.
-    /// The Activity `Context` is the one `ndk_context` registers.
+    /// The Activity `Context` is the one tao registered (see `android_context`).
     fn has_strongbox(env: &mut JNIEnv) -> Result<bool> {
-        let ctx = ndk_context::android_context();
-        // SAFETY: the context object is the global Activity Tauri registered.
-        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let ctx = android_context()?;
+        // SAFETY: `ctx.context_jobject` is the Activity `GlobalRef` tao holds
+        // for the process lifetime; the Activity is a `Context` subclass.
+        let context = unsafe { JObject::from_raw(ctx.context_jobject.cast()) };
         if context.is_null() {
             return Ok(false);
         }
