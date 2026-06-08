@@ -120,12 +120,14 @@ async fn setup_node() -> anyhow::Result<(mpsc::Sender<NodeCommand>, mpsc::Receiv
     let peer_id = identity.peer_id();
     info!("Peer ID: {peer_id}");
 
-    // Data-encryption key. On Android the `keyring` crate has no backend
-    // (M4 replaces this with an Android Keystore JNI backend, byte-
-    // identical at-rest format). For the M1 scaffold we allow an
-    // ephemeral DEK so the shell boots without a persistent secret store;
-    // M4 makes it durable + fail-closed.
-    let dek_handle = crate::crypto::keyring::load_or_create_dek(&profile, /* allow_ephemeral = */ true)?;
+    // Data-encryption key (M4). On Android the DEK is protected by a
+    // non-exportable AES-GCM KEK in the Android Keystore (the `keyring`
+    // crate has no Android backend); the wrapped DEK blob lives in the
+    // app-private profile dir, and the at-rest AEAD format is unchanged.
+    // This is now DURABLE (DekSource::AndroidKeystore) and fail-closed —
+    // we no longer pass the M1 `allow_ephemeral` stopgap.
+    let dek_handle =
+        crate::crypto::keyring::load_or_create_dek(&profile, &profile_dir, /* allow_ephemeral = */ false)?;
     let dek = dek_handle.dek;
 
     // Mobile defaults: random port, mDNS on (LAN proof, M2), default

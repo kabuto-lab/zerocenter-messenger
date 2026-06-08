@@ -66,11 +66,14 @@ hmac = "0.12"
 zeroize = { version = "1", features = ["derive"] }
 
 # Phase 3.5 — at-rest hardening.
-# `keyring` is the new dep; it brings OS-native secret storage
-# (Windows Credential Manager / macOS Keychain / Linux secret-service).
 # `hex` is already in Cargo.lock transitively — used to encode the
 # data-encryption key as a printable string for the keyring API.
-keyring = "3"
+#
+# NOTE (M4 / Android): `keyring` has NO Android backend (no secret-service
+# on Android) and would panic at runtime there. It is therefore declared
+# only for non-Android targets below. On Android the DEK is protected by a
+# non-exportable AES-GCM KEK in the Android Keystore (see
+# `src/crypto/keyring.rs`, `cfg(target_os = "android")` branch).
 hex = "0.4"
 
 # Phase 4a — obfuscation transport (ScrambleStream).
@@ -144,6 +147,27 @@ bs58 = "0.5"
 # ERR_CONNECTION_REFUSED. `cargo tauri build` would enable this feature
 # automatically; we don't use that CLI, so we set it explicitly.
 tauri = { version = "2", optional = true, features = ["custom-protocol"] }
+
+# ── Per-target deps (M4) ──────────────────────────────────────────────
+# `keyring` brings OS-native secret storage (Windows Credential Manager /
+# macOS Keychain / Linux secret-service). It has NO Android backend, so it
+# is gated to non-Android targets; the desktop/CLI DEK path in
+# `src/crypto/keyring.rs` is unchanged.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = "3"
+
+# On Android the DEK is wrapped by a non-exportable Keystore KEK accessed
+# over JNI:
+#   - `jni`         : safe-ish bindings to invoke java.security.KeyStore /
+#                     KeyGenerator / Cipher. v0.21 is already in Cargo.lock
+#                     (pulled transitively by the Android `ndk` stack), so
+#                     this adds no new major version to the graph.
+#   - `ndk-context` : exposes `android_context()` → the JavaVM + Activity
+#                     `Context` that Tauri's Android runtime registers, so we
+#                     can attach a JNIEnv and read the app-private files dir.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
 
 [build-dependencies]
 # `tauri-build` runs at build time when `gui` is on; it parses

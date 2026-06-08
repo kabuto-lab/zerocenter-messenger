@@ -1,9 +1,14 @@
 //! Per-profile data-encryption-key (DEK) management.
 //!
 //! The DEK is a 32-byte random symmetric key used to AEAD-encrypt all
-//! at-rest blobs (ratchet sessions today; more later). It is **stored in
-//! the OS-native secret store** so the bytes never touch disk in our
-//! data directory:
+//! at-rest blobs (ratchet sessions today; more later). **The at-rest blob
+//! format is platform-independent and byte-identical across desktop and
+//! Android** — M4 changes only *where/how the DEK itself is protected*,
+//! never the DEK's nature (still 32 random bytes) nor the at-rest layout.
+//!
+//! ## Desktop / CLI (`cfg(not(target_os = "android"))`)
+//! The DEK is **stored in the OS-native secret store** (the `keyring`
+//! crate) so the bytes never touch disk in our data directory:
 //!
 //! - **Windows:** Credential Manager (DPAPI-backed).
 //! - **macOS:** Keychain.
@@ -14,11 +19,37 @@
 //! - account = the profile name (e.g. `"alice"`)
 //!
 //! The DEK is encoded as lowercase hex (64 chars) inside the keyring.
+//!
+//! ## Android (`cfg(target_os = "android")`)
+//! The `keyring` crate has **no Android backend** (Android has no
+//! secret-service), so a different protection scheme is used — the
+//! Signal/WhatsApp "hardware-wraps-the-DB-key" pattern:
+//!
+//! 1. A **non-exportable AES-256-GCM key-encryption key (KEK)** lives in
+//!    the `AndroidKeyStore` under alias `ME55-dek-kek-<profile>`,
+//!    StrongBox-backed when the device advertises
+//!    `FEATURE_STRONGBOX_KEYSTORE`, else TEE-backed. The KEK bytes can
+//!    never leave the secure element.
+//! 2. The 32-byte DEK is **AES-GCM-wrapped** with the KEK and the wrapped
+//!    blob (`iv || ciphertext || tag`) is written to the app-private files
+//!    dir as `dek.kek`. Later runs read the blob and unwrap it via the KEK.
+//!
+//! The wrapped blob holds no usable key material without the in-hardware
+//! KEK; the DEK plaintext only ever exists in process memory. Because a
+//! Keystore-backed DEK is **durable across restart**, it reports
+//! [`DekSource::AndroidKeystore`], which the store treats exactly like
+//! [`DekSource::Keyring`] for the DEK-fingerprint gate.
 
 use anyhow::{anyhow, Result};
 use rand::RngCore;
-use tracing::{info, warn};
+use std::path::Path;
+use tracing::warn;
+// `info!` is only used by the desktop keyring path; the Android path has its
+// own `use tracing::info` inside the `android` submodule.
+#[cfg(not(target_os = "android"))]
+use tracing::info;
 
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "ME55-messenger";
 const DEK_LEN: usize = 32;
 
@@ -27,10 +58,23 @@ const DEK_LEN: usize = 32;
 pub enum DekSource {
     /// Loaded from / freshly stored in the OS keyring — durable across restart.
     Keyring,
+    /// Loaded from / freshly wrapped under a non-exportable Android Keystore
+    /// KEK — durable across restart, same as [`DekSource::Keyring`] for the
+    /// purpose of the store's fingerprint gate.
+    AndroidKeystore,
     /// Ephemeral fallback (keyring unreachable; only with `allow_ephemeral`).
     /// At-rest blobs written under this DEK are unrecoverable after restart, so
     /// the store skips the DEK-fingerprint gate for an explicitly-ephemeral run.
     Ephemeral,
+}
+
+impl DekSource {
+    /// Whether this DEK survives a process/device restart. Both the OS keyring
+    /// and the Android Keystore are durable; only `Ephemeral` is not. The store
+    /// enforces the DEK-fingerprint gate for any durable source.
+    pub fn is_durable(self) -> bool {
+        matches!(self, DekSource::Keyring | DekSource::AndroidKeystore)
+    }
 }
 
 /// A DEK plus its provenance. Callers use `source` to decide whether to trust
@@ -42,15 +86,43 @@ pub struct DekHandle {
 }
 
 /// Look up the DEK for `profile`. If none is stored yet, generate a fresh
-/// 32-byte random DEK and persist it under the OS keyring.
+/// 32-byte random DEK and persist it under the platform's durable secret store.
 ///
-/// On a system where the OS keyring is unreachable (e.g. headless Linux
-/// with no secret-service daemon), this returns the same fresh DEK but
-/// **without persisting it** and emits a loud warning. The implication:
-/// every restart will produce a different DEK, so any encrypted-at-rest
-/// blobs become unreadable. That's a deliberate "fail loud" — silently
-/// falling back to plaintext-at-rest would be worse.
-pub fn load_or_create_dek(profile: &str, allow_ephemeral: bool) -> Result<DekHandle> {
+/// - **Desktop:** the OS keyring (`data_dir` is unused).
+/// - **Android:** a Keystore-KEK-wrapped blob under `data_dir/dek.kek`.
+///
+/// On a system where the durable store is unreachable (e.g. headless Linux
+/// with no secret-service daemon), this returns a fresh DEK but **without
+/// persisting it** and emits a loud warning — but only if `allow_ephemeral`
+/// is set; otherwise it hard-fails (F14 fail-closed). The implication of an
+/// ephemeral DEK: every restart produces a different DEK, so any
+/// encrypted-at-rest blobs become unreadable. That deliberate "fail loud"
+/// beats silently falling back to plaintext-at-rest.
+///
+/// `data_dir` is the per-profile app-private directory; it is the same
+/// directory the identity and SQLite store live in. Only the Android path
+/// reads/writes it (for the wrapped DEK blob); on desktop it is ignored.
+pub fn load_or_create_dek(
+    profile: &str,
+    data_dir: &Path,
+    allow_ephemeral: bool,
+) -> Result<DekHandle> {
+    #[cfg(target_os = "android")]
+    {
+        load_or_create_dek_android(profile, data_dir, allow_ephemeral)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = data_dir; // desktop uses the OS keyring, not a file blob
+        load_or_create_dek_keyring(profile, allow_ephemeral)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Desktop / CLI backend: OS-native keyring (unchanged behaviour).
+// ─────────────────────────────────────────────────────────────────────────
+#[cfg(not(target_os = "android"))]
+fn load_or_create_dek_keyring(profile: &str, allow_ephemeral: bool) -> Result<DekHandle> {
     let entry = match keyring::Entry::new(KEYRING_SERVICE, profile) {
         Ok(e) => e,
         Err(e) => return ephemeral_or_fail(allow_ephemeral, format!("OS keyring unavailable: {e}")),
@@ -88,6 +160,24 @@ pub fn load_or_create_dek(profile: &str, allow_ephemeral: bool) -> Result<DekHan
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// Android backend: Keystore-KEK-wrapped DEK blob on app-private storage.
+// ─────────────────────────────────────────────────────────────────────────
+#[cfg(target_os = "android")]
+fn load_or_create_dek_android(
+    profile: &str,
+    data_dir: &Path,
+    allow_ephemeral: bool,
+) -> Result<DekHandle> {
+    let blob_path = data_dir.join("dek.kek");
+    let alias = format!("ME55-dek-kek-{profile}");
+
+    match android::run(profile, &alias, &blob_path) {
+        Ok(dek) => Ok(DekHandle { dek, source: DekSource::AndroidKeystore }),
+        Err(e) => ephemeral_or_fail(allow_ephemeral, format!("Android Keystore DEK failed: {e:#}")),
+    }
+}
+
 /// F14 (WP-K) fail-closed default: refuse to start with an ephemeral DEK unless
 /// the operator explicitly opted in (`--allow-ephemeral-dek`). Silently using a
 /// throwaway DEK corrupts at-rest after restart — the very bug F14 fixes.
@@ -114,6 +204,395 @@ fn random_dek() -> [u8; DEK_LEN] {
     dek
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// Wrapped-blob framing (`iv || ciphertext || tag`).
+//
+// Factored out and platform-independent so the split/parse logic is unit-
+// testable off-device. AES-GCM here uses a 12-byte IV and a 16-byte tag;
+// the ciphertext is exactly DEK_LEN bytes (GCM is a stream cipher, no
+// padding), so the wrapped blob is always 12 + 32 + 16 = 60 bytes.
+// ─────────────────────────────────────────────────────────────────────────
+const GCM_IV_LEN: usize = 12;
+const GCM_TAG_LEN: usize = 16;
+const WRAPPED_DEK_LEN: usize = GCM_IV_LEN + DEK_LEN + GCM_TAG_LEN;
+
+/// Assemble the on-disk wrapped-DEK blob from its parts: `iv || ciphertext || tag`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn frame_wrapped_dek(iv: &[u8], ciphertext_and_tag: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(iv.len() + ciphertext_and_tag.len());
+    out.extend_from_slice(iv);
+    out.extend_from_slice(ciphertext_and_tag);
+    out
+}
+
+/// Split an on-disk wrapped-DEK blob into `(iv, ciphertext_and_tag)`.
+///
+/// `Cipher.doFinal` on Android returns the GCM ciphertext with the
+/// authentication tag appended, so we keep ciphertext+tag together for the
+/// reverse `doFinal` call. Validates the total length so a truncated/garbage
+/// blob fails loudly rather than producing a wrong-length key.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn parse_wrapped_dek(blob: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    if blob.len() != WRAPPED_DEK_LEN {
+        return Err(anyhow!(
+            "wrapped DEK blob has wrong length {} (expected {})",
+            blob.len(),
+            WRAPPED_DEK_LEN
+        ));
+    }
+    let (iv, ct_and_tag) = blob.split_at(GCM_IV_LEN);
+    Ok((iv.to_vec(), ct_and_tag.to_vec()))
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Android Keystore JNI backend.
+//
+// Implements the wrap/unwrap of the DEK using a non-exportable AES-256-GCM
+// KEK held in the `AndroidKeyStore`. Everything here is JNI and therefore
+// only compiled/linked for `target_os = "android"`; none of it is reachable
+// from a desktop build, and the JNI calls themselves can only run on-device.
+// ─────────────────────────────────────────────────────────────────────────
+#[cfg(target_os = "android")]
+mod android {
+    use super::{
+        frame_wrapped_dek, parse_wrapped_dek, random_dek, DEK_LEN, GCM_IV_LEN, GCM_TAG_LEN,
+    };
+    use anyhow::{anyhow, Context, Result};
+    use jni::objects::{JByteArray, JObject, JValue};
+    use jni::JNIEnv;
+    use std::path::Path;
+    use tracing::info;
+
+    /// GCM authentication-tag length advertised to `GCMParameterSpec`, in BITS.
+    const GCM_TAG_BITS: i32 = (GCM_TAG_LEN * 8) as i32;
+
+    // KeyProperties constants (stable integer values from the Android SDK; we
+    // hardcode them to avoid extra JNI static-field reads):
+    //   KeyProperties.PURPOSE_ENCRYPT (1) | PURPOSE_DECRYPT (2) = 3
+    const PURPOSE_ENCRYPT_DECRYPT: i32 = 3;
+
+    /// Entry point for the Android DEK flow. Returns the 32-byte DEK,
+    /// generating + wrapping a fresh one (and creating the KEK) on first run,
+    /// or unwrapping the persisted blob on subsequent runs.
+    pub fn run(profile: &str, alias: &str, blob_path: &Path) -> Result<[u8; DEK_LEN]> {
+        // Attach to the JVM the Tauri Android runtime registered with
+        // `ndk_context`. `android_context()` panics if called before the
+        // runtime sets it up; that only happens on-device after the Activity
+        // is live, which is always true by the time the node boots.
+        let ctx = ndk_context::android_context();
+        // SAFETY: the pointer is the JavaVM Tauri's runtime registered for
+        // this process; it is valid for the process lifetime.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
+            .context("failed to adopt the process JavaVM from ndk_context")?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("failed to attach JNIEnv to the current thread")?;
+
+        // Ensure the non-exportable KEK exists (idempotent).
+        ensure_kek(&mut env, alias)
+            .with_context(|| format!("failed to ensure Keystore KEK '{alias}'"))?;
+
+        if blob_path.exists() {
+            let blob = std::fs::read(blob_path)
+                .with_context(|| format!("failed to read wrapped DEK at {blob_path:?}"))?;
+            let dek = unwrap_dek(&mut env, alias, &blob)
+                .context("failed to unwrap DEK with Keystore KEK")?;
+            info!("Unwrapped DEK via Android Keystore KEK for profile '{profile}'");
+            Ok(dek)
+        } else {
+            let dek = random_dek();
+            let blob = wrap_dek(&mut env, alias, &dek)
+                .context("failed to wrap fresh DEK with Keystore KEK")?;
+            // Write atomically-ish: write to a temp sibling then rename so a
+            // crash mid-write can't leave a truncated blob that would later
+            // fail to unwrap and (with --allow-ephemeral-dek) silently rotate.
+            let tmp = blob_path.with_extension("kek.tmp");
+            std::fs::write(&tmp, &blob)
+                .with_context(|| format!("failed to write wrapped DEK to {tmp:?}"))?;
+            std::fs::rename(&tmp, blob_path)
+                .with_context(|| format!("failed to finalize wrapped DEK at {blob_path:?}"))?;
+            info!("Generated DEK and wrapped it via Android Keystore KEK for profile '{profile}'");
+            Ok(dek)
+        }
+    }
+
+    /// Create the AES-256-GCM KEK in the `AndroidKeyStore` if it does not
+    /// already exist. StrongBox-backed when the device advertises
+    /// `FEATURE_STRONGBOX_KEYSTORE`, else TEE-backed.
+    fn ensure_kek(env: &mut JNIEnv, alias: &str) -> Result<()> {
+        // KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
+        let ks = keystore_instance(env)?;
+
+        // if (ks.containsAlias(alias)) return;
+        let j_alias = env.new_string(alias)?;
+        let contains = env
+            .call_method(
+                &ks,
+                "containsAlias",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&j_alias)],
+            )?
+            .z()?;
+        if contains {
+            return Ok(());
+        }
+
+        let strongbox = has_strongbox(env).unwrap_or(false);
+        info!("Creating Android Keystore KEK (strongbox={strongbox})");
+
+        // KeyGenParameterSpec.Builder builder =
+        //   new KeyGenParameterSpec.Builder(alias, PURPOSE_ENCRYPT|DECRYPT)
+        //     .setKeySize(256)
+        //     .setBlockModes("GCM")
+        //     .setEncryptionPaddings("NoPadding")
+        //     [.setIsStrongBoxBacked(true)];
+        let builder = env.new_object(
+            "android/security/keystore/KeyGenParameterSpec$Builder",
+            "(Ljava/lang/String;I)V",
+            &[JValue::Object(&JObject::from(j_alias)), JValue::Int(PURPOSE_ENCRYPT_DECRYPT)],
+        )?;
+        // .setKeySize(256)
+        env.call_method(&builder, "setKeySize", "(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;", &[JValue::Int(256)])?;
+        // .setBlockModes(new String[]{"GCM"})
+        let gcm = env.new_string("GCM")?;
+        let block_modes = env.new_object_array(1, "java/lang/String", &gcm)?;
+        env.call_method(
+            &builder,
+            "setBlockModes",
+            "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+            &[JValue::Object(&JObject::from(block_modes))],
+        )?;
+        // .setEncryptionPaddings(new String[]{"NoPadding"})
+        let no_pad = env.new_string("NoPadding")?;
+        let paddings = env.new_object_array(1, "java/lang/String", &no_pad)?;
+        env.call_method(
+            &builder,
+            "setEncryptionPaddings",
+            "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+            &[JValue::Object(&JObject::from(paddings))],
+        )?;
+        if strongbox {
+            // .setIsStrongBoxBacked(true)  (API 28+)
+            env.call_method(
+                &builder,
+                "setIsStrongBoxBacked",
+                "(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[JValue::Bool(true as u8)],
+            )?;
+        }
+        // KeyGenParameterSpec spec = builder.build();
+        let spec = env
+            .call_method(&builder, "build", "()Landroid/security/keystore/KeyGenParameterSpec;", &[])?
+            .l()?;
+
+        // KeyGenerator kg = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        let aes = env.new_string("AES")?;
+        let provider = env.new_string("AndroidKeyStore")?;
+        let kg = env
+            .call_static_method(
+                "javax/crypto/KeyGenerator",
+                "getInstance",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
+                &[JValue::Object(&JObject::from(aes)), JValue::Object(&JObject::from(provider))],
+            )?
+            .l()?;
+        // kg.init(spec);
+        env.call_method(
+            &kg,
+            "init",
+            "(Ljava/security/spec/AlgorithmParameterSpec;)V",
+            &[JValue::Object(&spec)],
+        )?;
+        // kg.generateKey();  — installs the non-exportable key under `alias`.
+        env.call_method(&kg, "generateKey", "()Ljavax/crypto/SecretKey;", &[])?;
+        check_exception(env, "KEK generation")?;
+        Ok(())
+    }
+
+    /// Wrap (encrypt) the DEK with the Keystore KEK. Returns `iv || ct || tag`.
+    fn wrap_dek(env: &mut JNIEnv, alias: &str, dek: &[u8; DEK_LEN]) -> Result<Vec<u8>> {
+        let key = load_secret_key(env, alias)?;
+        // Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        let cipher = cipher_instance(env)?;
+        // c.init(Cipher.ENCRYPT_MODE /*=1*/, key);  — Keystore picks a random IV.
+        env.call_method(
+            &cipher,
+            "init",
+            "(ILjava/security/Key;)V",
+            &[JValue::Int(1), JValue::Object(&key)],
+        )?;
+        check_exception(env, "Cipher.init(ENCRYPT)")?;
+
+        // byte[] iv = c.getIV();
+        let iv = byte_array_field(env, &cipher, "getIV")?;
+        if iv.len() != GCM_IV_LEN {
+            return Err(anyhow!(
+                "Keystore returned a {}-byte GCM IV (expected {GCM_IV_LEN})",
+                iv.len()
+            ));
+        }
+        // byte[] out = c.doFinal(dek);  — ciphertext with tag appended.
+        let input = env.byte_array_from_slice(dek)?;
+        let out = env
+            .call_method(
+                &cipher,
+                "doFinal",
+                "([B)[B",
+                &[JValue::Object(&JObject::from(input))],
+            )?
+            .l()?;
+        check_exception(env, "Cipher.doFinal(ENCRYPT)")?;
+        let ct_and_tag = env.convert_byte_array(JByteArray::from(out))?;
+        Ok(frame_wrapped_dek(&iv, &ct_and_tag))
+    }
+
+    /// Unwrap (decrypt) the DEK from `iv || ct || tag` using the Keystore KEK.
+    fn unwrap_dek(env: &mut JNIEnv, alias: &str, blob: &[u8]) -> Result<[u8; DEK_LEN]> {
+        let (iv, ct_and_tag) = parse_wrapped_dek(blob)?;
+        let key = load_secret_key(env, alias)?;
+        let cipher = cipher_instance(env)?;
+
+        // GCMParameterSpec gps = new GCMParameterSpec(GCM_TAG_BITS, iv);
+        let j_iv = env.byte_array_from_slice(&iv)?;
+        let gps = env.new_object(
+            "javax/crypto/spec/GCMParameterSpec",
+            "(I[B)V",
+            &[JValue::Int(GCM_TAG_BITS), JValue::Object(&JObject::from(j_iv))],
+        )?;
+        // c.init(Cipher.DECRYPT_MODE /*=2*/, key, gps);
+        env.call_method(
+            &cipher,
+            "init",
+            "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+            &[JValue::Int(2), JValue::Object(&key), JValue::Object(&gps)],
+        )?;
+        check_exception(env, "Cipher.init(DECRYPT)")?;
+
+        // byte[] dek = c.doFinal(ct_and_tag);  — fails if the tag is wrong.
+        let j_ct = env.byte_array_from_slice(&ct_and_tag)?;
+        let out = env
+            .call_method(
+                &cipher,
+                "doFinal",
+                "([B)[B",
+                &[JValue::Object(&JObject::from(j_ct))],
+            )?
+            .l()?;
+        check_exception(env, "Cipher.doFinal(DECRYPT)")?;
+        let bytes = env.convert_byte_array(JByteArray::from(out))?;
+        if bytes.len() != DEK_LEN {
+            return Err(anyhow!(
+                "unwrapped DEK has wrong length {} (expected {DEK_LEN})",
+                bytes.len()
+            ));
+        }
+        let mut dek = [0u8; DEK_LEN];
+        dek.copy_from_slice(&bytes);
+        Ok(dek)
+    }
+
+    // (no extra helpers below; the per-call JNI helpers follow)
+    // ── small JNI helpers ────────────────────────────────────────────────
+
+    /// `KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);`
+    fn keystore_instance<'a>(env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let provider = env.new_string("AndroidKeyStore")?;
+        let ks = env
+            .call_static_method(
+                "java/security/KeyStore",
+                "getInstance",
+                "(Ljava/lang/String;)Ljava/security/KeyStore;",
+                &[JValue::Object(&JObject::from(provider))],
+            )?
+            .l()?;
+        // ks.load(null) — required before use; loads the (empty-param) store.
+        env.call_method(
+            &ks,
+            "load",
+            "(Ljava/security/KeyStore$LoadStoreParameter;)V",
+            &[JValue::Object(&JObject::null())],
+        )?;
+        check_exception(env, "KeyStore.load")?;
+        Ok(ks)
+    }
+
+    /// `Cipher.getInstance("AES/GCM/NoPadding")`
+    fn cipher_instance<'a>(env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let transform = env.new_string("AES/GCM/NoPadding")?;
+        let cipher = env
+            .call_static_method(
+                "javax/crypto/Cipher",
+                "getInstance",
+                "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                &[JValue::Object(&JObject::from(transform))],
+            )?
+            .l()?;
+        Ok(cipher)
+    }
+
+    /// Load the non-exportable KEK handle: `(SecretKey) ks.getKey(alias, null)`.
+    /// Returns an opaque key reference; the raw bytes never enter the process.
+    fn load_secret_key<'a>(env: &mut JNIEnv<'a>, alias: &str) -> Result<JObject<'a>> {
+        let ks = keystore_instance(env)?;
+        let j_alias = env.new_string(alias)?;
+        let key = env
+            .call_method(
+                &ks,
+                "getKey",
+                "(Ljava/lang/String;[C)Ljava/security/Key;",
+                &[JValue::Object(&JObject::from(j_alias)), JValue::Object(&JObject::null())],
+            )?
+            .l()?;
+        check_exception(env, "KeyStore.getKey")?;
+        if key.is_null() {
+            return Err(anyhow!("Keystore alias '{alias}' has no key after ensure_kek"));
+        }
+        Ok(key)
+    }
+
+    /// Read a `byte[]`-returning no-arg method (e.g. `Cipher.getIV()`).
+    fn byte_array_field(env: &mut JNIEnv, obj: &JObject, method: &str) -> Result<Vec<u8>> {
+        let arr = env.call_method(obj, method, "()[B", &[])?.l()?;
+        Ok(env.convert_byte_array(JByteArray::from(arr))?)
+    }
+
+    /// Detect StrongBox support:
+    /// `context.getPackageManager().hasSystemFeature("android.hardware.strongbox_keystore")`.
+    /// The Activity `Context` is the one `ndk_context` registers.
+    fn has_strongbox(env: &mut JNIEnv) -> Result<bool> {
+        let ctx = ndk_context::android_context();
+        // SAFETY: the context object is the global Activity Tauri registered.
+        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+        if context.is_null() {
+            return Ok(false);
+        }
+        let pm = env
+            .call_method(&context, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?
+            .l()?;
+        let feature = env.new_string("android.hardware.strongbox_keystore")?;
+        let has = env
+            .call_method(
+                &pm,
+                "hasSystemFeature",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&JObject::from(feature))],
+            )?
+            .z()?;
+        Ok(has)
+    }
+
+    /// Convert a pending Java exception into a Rust `Err` (and clear it), so a
+    /// Keystore failure surfaces as a normal error instead of a JNI abort.
+    fn check_exception(env: &mut JNIEnv, what: &str) -> Result<()> {
+        if env.exception_check()? {
+            env.exception_describe().ok();
+            env.exception_clear().ok();
+            return Err(anyhow!("Java exception during {what}"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +607,41 @@ mod tests {
     fn ephemeral_allowed_with_flag_is_tagged() {
         let h = ephemeral_or_fail(true, "test".into()).expect("flag permits ephemeral");
         assert_eq!(h.source, DekSource::Ephemeral);
+    }
+
+    #[test]
+    fn keyring_and_keystore_are_durable_ephemeral_is_not() {
+        // The store keys its fingerprint gate off durability; a Keystore DEK
+        // must be treated exactly like a keyring DEK.
+        assert!(DekSource::Keyring.is_durable());
+        assert!(DekSource::AndroidKeystore.is_durable());
+        assert!(!DekSource::Ephemeral.is_durable());
+    }
+
+    #[test]
+    fn wrapped_dek_roundtrips_through_framing() {
+        // Pure framing logic (iv || ct || tag) — desktop-runnable surrogate
+        // for the on-device wrap/unwrap. Verifies the split is the exact
+        // inverse of the assemble and that lengths are enforced.
+        let iv = [0xABu8; GCM_IV_LEN];
+        // ciphertext (DEK_LEN) + tag (GCM_TAG_LEN) appended, as Android's
+        // Cipher.doFinal returns it.
+        let mut ct_and_tag = vec![0u8; DEK_LEN + GCM_TAG_LEN];
+        for (i, b) in ct_and_tag.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let blob = frame_wrapped_dek(&iv, &ct_and_tag);
+        assert_eq!(blob.len(), WRAPPED_DEK_LEN);
+
+        let (iv2, ct2) = parse_wrapped_dek(&blob).expect("well-formed blob parses");
+        assert_eq!(iv2, iv);
+        assert_eq!(ct2, ct_and_tag);
+    }
+
+    #[test]
+    fn parse_wrapped_dek_rejects_wrong_length() {
+        assert!(parse_wrapped_dek(&[0u8; WRAPPED_DEK_LEN - 1]).is_err());
+        assert!(parse_wrapped_dek(&[0u8; WRAPPED_DEK_LEN + 1]).is_err());
+        assert!(parse_wrapped_dek(&[]).is_err());
     }
 }

@@ -52,7 +52,8 @@ pub async fn run() -> Result<()> {
     // Look up (or generate) the at-rest data-encryption key in the OS keyring.
     // F14 (WP-K): fail-closed — if the keyring is unreachable this returns Err
     // and startup aborts (no silent ephemeral DEK), unless --allow-ephemeral-dek.
-    let dek_handle = me55_keyring::load_or_create_dek(&cli.profile, cli.allow_ephemeral_dek)?;
+    let dek_handle =
+        me55_keyring::load_or_create_dek(&cli.profile, &profile_dir, cli.allow_ephemeral_dek)?;
     let dek = dek_handle.dek;
 
     // Parse the optional obfuscation key. Stored on Config for the
