@@ -5,6 +5,25 @@ edition = "2021"
 authors = ["ME55 Team"]
 description = "Censorship-Resistant, Zero-Trust, Leaderless P2P Messenger"
 
+# Explicit library target.
+#
+# `name` must stay `ME55_messenger` (the auto-derived name from the
+# hyphenated package name) — the binaries import `ME55_messenger::entry::run`
+# and `cargo test --lib` keys off it. Renaming would break both.
+#
+# `crate-type`:
+#   - `rlib`     : REQUIRED so the `[[bin]]` targets and `cargo test --lib`
+#                  can link the library as a normal Rust dependency.
+#   - `cdylib`   : the shared object (`libME55_messenger.so`) the Android
+#                  Tauri runtime / NativeActivity dlopen()s on the device.
+#   - `staticlib`: produced for completeness / static-link scenarios on
+#                  mobile; cheap to emit and keeps options open.
+# Desktop builds use only `rlib`; the extra crate-types add no behavior
+# change there, just additional artifacts that go unused.
+[lib]
+name = "ME55_messenger"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [dependencies]
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }
@@ -131,7 +150,7 @@ tauri = { version = "2", optional = true, features = ["custom-protocol"] }
 # `tauri.conf.json`, generates an embedded Context for the runtime,
 # and validates capabilities. The build script (`build.rs`) gates the
 # call behind the same feature so default builds skip it.
-tauri-build = { version = "2", optional = true }
+tauri-build = { version = "2", optional = true , features = [] }
 
 [features]
 # Tauri webview UI. Off by default — enabling it pulls Tauri 2.x with

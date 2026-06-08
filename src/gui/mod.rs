@@ -1,3 +1,3 @@
 mod app;
 
-pub use app::run;
+pub use app::{build_app, run};

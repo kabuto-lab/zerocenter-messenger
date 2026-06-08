@@ -31,15 +31,23 @@ struct AppState {
     cmd_tx: mpsc::Sender<NodeCommand>,
 }
 
-/// Launch the Tauri application. Returns when the webview window is
-/// closed by the user. `cmd_tx` is the same channel `main.rs` would
-/// otherwise hand to `run_cli_with_handlers`. `gui_event_rx` carries
-/// node-side push events (e.g. inbound-DM-decrypted) that the frontend
-/// listens for to refresh in real time.
-pub async fn run(
+/// Build the fully-configured Tauri `Builder` shared by the desktop and
+/// mobile entry points.
+///
+/// Centralizing the `invoke_handler` registration + the `GuiEvent`
+/// forwarder here means the Android `mobile_entry_point` and the desktop
+/// [`run`] use the *exact same* command surface and event wiring — no
+/// drift between platforms. The caller is responsible for invoking
+/// `.run(tauri::generate_context!())` (desktop blocks on it inside an
+/// async fn; mobile calls it from the synchronous entry point that Tauri
+/// drives).
+///
+/// `R` is the Tauri runtime — generic so this works for both the default
+/// desktop `Wry` runtime and whatever runtime the mobile harness injects.
+pub fn build_app<R: tauri::Runtime>(
     cmd_tx: mpsc::Sender<NodeCommand>,
     gui_event_rx: mpsc::Receiver<GuiEvent>,
-) -> Result<()> {
+) -> tauri::Builder<R> {
     let state = AppState { cmd_tx };
     // The setup closure runs once at startup; it consumes `gui_event_rx`
     // into a forwarder task. Wrap in Mutex<Option<_>> so the FnMut
@@ -47,7 +55,7 @@ pub async fn run(
     // exactly once.
     let rx_slot = std::sync::Mutex::new(Some(gui_event_rx));
 
-    tauri::Builder::default()
+    tauri::Builder::<R>::new()
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             cmd::get_peer_id,
@@ -65,7 +73,9 @@ pub async fn run(
         ])
         .setup(move |app| {
             // Ensure the main window is visible on startup. Tauri 2.x
-            // sometimes defers showing if the dev tools attached.
+            // sometimes defers showing if the dev tools attached. On
+            // mobile there is no "main" *window* label, so this is a
+            // harmless no-op there.
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
             }
@@ -99,6 +109,18 @@ pub async fn run(
             }
             Ok(())
         })
+}
+
+/// Launch the Tauri application (desktop). Returns when the webview
+/// window is closed by the user. `cmd_tx` is the same channel `main.rs`
+/// would otherwise hand to `run_cli_with_handlers`. `gui_event_rx`
+/// carries node-side push events (e.g. inbound-DM-decrypted) that the
+/// frontend listens for to refresh in real time.
+pub async fn run(
+    cmd_tx: mpsc::Sender<NodeCommand>,
+    gui_event_rx: mpsc::Receiver<GuiEvent>,
+) -> Result<()> {
+    build_app::<tauri::Wry>(cmd_tx, gui_event_rx)
         .run(tauri::generate_context!())
         .map_err(|e| anyhow::anyhow!("tauri runtime error: {}", e))?;
 
