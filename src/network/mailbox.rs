@@ -138,6 +138,41 @@ pub fn ack_kad_key(recipient_pid: &[u8], sender_pid: &[u8], slot_id: i64) -> Rec
     RecordKey::new(&h.finalize().as_slice())
 }
 
+/// F24 (WP-S): domain separator for the recipient-signed mailbox ACK token.
+/// Distinct from `ACK_KEY_DOMAIN` (that feeds SHA-256 for the kad KEY; this
+/// feeds Ed25519 SIGNING) so there is no signing-oracle overlap (INVARIANTS §1).
+const ACK_TOKEN_DOMAIN: &[u8] = b"ME55-mailbox-ack-token-v1";
+
+/// F24: per-drop discriminator = SHA-256 of the drop's wire ciphertext, so one
+/// genuine ACK cannot suppress a DIFFERENT drop at the same (recipient, sender,
+/// slot) — slots are hour buckets, so multiple drops share a key.
+pub fn drop_discriminator(wire_ciphertext: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(wire_ciphertext);
+    h.finalize().into()
+}
+
+/// F24: canonical bytes the RECIPIENT Ed25519-signs to authenticate a mailbox
+/// ACK. The sender verifies this against the recipient's PeerId-embedded key
+/// before it stops republishing, closing the unauthenticated-ACK
+/// delivery-suppression. Pure, for unit-testing.
+pub fn ack_token_signing_bytes(
+    recipient_pid: &[u8],
+    sender_pid: &[u8],
+    slot_id: i64,
+    drop_disc: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(ACK_TOKEN_DOMAIN);
+    out.extend_from_slice(&(recipient_pid.len() as u32).to_be_bytes());
+    out.extend_from_slice(recipient_pid);
+    out.extend_from_slice(&(sender_pid.len() as u32).to_be_bytes());
+    out.extend_from_slice(sender_pid);
+    out.extend_from_slice(&slot_id.to_be_bytes());
+    out.extend_from_slice(drop_disc);
+    out
+}
+
 // ============================================================
 // Phase 4 session-keyed mailbox addressing
 // ============================================================
@@ -175,6 +210,20 @@ pub fn session_ack_kad_key(session_id: &[u8; 32], slot_id: i64) -> RecordKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ack_token_bytes_bind_all_fields() {
+        // F24: the signed bytes must change if recipient/sender ordering, slot,
+        // or the per-drop discriminator changes (anti-forge / anti-cross-replay).
+        let r = [1u8; 38];
+        let s = [2u8; 38];
+        let d = [9u8; 32];
+        let base = ack_token_signing_bytes(&r, &s, 5, &d);
+        assert_eq!(base, ack_token_signing_bytes(&r, &s, 5, &d), "deterministic");
+        assert_ne!(base, ack_token_signing_bytes(&s, &r, 5, &d), "recipient/sender order");
+        assert_ne!(base, ack_token_signing_bytes(&r, &s, 6, &d), "slot bound");
+        assert_ne!(base, ack_token_signing_bytes(&r, &s, 5, &[8u8; 32]), "discriminator bound");
+    }
 
     #[test]
     fn slot_id_buckets_by_hour() {

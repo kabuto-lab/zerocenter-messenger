@@ -654,6 +654,33 @@ ON is the recommended pre-release cutover (one-line, a deployment decision). F13
   `try_encrypt_offline` path. A reload can no longer reuse a `(message_key, zero-nonce)` pair.
   Receive-side `persist_session` calls remain advisory. `cargo test --lib` 175/175; aarch64 cross green.
 
+**Remediation status — WP-S (F18/F24/F25/F36) 2026-06-08** (`plans/WP-S-SPEC.md`):
+- **F18 — FIXED:** the F12 outbox-peer-tag backfill loop and the `PRAGMA user_version = 1` bump now
+  run inside a single `conn.unchecked_transaction()` … `tx.commit()`, so a crash mid-loop leaves the
+  DB either fully-old (no bump) or fully-tagged (bump) — never half-migrated. The `user_version` gate
+  stays authoritative; composes with the WP-G(1→2)/WP-K(2→3)/WP-N(3→4) ladder.
+- **F24 — FIXED:** mailbox ACKs are now recipient-authenticated. The recipient publishes a 64-byte
+  Ed25519 signature over canonical bytes `(recipient_pid, sender_pid, slot, SHA-256(wire_ciphertext))`
+  under the new domain separator `ME55-mailbox-ack-token-v1` (`mailbox::ack_token_signing_bytes` /
+  `drop_discriminator`, both unit-tested). `handle_mailbox_ack_result` looks the drop up via the new
+  `store::mailbox_drop_by_id`, recovers the recipient verifying key from the inline-multihash PeerId,
+  recomputes the discriminator, and `verify_strict`s BEFORE `mailbox_drop_ack` — so a forged ACK and a
+  cross-drop replay (same hour-bucket slot, different ciphertext → different discriminator) both fail
+  closed and republishing continues. The signed value is reused for the session-keyed ACK. Pure
+  `verify_mailbox_ack_token` with forge / wrong-key / cross-drop / malformed tests.
+- **F25 — FIXED:** all four mailbox-drop `kad::Record` put sites set
+  `expires = now + DEFAULT_DROP_TTL_SECS`; republish (1800s ≪ 7d) refreshes it so the record never
+  lapses while the sender republishes. Residual (accepted): foreign-node TTL clamp unverified.
+- **F36 — FIXED:** the hourly cleanup tick now calls `evict_idle_sessions`, dropping in-memory ratchet
+  sessions whose truthful on-disk `updated_at` (F16/F32) is older than `SESSION_IDLE_EVICT_SECS` (7d),
+  persisting once more before drop and only evicting on persist success. Losslessness:
+  `restore_session_if_persisted` reloads on outbound use, and `poll_mailbox_slots` now enumerates
+  sessions from disk via `persisted_session_ids` (resident → in-memory `session_id`; non-resident →
+  derived transiently from the persisted blob without re-populating the map), so an evicted-but-idle
+  peer keeps having its session-keyed slots polled — closing the inbound-loss hole the verify lens
+  flagged. New store getters `all_session_peer_ids` / `idle_session_peer_ids` (both tested). `cargo
+  test --lib` 182/182; aarch64 cross green.
+
 ### F20: Group founder takeover via unconditional `CreateGroup` upsert
 **Severity:** Critical · **Quorum:** 3/3 · **WP-G**
 **Location:** `src/core/node.rs:2651-2694` (CreateGroup arm); `src/storage/store.rs:1162-1168` (`group_upsert` `ON CONFLICT DO UPDATE SET founder_pid`).

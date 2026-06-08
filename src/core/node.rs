@@ -898,6 +898,9 @@ impl P2PNode {
                     }
                     // Phase 5: bound the OTPK-fetch rate-limit map.
                     self.prune_recent_otpk_fetches();
+                    // F36 (WP-S): bound in-memory session growth — evict
+                    // sessions idle on disk past SESSION_IDLE_EVICT_SECS.
+                    self.evict_idle_sessions();
                 }
 
                 // Phase-4-mailbox republish.
@@ -1893,7 +1896,12 @@ impl P2PNode {
             key: drop_key.clone(),
             value: wire_bytes.to_vec(),
             publisher: None,
-            expires: None,
+            // F25 (WP-S): stamp the intended TTL so foreign DHT nodes retain the
+            // drop for the full window instead of their shorter default.
+            expires: Some(
+                std::time::Instant::now()
+                    + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
+            ),
         };
         match swarm
             .behaviour_mut()
@@ -1940,7 +1948,10 @@ impl P2PNode {
                 key: session_drop_key,
                 value: wire_bytes.to_vec(),
                 publisher: None,
-                expires: None,
+                expires: Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
+                ),
             };
             match swarm
                 .behaviour_mut()
@@ -2025,7 +2036,10 @@ impl P2PNode {
                 key: drop_key,
                 value: wire_bytes.clone(),
                 publisher: None,
-                expires: None,
+                expires: Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
+                ),
             };
             match swarm
                 .behaviour_mut()
@@ -2050,7 +2064,10 @@ impl P2PNode {
                     key: session_drop_key,
                     value: wire_bytes,
                     publisher: None,
-                    expires: None,
+                    expires: Some(
+                        std::time::Instant::now()
+                            + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
+                    ),
                 };
                 if let Err(e) = swarm
                     .behaviour_mut()
@@ -2111,11 +2128,9 @@ impl P2PNode {
         // For sessions that the corresponding sender hasn't yet
         // upgraded to Phase 4, the get_record simply returns "no
         // record" — no extra round-trip cost beyond the empty lookups.
-        let active_sessions: Vec<(PeerId, [u8; 32])> = self
-            .sessions
-            .iter()
-            .map(|(pid, st)| (*pid, st.session_id()))
-            .collect();
+        // F36: enumerate from DISK, not just `self.sessions` — an idle session
+        // evicted for memory must still have its session-keyed slots polled.
+        let active_sessions = self.persisted_session_ids();
         for (peer, sid) in active_sessions {
             for slot in start..=now_slot {
                 let key = mailbox::session_drop_kad_key(&sid, slot);
@@ -2269,7 +2284,7 @@ impl P2PNode {
                 // republishing, which is the right behaviour for a
                 // legitimately-broken delivery attempt.
                 if ingested {
-                    self.publish_mailbox_ack(swarm, sender, slot);
+                    self.publish_mailbox_ack(swarm, sender, slot, &bytes);
                 }
             }
             kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. } => {
@@ -2286,50 +2301,86 @@ impl P2PNode {
     /// scan will skip it, and the next cleanup tick will GC it after
     /// the 24-hour ACK retention window.
     ///
-    /// We don't validate the record VALUE — the v0 ACK record carries
-    /// the recipient's PeerId for debuggability but it's not
-    /// cryptographically authenticated. A malicious third party
-    /// publishing a fake ACK only DoSes the sender (stops republish);
-    /// the actual recipient's eventual re-poll would still surface
-    /// the drop on any DHT node that hasn't expired it yet.
+    /// F24 (WP-S): the ACK record VALUE is now a recipient-signed Ed25519
+    /// token. We look the drop up by id, recompute the per-drop discriminator
+    /// (SHA-256 of the exact wire ciphertext we published), rebuild the
+    /// canonical ACK bytes, recover the recipient's verifying key from its
+    /// PeerId, and verify the signature before calling `mailbox_drop_ack`.
+    /// This closes the unauthenticated-ACK delivery-suppression: a third
+    /// party can no longer forge an ACK to stop republishing, and a genuine
+    /// ACK for one drop cannot suppress a *different* drop sharing the same
+    /// (recipient, sender, slot) key (slots are hour buckets). On any
+    /// verification failure we leave the row unacked, so republish continues.
     fn handle_mailbox_ack_result(&mut self, id: kad::QueryId, ok: kad::GetRecordOk) {
         let Some(drop_id) = self.pending_ack_queries.remove(&id) else {
             return;
         };
-        if let kad::GetRecordOk::FoundRecord(_) = ok {
-            debug!("Mailbox ACK observed for drop_id={}", drop_id);
-            if let Some(ref store) = self.message_store {
-                if let Err(e) = store.mailbox_drop_ack(drop_id) {
-                    warn!("mailbox_drop_ack({}) failed: {}", drop_id, e);
-                }
+        let kad::GetRecordOk::FoundRecord(rec) = ok else {
+            return;
+        };
+        let sig_bytes = rec.record.value;
+        let Some(ref store) = self.message_store else {
+            return;
+        };
+        let (recipient_pid, slot, wire_ciphertext) = match store.mailbox_drop_by_id(drop_id) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                debug!("Mailbox ACK for unknown/cleaned drop_id={} — ignoring", drop_id);
+                return;
             }
+            Err(e) => {
+                warn!("mailbox_drop_by_id({}) failed: {}", drop_id, e);
+                return;
+            }
+        };
+        let my_pid_bytes = self.identity.peer_id().to_bytes();
+        if !verify_mailbox_ack_token(
+            &recipient_pid,
+            &my_pid_bytes,
+            slot,
+            &wire_ciphertext,
+            &sig_bytes,
+        ) {
+            warn!(
+                "Mailbox ACK for drop_id={} failed signature verification — ignoring (F24)",
+                drop_id
+            );
+            return;
+        }
+        debug!("Mailbox ACK verified for drop_id={}", drop_id);
+        if let Err(e) = store.mailbox_drop_ack(drop_id) {
+            warn!("mailbox_drop_ack({}) failed: {}", drop_id, e);
         }
     }
 
     /// Phase 5 ACK publisher. After successfully ingesting a mailbox-
-    /// fetched drop from `sender` at `slot`, publish a tiny presence
-    /// record at `ack_kad_key(self, sender, slot)`. The value is just
-    /// the recipient's PeerId bytes (for debuggability — the sender
-    /// can confirm the ACK came from the right peer); it's not
-    /// cryptographically authenticated because the obfs envelope
-    /// already authenticates the underlying message and the sender
-    /// only needs to know SOMEONE retrieved their drop. A malicious
-    /// third party publishing a fake ACK would only DoS the sender
-    /// (they'd stop republishing legitimate drops); the legitimate
-    /// recipient's eventual re-poll would still surface the drop
-    /// from any DHT node that hasn't expired it yet.
+    /// fetched drop from `sender` at `slot`, publish an ACK record at
+    /// `ack_kad_key(self, sender, slot)`.
+    ///
+    /// F24 (WP-S): the value is a recipient-signed Ed25519 token over the
+    /// canonical bytes `(recipient_pid, sender_pid, slot, drop_discriminator)`
+    /// where the discriminator is SHA-256 of the exact wire ciphertext we
+    /// ingested. The sender verifies this against the verifying key embedded
+    /// in our PeerId before it stops republishing, so a third party can no
+    /// longer forge an ACK and one drop's genuine ACK cannot suppress a
+    /// different drop sharing the same slot. The same signed value is reused
+    /// for the session-keyed ACK below (same drop, same discriminator).
     fn publish_mailbox_ack(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         sender: PeerId,
         slot: i64,
+        drop_ciphertext: &[u8],
     ) {
         let my_pid_bytes = self.identity.peer_id().to_bytes();
         let sender_bytes = sender.to_bytes();
+        let disc = mailbox::drop_discriminator(drop_ciphertext);
+        let token = mailbox::ack_token_signing_bytes(&my_pid_bytes, &sender_bytes, slot, &disc);
+        let ack_value = self.identity.sign(&token).to_bytes().to_vec();
         let ack_key = mailbox::ack_kad_key(&my_pid_bytes, &sender_bytes, slot);
         let record = kad::Record {
             key: ack_key,
-            value: my_pid_bytes.clone(),
+            value: ack_value.clone(),
             publisher: None,
             expires: None,
         };
@@ -2358,7 +2409,7 @@ impl P2PNode {
             let session_ack_key = mailbox::session_ack_kad_key(&sid, slot);
             let session_record = kad::Record {
                 key: session_ack_key,
-                value: my_pid_bytes,
+                value: ack_value,
                 publisher: None,
                 expires: None,
             };
@@ -4298,7 +4349,98 @@ impl P2PNode {
             }
         }
     }
+
+    /// F36 (WP-S): enumerate `(peer, session_id)` for every PERSISTED ratchet
+    /// session — not only the in-memory ones — so the mailbox poll keeps
+    /// polling a peer's session-keyed slots even after the session is evicted
+    /// for being idle. Resident sessions use their in-memory `session_id`;
+    /// for non-resident persisted sessions we derive it transiently from the
+    /// on-disk blob WITHOUT inserting into `self.sessions`, so eviction stays
+    /// effective (no silent re-population). `session_id` is fixed at session
+    /// creation, so the derived value is exactly what the live session would
+    /// have produced.
+    fn persisted_session_ids(&self) -> Vec<(PeerId, [u8; 32])> {
+        let Some(store) = self.message_store.as_ref() else {
+            return Vec::new();
+        };
+        let peer_ids = match store.all_session_peer_ids() {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("all_session_peer_ids failed: {}", e);
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::with_capacity(peer_ids.len());
+        for pb in peer_ids {
+            let Ok(peer) = PeerId::from_bytes(&pb) else {
+                continue;
+            };
+            if let Some(st) = self.sessions.get(&peer) {
+                out.push((peer, st.session_id()));
+                continue;
+            }
+            match store.load_session(&pb) {
+                Ok(Some(blob)) => {
+                    if let Some(st) = std::str::from_utf8(&blob)
+                        .ok()
+                        .and_then(|s| RatchetState::from_json(s).ok())
+                    {
+                        out.push((peer, st.session_id()));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!("load_session (poll enumerate) failed: {}", e),
+            }
+        }
+        out
+    }
+
+    /// F36 (WP-S): evict in-memory ratchet sessions idle on disk longer than
+    /// [`SESSION_IDLE_EVICT_SECS`], bounding unbounded-session memory growth
+    /// from accumulating one-shot contacts. Lossless: every ratchet mutation
+    /// is persisted (F16/F32) so `updated_at` is truthful; we persist once
+    /// more before dropping (belt-and-suspenders), and only evict if that
+    /// succeeds. `restore_session_if_persisted` reloads on the next outbound
+    /// use and `poll_mailbox_slots` enumerates from disk, so neither inbound
+    /// nor outbound delivery is affected.
+    fn evict_idle_sessions(&mut self) {
+        let threshold = unix_seconds_now() - SESSION_IDLE_EVICT_SECS;
+        let idle: Vec<Vec<u8>> = {
+            let Some(store) = self.message_store.as_ref() else {
+                return;
+            };
+            match store.idle_session_peer_ids(threshold) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("idle_session_peer_ids failed: {}", e);
+                    return;
+                }
+            }
+        };
+        let mut evicted = 0usize;
+        for pb in idle {
+            let Ok(peer) = PeerId::from_bytes(&pb) else {
+                continue;
+            };
+            if !self.sessions.contains_key(&peer) {
+                continue;
+            }
+            if self.persist_session(&peer) {
+                self.sessions.remove(&peer);
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            debug!("Session eviction: dropped {} idle in-memory session(s)", evicted);
+        }
+    }
 }
+
+/// F36 (WP-S): in-memory ratchet sessions untouched on disk for this long are
+/// evicted from `self.sessions` (the on-disk copy is authoritative and is
+/// restored on next use). Seven days balances memory against the cost of a
+/// reload + skipped-key-cache rebuild for a peer that resumes messaging.
+const SESSION_IDLE_EVICT_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// Format timestamp as HH:MM:SS
 fn unix_seconds_now() -> i64 {
@@ -4388,6 +4530,48 @@ fn is_pq_downgrade(prev_pq_seen: bool, resp_has_pq: bool) -> bool {
     prev_pq_seen && !resp_has_pq
 }
 
+/// F24 (WP-S): verify a recipient-signed mailbox ACK token. Returns `true`
+/// iff `sig_bytes` is a valid Ed25519 signature, by the verifying key embedded
+/// in `recipient_pid`, over the canonical ACK bytes binding
+/// `(recipient_pid, sender_pid, slot, SHA-256(wire_ciphertext))`. The sender
+/// calls this before it stops republishing a drop, so a forged ACK (wrong /
+/// missing key), a cross-drop replay (same slot, different ciphertext → a
+/// different discriminator), or a truncated value all fail closed. Pure (no
+/// `&self` / swarm) so those cases are unit-tested.
+fn verify_mailbox_ack_token(
+    recipient_pid: &[u8],
+    sender_pid: &[u8],
+    slot: i64,
+    wire_ciphertext: &[u8],
+    sig_bytes: &[u8],
+) -> bool {
+    let sig_arr: [u8; 64] = match sig_bytes.try_into() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let Ok(rpid) = PeerId::from_bytes(recipient_pid) else {
+        return false;
+    };
+    let multihash = rpid.as_ref();
+    if multihash.code() != 0 {
+        // PeerId does not embed an inline public key — can't authenticate.
+        return false;
+    }
+    let Ok(libp2p_pk) = libp2p::identity::PublicKey::try_decode_protobuf(multihash.digest()) else {
+        return false;
+    };
+    let Ok(ed) = libp2p_pk.try_into_ed25519() else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&ed.to_bytes()) else {
+        return false;
+    };
+    let disc = mailbox::drop_discriminator(wire_ciphertext);
+    let token = mailbox::ack_token_signing_bytes(recipient_pid, sender_pid, slot, &disc);
+    vk.verify_strict(&token, &Ed25519Sig::from_bytes(&sig_arr))
+        .is_ok()
+}
+
 #[cfg(test)]
 mod capability_tests {
     use super::*;
@@ -4422,6 +4606,79 @@ mod capability_tests {
         assert!(!is_pq_downgrade(false, false));
         assert!(!is_pq_downgrade(false, true));
         assert!(!is_pq_downgrade(true, true));
+    }
+}
+
+#[cfg(test)]
+mod mailbox_ack_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use libp2p::identity::Keypair;
+
+    /// Build a recipient whose libp2p PeerId embeds the same Ed25519 key the
+    /// returned `SigningKey` signs with — so a token it signs verifies against
+    /// the PeerId, exactly as in production.
+    fn recipient(seed: u8) -> (Vec<u8>, SigningKey) {
+        let secret = [seed; 32];
+        let pid = Keypair::ed25519_from_bytes(secret)
+            .unwrap()
+            .public()
+            .to_peer_id()
+            .to_bytes();
+        (pid, SigningKey::from_bytes(&secret))
+    }
+
+    fn signed_ack(
+        sk: &SigningKey,
+        recipient_pid: &[u8],
+        sender_pid: &[u8],
+        slot: i64,
+        wire: &[u8],
+    ) -> Vec<u8> {
+        let disc = mailbox::drop_discriminator(wire);
+        let token = mailbox::ack_token_signing_bytes(recipient_pid, sender_pid, slot, &disc);
+        sk.sign(&token).to_bytes().to_vec()
+    }
+
+    #[test]
+    fn genuine_ack_verifies() {
+        let (rpid, rsk) = recipient(7);
+        let spid = vec![2u8; 38];
+        let wire = b"the-exact-wire-ciphertext";
+        let sig = signed_ack(&rsk, &rpid, &spid, 42, wire);
+        assert!(verify_mailbox_ack_token(&rpid, &spid, 42, wire, &sig));
+    }
+
+    #[test]
+    fn forged_ack_by_wrong_key_rejected() {
+        // Attacker signs an ACK that CLAIMS to be from `rpid` but uses its own
+        // key — the key recovered from `rpid` won't verify it.
+        let (rpid, _rsk) = recipient(7);
+        let (_attacker_pid, attacker_sk) = recipient(9);
+        let spid = vec![2u8; 38];
+        let wire = b"x";
+        let sig = signed_ack(&attacker_sk, &rpid, &spid, 1, wire);
+        assert!(!verify_mailbox_ack_token(&rpid, &spid, 1, wire, &sig));
+    }
+
+    #[test]
+    fn cross_drop_replay_rejected() {
+        // A genuine ACK for drop A cannot suppress drop B sharing the same
+        // (recipient, sender, slot) — the discriminator differs.
+        let (rpid, rsk) = recipient(7);
+        let spid = vec![2u8; 38];
+        let sig = signed_ack(&rsk, &rpid, &spid, 5, b"drop-A-ciphertext");
+        assert!(!verify_mailbox_ack_token(&rpid, &spid, 5, b"drop-B-ciphertext", &sig));
+        // A different slot is rejected too.
+        assert!(!verify_mailbox_ack_token(&rpid, &spid, 6, b"drop-A-ciphertext", &sig));
+    }
+
+    #[test]
+    fn malformed_signature_rejected() {
+        let (rpid, _rsk) = recipient(7);
+        let spid = vec![2u8; 38];
+        assert!(!verify_mailbox_ack_token(&rpid, &spid, 1, b"x", &[0u8; 10]));
+        assert!(!verify_mailbox_ack_token(&rpid, &spid, 1, b"x", &[]));
     }
 }
 

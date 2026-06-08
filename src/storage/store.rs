@@ -275,13 +275,19 @@ impl MessageStore {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 collected
             };
+            // F18 (WP-S): re-tag + version bump in ONE transaction. Otherwise a
+            // crash mid-loop leaves some rows re-tagged while user_version stays
+            // 0, and the re-run would double-tag the already-tagged rows
+            // (HMAC(HMAC(peer)) != HMAC(peer) → broken by-peer lookup).
+            let tx = conn.unchecked_transaction()?;
             for (id, raw_peer) in legacy_rows {
-                conn.execute(
+                tx.execute(
                     "UPDATE outbox SET peer_id = ?1 WHERE id = ?2",
                     params![outbox_peer_tag(&dek, &raw_peer), id],
                 )?;
             }
-            conn.execute("PRAGMA user_version = 1", [])?;
+            tx.execute("PRAGMA user_version = 1", [])?;
+            tx.commit()?;
         }
 
         // DHT-mailbox drops we have published on behalf of the local
@@ -908,6 +914,36 @@ impl MessageStore {
         Ok(Some(plaintext))
     }
 
+    /// F36 (WP-S): every persisted ratchet-session peer_id. The mailbox poll
+    /// loop enumerates these (not just the in-memory `self.sessions`) so an
+    /// idle session evicted from memory still has its session-keyed DHT slots
+    /// polled for inbound — otherwise eviction would silently drop offline
+    /// messages for exactly the idle peers eviction targets.
+    pub fn all_session_peer_ids(&self) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self.conn.prepare("SELECT peer_id FROM ratchet_sessions")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    /// F36 (WP-S): peer_ids of sessions whose on-disk `updated_at` is older
+    /// than `older_than_unix`. Because every ratchet mutation persists
+    /// (F16/F32), `updated_at` is a truthful last-activity clock, so an entry
+    /// here is genuinely idle and safe to evict from the in-memory map (the
+    /// authoritative state stays on disk and restores on next use).
+    pub fn idle_session_peer_ids(&self, older_than_unix: i64) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer_id FROM ratchet_sessions WHERE updated_at < ?1")?;
+        let rows = stmt
+            .query_map(params![older_than_unix], |row| row.get::<_, Vec<u8>>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
     /// Insert a fresh one-time prekey owned by us. The private bytes
     /// are AEAD-encrypted at rest under the DEK; the public bytes and
     /// signature are stored plain (they are inherently public).
@@ -1176,6 +1212,35 @@ impl MessageStore {
             params![chrono_time(), id],
         )?;
         Ok(())
+    }
+
+    /// F24 (WP-S): look up one drop by row id, returning
+    /// `(recipient_pid, slot_id, wire_ciphertext)` with the ciphertext
+    /// decrypted at rest. The sender uses this to recompute the per-drop
+    /// discriminator and verify a recipient-signed ACK token before it
+    /// stops republishing — so an unauthenticated or cross-drop ACK can no
+    /// longer suppress delivery. `None` if the row no longer exists (already
+    /// cleaned up), which the caller treats as "do not ACK".
+    pub fn mailbox_drop_by_id(&self, id: i64) -> Result<Option<(Vec<u8>, i64, Vec<u8>)>> {
+        let row = self.conn.query_row(
+            "SELECT recipient_pid, slot_id, wire_ciphertext FROM mailbox_drops WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        );
+        match row {
+            Ok((recipient, slot, enc)) => {
+                let plain = self.decrypt_at_rest(&enc)?;
+                Ok(Some((recipient, slot, plain)))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Return drops that need republishing — unacked AND last published
@@ -2092,6 +2157,38 @@ mod tests {
             store.load_session(&peer).unwrap().as_deref(),
             Some(b"{\"newer\":1}".as_ref())
         );
+    }
+
+    #[test]
+    fn all_session_peer_ids_lists_every_persisted_session() {
+        // F36: the mailbox poll enumerates persisted peers from disk, so this
+        // must return all of them regardless of in-memory residency.
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let a = [1u8; 38];
+        let b = [2u8; 38];
+        assert!(store.all_session_peer_ids().unwrap().is_empty());
+        store.save_session(&a, b"{\"s\":1}").unwrap();
+        store.save_session(&b, b"{\"s\":2}").unwrap();
+        let mut got = store.all_session_peer_ids().unwrap();
+        got.sort();
+        assert_eq!(got, vec![a.to_vec(), b.to_vec()]);
+    }
+
+    #[test]
+    fn idle_session_peer_ids_filters_by_updated_at() {
+        // F36: eviction selects sessions whose truthful on-disk updated_at is
+        // older than the threshold. A just-written row is idle only relative
+        // to a future threshold, never relative to the epoch.
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let peer = [3u8; 38];
+        store.save_session(&peer, b"{\"s\":1}").unwrap();
+        assert_eq!(
+            store.idle_session_peer_ids(i64::MAX).unwrap(),
+            vec![peer.to_vec()]
+        );
+        assert!(store.idle_session_peer_ids(0).unwrap().is_empty());
     }
 
     #[test]
