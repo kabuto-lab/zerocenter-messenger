@@ -1790,20 +1790,29 @@ impl P2PNode {
     /// publish path, so the recipient sees one ciphertext (not two
     /// distinct ones at different ratchet positions — audit F8).
     fn try_encrypt_offline(&mut self, peer: PeerId, plaintext: &str) -> Option<Vec<u8>> {
-        if self.restore_session_if_persisted(&peer) {
-            return self
-                .ratchet_encrypt_and_wrap(peer, plaintext, None)
-                .map(|(b, _ttl)| b);
+        let wire = if self.restore_session_if_persisted(&peer) {
+            self.ratchet_encrypt_and_wrap(peer, plaintext, None)
+                .map(|(b, _ttl)| b)
+        } else {
+            let prekey_pub = self.cached_prekey(&peer)?;
+            // Inline X3DH bootstrap (parallel to `bootstrap_initiator_and_send`
+            // but without the network send — the wire bytes are returned to the
+            // caller for delivery via outbox + mailbox). Uses the same
+            // `build_x3dh_hello` helper so the PQ-hybrid logic stays in one place.
+            let hello = self.build_x3dh_hello(peer, prekey_pub);
+            self.ratchet_encrypt_and_wrap(peer, plaintext, Some(hello))
+                .map(|(b, _ttl)| b)
+        };
+        // F32 (WP-K): persist the ADVANCED ratchet state to disk BEFORE the
+        // caller queues the ciphertext (mailbox drop + outbox). Otherwise a
+        // crash/restart would reload a stale session and the next send could
+        // reuse a (message_key, zero-nonce) pair for a different plaintext
+        // (the F16 two-time-pad). Mirrors the online path, which persists after
+        // every ratchet advance (encrypt_and_send_existing).
+        if wire.is_some() {
+            self.persist_session(&peer);
         }
-        let prekey_pub = self.cached_prekey(&peer)?;
-        // Inline X3DH bootstrap (parallel to `bootstrap_initiator_and_send`
-        // but without the network send — the wire bytes are returned
-        // to the caller for delivery via outbox + mailbox). Uses the
-        // same `build_x3dh_hello` helper so the PQ-hybrid logic stays
-        // in one place.
-        let hello = self.build_x3dh_hello(peer, prekey_pub);
-        self.ratchet_encrypt_and_wrap(peer, plaintext, Some(hello))
-            .map(|(b, _ttl)| b)
+        wire
     }
 
     /// Phase 5 encrypt-once helper. Publishes pre-encrypted

@@ -62,6 +62,14 @@ pub struct Identity {
     x25519_public: X25519Public,
     /// Ed25519 signature over `PREKEY_SIG_DOMAIN || x25519_public`
     x25519_signature: Signature,
+    /// F31 (WP-K): the PREVIOUS signed prekey, retained one rotation so a first
+    /// message keyed to it still decrypts. `None` until the first rotation.
+    prev_x25519_secret: Option<X25519Secret>,
+    prev_x25519_public: Option<X25519Public>,
+    prev_x25519_signature: Option<Signature>,
+    /// F31 (WP-K): monotonic generation of the CURRENT signed prekey (0 = never
+    /// rotated). Advertised so peers can tell a rotation from the same prekey.
+    x25519_gen: u64,
     /// ML-KEM-768 decapsulation key (private; never transmitted).
     /// Stored as raw 2400-byte encoded form so serialization stays
     /// orthogonal to the crate-internal type.
@@ -95,6 +103,20 @@ struct IdentityFile {
         with = "crate::serde_helpers::serde_opt_arr64"
     )]
     x25519_signature: Option<[u8; 64]>,
+    /// F31 (WP-K): the previous signed prekey (current+previous rotation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_x25519_private: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_x25519_public: Option<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_helpers::serde_opt_arr64"
+    )]
+    prev_x25519_signature: Option<[u8; 64]>,
+    /// F31 (WP-K): generation of the current signed prekey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    x25519_gen: Option<u64>,
     /// Phase 2 PQ-X3DH. Raw 2400-byte encoded ML-KEM-768 decapsulation
     /// key. Pre-Phase-2 files have this as None and load_or_create
     /// generates a fresh keypair on first load.
@@ -138,6 +160,10 @@ impl Identity {
             x25519_secret,
             x25519_public,
             x25519_signature,
+            prev_x25519_secret: None,
+            prev_x25519_public: None,
+            prev_x25519_signature: None,
+            x25519_gen: 0,
             ml_kem_dk_bytes,
             ml_kem_ek_bytes,
             ml_kem_signature,
@@ -247,12 +273,32 @@ impl Identity {
             }
         };
 
+        // F31 (WP-K): reconstruct the optional PREVIOUS signed prekey (all three
+        // fields required; otherwise None — old files have none).
+        let (prev_x25519_secret, prev_x25519_public, prev_x25519_signature) = match (
+            file.prev_x25519_private,
+            file.prev_x25519_public,
+            file.prev_x25519_signature,
+        ) {
+            (Some(s), Some(p), Some(sig)) => (
+                Some(X25519Secret::from(s)),
+                Some(X25519Public::from(p)),
+                Some(Signature::from_bytes(&sig)),
+            ),
+            _ => (None, None, None),
+        };
+        let x25519_gen = file.x25519_gen.unwrap_or(0);
+
         let identity = Self {
             signing_key,
             verifying_key,
             x25519_secret,
             x25519_public,
             x25519_signature,
+            prev_x25519_secret,
+            prev_x25519_public,
+            prev_x25519_signature,
+            x25519_gen,
             ml_kem_dk_bytes,
             ml_kem_ek_bytes,
             ml_kem_signature,
@@ -278,6 +324,10 @@ impl Identity {
             x25519_private: Some(self.x25519_secret.to_bytes()),
             x25519_public: Some(*self.x25519_public.as_bytes()),
             x25519_signature: Some(self.x25519_signature.to_bytes()),
+            prev_x25519_private: self.prev_x25519_secret.as_ref().map(|s| s.to_bytes()),
+            prev_x25519_public: self.prev_x25519_public.as_ref().map(|p| *p.as_bytes()),
+            prev_x25519_signature: self.prev_x25519_signature.as_ref().map(|s| s.to_bytes()),
+            x25519_gen: Some(self.x25519_gen),
             ml_kem_dk: Some(self.ml_kem_dk_bytes.clone()),
             ml_kem_ek: Some(self.ml_kem_ek_bytes.clone()),
             ml_kem_signature: Some(self.ml_kem_signature.to_bytes()),
@@ -384,6 +434,45 @@ impl Identity {
             ek,
         );
         self.sign(&bytes)
+    }
+
+    /// F31 (WP-K): rotate the signed X25519 prekey. The outgoing current prekey
+    /// becomes `previous` (retained one rotation so in-flight first messages
+    /// keyed to it still decrypt); a fresh signed prekey takes its place and the
+    /// generation advances. The displaced previous (if any) drops, zeroizing its
+    /// X25519 secret. Caller must `save()` to persist.
+    pub fn rotate_signed_prekey(&mut self) {
+        let (secret, public, signature) = generate_signed_prekey(&self.signing_key);
+        self.prev_x25519_secret = Some(std::mem::replace(&mut self.x25519_secret, secret));
+        self.prev_x25519_public = Some(std::mem::replace(&mut self.x25519_public, public));
+        self.prev_x25519_signature =
+            Some(std::mem::replace(&mut self.x25519_signature, signature));
+        self.x25519_gen = self.x25519_gen.saturating_add(1);
+    }
+
+    /// Generation of the current signed prekey (0 = never rotated).
+    pub fn signed_prekey_gen(&self) -> u64 {
+        self.x25519_gen
+    }
+
+    /// Pubkey of the PREVIOUS signed prekey, if one is retained.
+    pub fn prev_x25519_public(&self) -> Option<&X25519Public> {
+        self.prev_x25519_public.as_ref()
+    }
+
+    /// Find the X25519 secret matching a given prekey pubkey — current or the
+    /// retained previous (F31). Used by the responder to pick the right DH2
+    /// operand when the initiator keyed against a since-rotated prekey of ours.
+    pub fn secret_for_prekey_pub(&self, pub_bytes: &[u8; 32]) -> Option<&X25519Secret> {
+        if self.x25519_public.as_bytes() == pub_bytes {
+            Some(&self.x25519_secret)
+        } else if self.prev_x25519_public.as_ref().map(|p| p.as_bytes() == pub_bytes)
+            == Some(true)
+        {
+            self.prev_x25519_secret.as_ref()
+        } else {
+            None
+        }
     }
 }
 
@@ -513,6 +602,28 @@ mod tests {
             id.verifying_key().verify_strict(&stripped, &sig).is_err(),
             "stripped PQ field must fail capability verification"
         );
+    }
+
+    #[test]
+    fn rotate_signed_prekey_keeps_previous_and_advances_gen() {
+        let mut id = Identity::generate();
+        assert_eq!(id.signed_prekey_gen(), 0);
+        assert!(id.prev_x25519_public().is_none());
+        let old_pub = *id.x25519_public().as_bytes();
+
+        id.rotate_signed_prekey();
+
+        assert_eq!(id.signed_prekey_gen(), 1);
+        assert_ne!(*id.x25519_public().as_bytes(), old_pub, "current prekey rotated");
+        assert_eq!(
+            id.prev_x25519_public().map(|p| *p.as_bytes()),
+            Some(old_pub),
+            "previous == the old current"
+        );
+        // secret_for_prekey_pub resolves both current and previous, nothing else.
+        assert!(id.secret_for_prekey_pub(id.x25519_public().as_bytes()).is_some());
+        assert!(id.secret_for_prekey_pub(&old_pub).is_some());
+        assert!(id.secret_for_prekey_pub(&[0u8; 32]).is_none());
     }
 
     #[test]

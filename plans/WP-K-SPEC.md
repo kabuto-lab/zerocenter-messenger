@@ -86,6 +86,38 @@ expect `open().is_err()`; keep a same-DEK single-corrupt-row skip test.
 - `initiator_rotated_prekey_first_message_decrypts_via_wire_pubkey` (the 🔴 rotation fix)
 - `restart_then_drain_continues_same_session` (F32) · `key_transition_double_sig_verifies_and_chains`
 
+## 8. Implementation status (2026-06-08)
+
+**Done + tested (169/169, aarch64 cross green):**
+- **F14** ✅ fail-closed DEK (`DekHandle`/`DekSource`, `--allow-ephemeral-dek`) + fingerprint gate
+  (`open_with_source`, `dek_fingerprint` table, trial-decrypt-before-seed). Committed `51c2616`.
+- **F31a** ✅ identity rotation mechanism: `prev_x25519_*` + `x25519_gen` fields, `rotate_signed_prekey()`
+  (zeroizes displaced previous), `signed_prekey_gen()`, `prev_x25519_public()`, `secret_for_prekey_pub()`,
+  serde round-trip. *Dead until F31b wires it.*
+- **F32** ✅ `try_encrypt_offline` now `persist_session` after the ratchet advance, before the caller
+  queues the ciphertext (closes the F16-class reuse window on the offline path).
+
+**F31b — GATED core-handshake + wire change (design ready; deferred to a focused pass with a
+2-node integration test, which the lib suite cannot provide).** Precise design:
+- X3DH (`x3dh.rs:10`): `DH1 = DH(init_ephemeral, resp_spk)`, **`DH2 = DH(init_identity_x25519, resp_spk)`**.
+  Desync (A): initiator rotates its x25519 prekey → responder's *cached* `init_identity_x25519` is stale.
+  Desync (B): responder rotates → initiator keyed against responder's *old* spk.
+- **Fix A (wire):** add `#[serde(default)] x3dh_identity_pub: Option<[u8;32]>` to the first-message
+  `EncryptedPayload` = the initiator's *current* x25519 prekey pub it used. Authenticated by the outer
+  envelope Ed25519 sig (signed mode) / fail-closed via ratchet AEAD (deniable mode) — **no separate sig
+  field needed**. Responder uses the wire pub for `initiator_identity_x25519` (falls back to cache when
+  `None`, i.e. old peers — additive, no hard protocol bump).
+- **Fix B (responder own side):** trial `responder_derive` with the current spk secret; on first-message
+  AEAD failure, retry with `secret_for_prekey_pub(prev)` (F31a's retained previous).
+- **Step 9 scheduler:** only ENABLE `rotate_signed_prekey()` (7d + on-demand, `save()` after) AFTER Fix
+  A/B land — otherwise in-flight first messages during a rotation window break.
+- **Integration test (M2+):** initiator-rotated → decrypt via wire pub; responder-rotated → decrypt via
+  previous-secret trial. Cannot be covered by `cargo test --lib` (no 2-node harness).
+
+**F33 — decision: document as an accepted v1 limitation NOW** (identity-key compromise is unrecoverable;
+no rotation/revocation), recorded in `audit/SELF_AUDIT.md`. The signed `KeyTransition` record (§4) is
+deferred as future work to avoid adding crypto surface mid-campaign.
+
 ## 7. Residual / blocked
 
 - F33 transition trust bounded by the OOB distribution channel (disclosed).

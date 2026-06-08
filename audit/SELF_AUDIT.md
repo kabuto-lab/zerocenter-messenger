@@ -613,6 +613,19 @@ OFF) closes the full-strip-to-legacy gap by rejecting no-PQ responses. `cargo te
 (the `pq_mandatory` app-level reject already fails closed); flipping `pq_mandatory` default to
 ON is the recommended pre-release cutover (one-line, a deployment decision). F13 stays Medium.
 
+**Remediation status — WP-K (F14/F31/F32/F33) PARTIAL 2026-06-08** (`plans/WP-K-SPEC.md §8`):
+- **F14 DONE** — fail-closed DEK + generation-fingerprint gate (trial-decrypt-before-seed). Committed.
+- **F32 DONE** — offline-outbox path persists the session before queuing the ciphertext (closes the
+  F16-class reuse window there).
+- **F31 PARTIAL** — rotation *mechanism* done (`rotate_signed_prekey` current/previous + zeroize + gen,
+  serde). **Activation (F31b: wire-carried `x3dh_identity_pub` DH2 operand + responder current/previous
+  trial + the rotation scheduler) is DEFERRED** — it changes the core X3DH handshake + first-message
+  wire format and requires a 2-node integration test the lib suite can't provide. Until F31b lands the
+  signed prekey still does not rotate (F31 not closed); design captured in WP-K-SPEC §8.
+- **F33 — ACCEPTED v1 LIMITATION**: the long-term identity key has no rotation/revocation; a compromise
+  is unrecoverable. A signed `KeyTransition` record (new key signs over old, OOB-distributed) is the
+  documented future remedy. Disclosed here per the §33 finding.
+
 ### F20: Group founder takeover via unconditional `CreateGroup` upsert
 **Severity:** Critical · **Quorum:** 3/3 · **WP-G**
 **Location:** `src/core/node.rs:2651-2694` (CreateGroup arm); `src/storage/store.rs:1162-1168` (`group_upsert` `ON CONFLICT DO UPDATE SET founder_pid`).
