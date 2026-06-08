@@ -78,6 +78,13 @@ WireGuard, Obfs4): use info strings like `"chacha-key-nonce-c2s"` and
 listener→dialer. Initialize `out_cipher` from the role-appropriate key/nonce
 and `in_cipher` from the other.
 
+**Status — RESOLVED in code (confirmed 2026-06-08, swarm round 2).** The NTOR
+derivation now produces direction-separated keystreams (`derive_ntor_keystream_pairs`,
+info strings `ME55-chacha-d2l-v1` / `ME55-chacha-l2d-v1`), and
+`ntor_derives_distinct_per_direction_keystream_pairs` passes — the two-time-pad is
+gone. **Residual:** `audit/INVARIANTS.md` §17 still documents the old `zc-chacha-*`
+constants → doc-drift tracked as **F27**.
+
 ---
 
 ### F2: ScrambleStream does not validate X25519 shared-secret for low-order / all-zero output
@@ -571,5 +578,181 @@ added (`outbox_peer_id_is_hmac_tagged_at_rest`,
   fails" — the wording reads as if Phase 4b is still pending. Phase
   4b/4c.1/4c.2/4c.2′ are shipped per INVARIANTS §17. Update to "✅
   via ScrambleStream when `--obfs-key` is supplied, subject to F1".
+
+# Self-Audit Round 2 — Cognitive Swarm (2026-06-08)
+
+**Methodology.** Three Workflow-orchestrated rounds (ENTITY §9.1): domain sentinels
+(`crypto-sentinel`, `wire-protocol-architect`, `storage-migration`, `network-transport`)
+raised candidate findings against `INVARIANTS.md`/`CRYPTO.md`; each was then
+adversarially verified by 3 independent `red-team` agents under distinct lenses
+(correctness / downgrade / reproduce). A finding is **CONFIRMED** only at quorum
+≥2/3 "not-refuted". 24 confirmed across the three rounds (1 Critical, 9 High,
+7 Medium, 5 Low, 2 Info). Raw verifier transcripts: session task outputs
+`wa5zwap8a` (R1), `wup2n4b6i` (R2), `w94tym2wo` (R3). Remediation sequencing:
+`plans/MASTER_PLAN.md` (work-packages WP-G…WP-D).
+
+**Remediation status — WP-G (F19/F20/F21/F22/F23) IMPLEMENTED 2026-06-08.** Per
+`plans/WP-G-SPEC.md`, 9 steps landed: founder write-once (`group_upsert` + CreateGroup
+precheck), `their_sender_watermarks`/`group_leave_watermark` + atomic `user_version 1→2`
+migration, megolm `gen` rotation counter + `SenderChain::rotated()`, signed
+`SenderKeyDistribution` (`canonical_skd_bytes`/`verify_skd`, anti-re-attribution), and the
+node arms (SKD chain-identity replay gate via the unit-tested `skd_gate_decision`, Leave
+epoch gate). `cargo test --lib` = 159/159; aarch64-linux-android cross-build green.
+**Residual:** the composed gate is verified at the unit level (primitives + pure
+`skd_gate_decision`); a full two-node end-to-end group-replay integration test is a
+follow-up (needs M2+ multi-node harness).
+
+### F20: Group founder takeover via unconditional `CreateGroup` upsert
+**Severity:** Critical · **Quorum:** 3/3 · **WP-G**
+**Location:** `src/core/node.rs:2651-2694` (CreateGroup arm); `src/storage/store.rs:1162-1168` (`group_upsert` `ON CONFLICT DO UPDATE SET founder_pid`).
+**Description.** The CreateGroup arm calls `group_upsert` unconditionally; on conflict it overwrites the stored `founder_pid`. Any current member (who legitimately knows the 32-byte `group_id`) sends a `CreateGroup` self-signed with their own pid + themselves in `members` — all three checks (sig verifies, sender==founder_pid, self∈members) pass — and the locally-stored founder authority is silently clobbered. The attacker then issues `MembershipUpdate`s (remove the real founder, add sybils) that every victim accepts (verified against the now-poisoned `founder_pid`). Epoch is also reset to 0, defeating §25.3 monotonicity. The `MembershipUpdate` arm is correctly hardened — the asymmetry IS the bug.
+**Recommendation.** `founder_pid` write-once per `group_id`: `group_get`-precheck and reject if a row exists with a different founder (`INSERT OR IGNORE` for founder_pid; never lower epoch).
+
+### F21: SenderKeyDistribution installs a Megolm ReceiverChain with no index watermark (chain rewind / replay)
+**Severity:** High · **Quorum:** 3/3 · **WP-G**
+**Location:** `src/core/node.rs:2775-2814`.
+**Description.** The SKD handler installs `ReceiverChain::from_bundle` unconditionally — no check that `bundle.index`/`chain_key` advances past the locally-stored chain. Existing chain state for `(group_id, sender)` is overwritten wholesale, resetting `next_index` and clearing the skipped cache → forward-only receiver chain is rewound, breaking replay-resistance (`MessageKeyMissing` no longer holds).
+**Recommendation.** Persist a per-`(group_id, sender)` `(epoch, index)` watermark; reject any bundle not strictly newer.
+
+### F22: SenderKeyDistribution ignores the bundle `epoch`
+**Severity:** High · **Quorum:** 2/3 · **WP-G**
+**Location:** `src/core/node.rs:2775-2815` (`epoch: _`).
+**Description.** The arm binds `epoch: _` and never compares it to the recipient's current group epoch; the only gate is membership. No monotonicity on epoch or index. (Same root as F21 — install lacks a watermark.)
+**Recommendation.** Reject SKD whose epoch < current group epoch; bind install to the recipient's currently-held epoch.
+
+### F23: `Leave` is replayable → persistent denial-of-membership
+**Severity:** High · **Quorum:** 3/3 · **WP-G**
+**Location:** `src/core/node.rs:2816-2852`.
+**Description.** The Leave arm verifies `leaver_sig` (signed over canonical bytes incl. epoch) but then ignores the epoch and unconditionally removes + rotates. Since `group_member_add` is idempotent, an attacker who captured a member's earlier signed Leave can REPLAY it to evict that member again after every re-add. INVARIANTS §25 "dropped without state mutation" does not hold here.
+**Recommendation.** Track per-`(group_id, member)` last-applied Leave epoch; reject a Leave whose epoch ≤ stored.
+
+### F19: GroupControl has no per-message version lever; `SenderKeyDistribution` is unsigned
+**Severity:** Low · **Quorum:** 3/3 · **WP-G**
+**Location:** `src/protocol/group.rs:156-196` (`#[serde(tag="op")]`).
+**Description.** GroupControl evolution shares the DM protocol-id with no distinct version field, and the `SenderKeyDistribution` variant carries no signature, so a field-set drift cannot fail-closed.
+**Recommendation.** Version the group-control domain separator (`ME55-group-ctrl-v2`) + add `ver: u32` (`#[serde(default)]`); sign SenderKeyDistribution.
+
+### F13: PQ-X3DH downgrade fails OPEN — `pq_prekey` strip from the unsigned PrekeyResponse
+**Severity:** High · **Quorum:** 2/3 · **WP-W**
+**Location:** `src/network/behaviour.rs:43-60`; `src/core/node.rs:1144-1168` (initiator), `2403-2465` (responder).
+**Description.** `pq_prekey` is an optional, independently-signed field inside an UNSIGNED `PrekeyResponse` aggregate. A MITM (or pre-Phase-2 / malicious responder) deletes it; the initiator silently falls back to classical 2-DH and the responder derives the classical SK — both converge, AEAD succeeds, session establishes with zero PQ protection, undetectable to both. §27's downgrade-safety proof covers only stripping `ml_kem_ct` from the FIRST MESSAGE (which fails closed via info-tag divergence); the PrekeyResponse-level strip is out of that scope. There is no signed "I support PQ" advertisement to compare against.
+**Recommendation.** Fold a transcript hash over the full received PrekeyResponse (incl. `pq_prekey` presence) into the X3DH HKDF info/salt so a stripped response yields a different SK and fails closed; OR a signed capability assertion. Extend §27 scope in the docs.
+
+**Severity update (2026-06-08, WP-W design):** reclassified **High → Medium**. The prekey
+fetch is `request_response` carried inside the Noise-secured connection (`behaviour.rs:114,224`),
+which authenticates the responder's PeerId — a network/relay MITM **cannot** strip `pq_prekey`
+without breaking Noise. The real strip actor is a malicious/old/colluding **responder** (or a
+harvest-now-decrypt-later quantum adversary), not a passive network attacker. The transcript-binding
+recommendation above was found (WP-W 3-lens verify) to break legitimate classical fallback and not
+close the full-strip case; the resolved fix is signed capability + TOFU pinning + a `pq_mandatory` /
+`/ME55/prekey/2.0.0` cutover. See `plans/WP-W-SPEC.md`.
+
+### F17: prekey protocol-id not bumped for OTPK/PQ additions → silent capability downgrade
+**Severity:** Medium · **Quorum:** 2/3 · **WP-W**
+**Location:** `src/network/behaviour.rs:114,224-230` (`/ME55/prekey/1.0.0`) vs `43-60`.
+**Description.** Additive optional fields (`otpk`, `pq_prekey`) were added without bumping the protocol id. Additive fields are wire-compatible, but the protocol id no longer signals capability: an initiator cannot distinguish "peer supports PQ but it was stripped" from "peer is old". Wire-version corollary of F13.
+**Recommendation.** Keep additive fields + add the F13 signed-capability/transcript binding, or introduce `/ME55/prekey-pq/1.0.0` that mandates the PQ field.
+
+### F14: Silent ephemeral-DEK fallback corrupts at-rest after restart
+**Severity:** High · **Quorum:** 3/3 · **WP-K** (desktop half) / Android M4 (Keystore half)
+**Location:** `src/crypto/keyring.rs:37-45,76-84`; `src/entry.rs:55`.
+**Description.** `load_or_create_dek` has two paths that return a fresh `random_dek()` with only a `warn!` when the keyring is unreachable; `entry.rs:55` then opens the store unconditionally. Data written under the ephemeral DEK_E fails AEAD after a restart that loads the real DEK_R — messages/outbox rows are silently `filter_map`-skipped, sessions wedge. On Android the `keyring` crate has no backend, so this fires every launch (blocker B1). The doc's "fail loud" is implemented as a `warn!`, invisible on the WINDOWS-subsystem GUI binary.
+**Recommendation.** Hard-fail (or explicit `--allow-ephemeral-dek`) when the keyring is unreachable; persist a DEK-fingerprint and refuse to open a DB written under a different DEK generation.
+
+### F31: Signed X25519 prekey is never rotated
+**Severity:** High · **Quorum:** 3/3 · **WP-K**
+**Location:** `src/core/identity.rs:362-369` (`generate_signed_prekey`) + its only call sites (generate / load_or_create).
+**Description.** One signed prekey is generated for the identity's entire lifetime — no rotation/regeneration API. X3DH (DH1+DH2) uses it, so a single prekey compromise breaks forward secrecy of all first-messages and the initial ratchet keypair indefinitely (Signal rotates on a schedule precisely to bound this).
+**Recommendation.** Rotating signed prekey: store current+previous with generation/created_at, rotate on schedule + on demand, retain previous only to decrypt in-flight first-messages, then zeroize.
+
+### F32: Offline-outbox path does not persist the session before queuing the ciphertext
+**Severity:** High · **Quorum:** 3/3 · **WP-K**
+**Location:** `src/core/node.rs:1299-1325` (offline branch), `1716-1731` (`try_encrypt_offline`), `1462-1523` (`build_x3dh_hello`).
+**Description.** The offline branch runs X3DH + encrypt and enqueues the ciphertext but never calls `persist_session`. On restart-then-drain the in-memory session is gone; the persisted ciphertext and session state are inconsistent (§16 + §21) and session continuation silently breaks.
+**Recommendation.** Call `persist_session` immediately after `try_encrypt_offline` succeeds, before queuing — mirroring the on-line encrypt paths.
+
+### F33: Long-term identity key is never revocable/rotatable
+**Severity:** Medium · **Quorum:** 2/3 · **WP-K**
+**Location:** `src/core/identity.rs:108-135` (generate) — no rotation/revocation API anywhere.
+**Description.** The whole trust chain (prekey/envelope/group-membership auth) bottoms out at one Ed25519 key with no key-transition or revocation mechanism → identity compromise is unrecoverable.
+**Recommendation.** Document as an accepted v1 limitation in THREAT_MODEL, OR add a signed key-transition record (new key signs over old) for trust migration.
+
+### F29: PEX peer-cache poisoning → persistent eclipse
+**Severity:** High · **Quorum:** 3/3 · **WP-N**
+**Location:** `src/core/node.rs:899-926` (writeback) + `413-424` (seed ranking).
+**Description.** `peer_cache_upsert` fires on EVERY `ConnectionEstablished` (inbound, mDNS, relayed) — `endpoint` direction is never inspected — and the PEX tier is ranked ABOVE the signed manifest and hardcoded defaults in the seed list, bounded only by an LRU-50. 50 ephemeral Sybil inbound connections evict all legitimate peers; a returning victim cold-starts dialing exclusively attacker peers, surviving reboots. The function's own doc-comment claims it is gated on DM-decrypt success — that gate does not exist in code.
+**Recommendation.** Write back only outbound-dialed peers reached via a vetted seed; cap distinct entries per /24; rank PEX BELOW the signed manifest.
+
+### F30: Relay-server mode is an open relay (no reservation/circuit ACL)
+**Severity:** High · **Quorum:** 3/3 · **WP-N**
+**Location:** `src/network/behaviour.rs:235-239`.
+**Description.** Relay-server is built with `relay::Config::default()` — accepts reservations and forwards traffic for ANY peer. `MAINTAINER_PUBKEY` is never consulted. Any third party can pump traffic through an operator's VPS (bandwidth amplification, abuse-attribution to operator IP), and an attacker can register to position themselves on victims' circuit paths.
+**Recommendation.** Gate reservations/circuits (contact-list or obfs-key-derived token) and tighten `relay::Config` rate limits; or explicitly accept+document open-relay semantics in THREAT_MODEL.
+
+### F35: Manifest `min_client_version` floor is inert
+**Severity:** Low · **Quorum:** 3/3 · **WP-N**
+**Location:** `src/network/bootstrap.rs:96-100`.
+**Description.** `BootstrapManifest.min_client_version` is parsed and documented as a downgrade/safety signal but no code reads or enforces it — the version-floor mechanism is dead. (Moot until `MAINTAINER_PUBKEY` is real.)
+**Recommendation.** Compare against `CARGO_PKG_VERSION` at the manifest-success arm; warn (or refuse, per policy) below the floor.
+
+### F15: `try_skipped` evicts the cached message key before AEAD authentication
+**Severity:** Medium · **Quorum:** 3/3 · **WP-R**
+**Location:** `src/crypto/ratchet.rs:314-326` (remove at 324, AEAD at 325).
+**Description.** `try_skipped` removes the cached skipped `mk` BEFORE `aead_decrypt`; on AEAD failure the legitimate one-shot key is permanently evicted. In deniable mode (`--deniable-dm`, no per-message signature) and especially via the sealed path (transport-peer check skipped), an attacker injects garbage with `(dh,n)` matching a cached skipped key → key evicted, AEAD fails, the genuine message becomes permanently undecryptable. Targeted single-message DoS, zero key knowledge. INVARIANTS §27 line 549 ("dropped without state mutation") is false for this subcase.
+**Recommendation.** Decrypt against a borrowed reference to the cached entry; `remove(pos)` only on AEAD success.
+
+### F16: Megolm/ratchet zero-nonce reuse on persist-failure
+**Severity:** Medium · **Quorum:** 3/3 · **WP-R**
+**Location:** `src/crypto/megolm.rs:164-184` + `src/core/node.rs:2966-2973`; DM analogue `node.rs:1561`.
+**Description.** The chain advances in-memory and the ciphertext is fanned to the wire, but persistence is `warn!`-only AFTER send. On a read-only FS / disk-full host `my_sender_key_save` fails while the prior row survives; the next `group_send` reloads the stale index and re-emits it with the same `message_key` under the fixed zero nonce for a DIFFERENT plaintext → two-time pad, Poly1305 key recoverable. The DM ratchet has the same shape on crash-after-send.
+**Recommendation.** Persist the advanced chain state BEFORE the ciphertext leaves the host; treat a persist failure as a hard send failure. Optionally a persisted high-water-mark index check.
+
+### F18: F12 outbox-peer-tag backfill migration is not atomic
+**Severity:** Medium · **Quorum:** 3/3 · **WP-S**
+**Location:** `src/storage/store.rs:255-274`.
+**Description.** The one-time `user_version`-gated backfill that re-tags legacy `outbox.peer_id` rows is not strictly atomic/forward-only, risking partial application on interruption.
+**Recommendation.** Wrap the backfill + `user_version` bump in a single transaction; make it idempotent on re-run.
+
+### F24: Mailbox ACK records are unauthenticated and the ACK key is public
+**Severity:** Medium · **Quorum:** 2/3 · **WP-S**
+**Location:** `src/core/node.rs:2162-2173` (`handle_mailbox_ack_result`); `src/network/mailbox.rs:132-139` (`ack_kad_key`).
+**Description.** `ack_kad_key = SHA256("ME55-mailbox-ack-v1" || recipient_pid || sender_pid || slot)` — fully computable from public PeerIds. Any third party `put_record`s an arbitrary value there; `handle_mailbox_ack_result` accepts ANY found record and calls `mailbox_drop_ack`, permanently marking the drop acknowledged so republish skips it forever → offline-message delivery suppression.
+**Recommendation.** Store a recipient-signed ACK token (Ed25519 over `domain || drop_key || slot`) and verify it before `mailbox_drop_ack`; OR treat an unauthenticated ACK as a one-tick republish-pause hint; OR set `kad::Record.expires` so a halted republish still leaves the drop alive.
+
+### F34: Outbox row deleted on hand-off to the libp2p queue, not on delivery
+**Severity:** Medium · **Quorum:** 3/3 · **WP-S**
+**Location:** `src/core/node.rs:1380-1402` (`drain_outbox_for`).
+**Description.** The outbox row is deleted after handing the message to the request_response queue; hand-off is not delivery confirmation, so an `OutboundFailure` silently loses the message (the DHT-drop path already uses an ACK pattern).
+**Recommendation.** Defer `outbox_delete` until the response/ack (track in-flight `RequestId → row_id`; re-queue on `OutboundFailure`).
+
+### F25: Mailbox drop TTL is weaker than the documented 7 days
+**Severity:** Low · **Quorum:** 3/3 · **WP-S**
+**Location:** `src/core/node.rs:1759-1764,1806-1811` (`put_mailbox_drop_bytes`); `behaviour.rs:157-161`.
+**Description.** No `expires` is set on the kad record, so drop persistence is bounded by foreign DHT nodes' default TTL, not the sender's intended `expires_at` — store-and-forward (§21) is materially weaker than documented.
+**Recommendation.** Set `kad::Record.expires = now + DEFAULT_DROP_TTL_SECS` on the put; and/or raise the Kademlia record TTL via `kad::Config`.
+
+### F36: Unbounded ratchet-session growth (no idle eviction)
+**Severity:** Low · **Quorum:** 3/3 · **WP-S**
+**Location:** `src/core/node.rs:850-878` (cleanup_tick) + `:37` (`sessions` field); `store.rs` `cleanup_expired`.
+**Description.** The hourly TTL sweep cleans messages/outbox/mailbox/PEX but never evicts `ratchet_sessions` rows or in-memory `self.sessions` entries — one persistent row + HashMap entry per distinct peer ever contacted, retained for the lifetime of the DB/process with no cap.
+**Recommendation.** Idle-session sweep keyed on last-activity (in-memory entries restore lazily from disk); and/or a bound on retained rows. §23 OTPK rate-limit partially blunts the abuse rate (hence Low).
+
+### F26: Sealed-sender HKDF info string is not namespaced
+**Severity:** Low · **Quorum:** 2/3 · **WP-D**
+**Location:** `src/crypto/sealed.rs:62`.
+**Description.** `HKDF_INFO = b"chacha-key-nonce"` is outside the `ME55-*-v1` convention (the salt `ME55-sealed-sender-v1` is namespaced, the info tag is generic) — reuse-prone footgun if another HKDF picks the same generic info under a colliding salt. Not exploitable today.
+**Recommendation.** Rename to `b"ME55-sealed-key-nonce-v1"` (a domain-separator change — needs the crypto gate).
+
+### F27: `INVARIANTS.md` §17 documents stale `zc-chacha-*` NTOR info strings
+**Severity:** Info · **Quorum:** 3/3 · **WP-D**
+**Location:** `src/network/scramble.rs:689,692` vs `audit/INVARIANTS.md` §17.
+**Description.** §17 specifies info strings `zc-chacha-d2l-v1`/`zc-chacha-l2d-v1`; the code uses `ME55-chacha-d2l-v1`/`ME55-chacha-l2d-v1`. Per-direction separation IS correct (F1 is genuinely fixed) — this is documentation drift, but a re-implementation following §17 verbatim would fail to interoperate.
+**Recommendation.** Reconcile §17 to the actual constants; pin them in one named `const`.
+
+### F28: Deniable-sealed sender authenticity rests solely on the established ratchet session
+**Severity:** Info · **Quorum:** 2/3 · **WP-D**
+**Location:** `src/core/node.rs:2306-2318`.
+**Description.** For sealed envelopes the §2 transport-peer cross-check is skipped, and on the deniable-sealed path `verify_sealed` returns the parsed `sender_pid` with no cryptographic check — authenticity then rests entirely on the downstream ratchet AEAD AAD. Correct today (no state-mutating path is reached before a session exists), but unguarded against future refactors.
+**Recommendation.** Add a regression test asserting a deniable-sealed envelope with a mismatched inner `sender_pid` fails ratchet AEAD.
 
 ## End of self-audit

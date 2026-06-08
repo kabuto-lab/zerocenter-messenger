@@ -20,6 +20,18 @@ const PREKEY_SIG_DOMAIN: &[u8] = b"ME55-prekey-v1";
 /// transplanted into the PQ-prekey slot or vice versa (INVARIANTS §1).
 const ML_KEM_PREKEY_SIG_DOMAIN: &[u8] = b"ME55-ml-kem-prekey-v1";
 
+/// WP-W (F13/F17): domain separator for the SIGNED prekey-capability assertion.
+/// Distinct from the prekey / ml-kem separators (INVARIANTS §1).
+const PREKEY_CAP_SIG_DOMAIN: &[u8] = b"ME55-prekey-cap-v1";
+
+/// Prekey-capability suite bits (WP-W F13/F17). A responder asserts EXACTLY the
+/// set of prekey kinds it offers; the initiator verifies the signed assertion so
+/// a stripped `pq_prekey`/`otpk` is detectable (a set bit with a missing field
+/// changes the signed preimage → verification fails).
+pub const SUITE_CLASSICAL: u32 = 1;
+pub const SUITE_OTPK: u32 = 2;
+pub const SUITE_PQ: u32 = 4;
+
 /// ML-KEM-768 encoded sizes per FIPS 203.
 pub const ML_KEM_EK_LEN: usize = 1184;
 pub const ML_KEM_DK_LEN: usize = 2400;
@@ -347,6 +359,32 @@ impl Identity {
     pub fn ml_kem_signature(&self) -> &Signature {
         &self.ml_kem_signature
     }
+
+    /// Sign a prekey-capability assertion over THIS identity's offered prekey
+    /// material (WP-W F13/F17). `suites` MUST exactly match which of (otpk, pq)
+    /// are offered alongside the always-present classical X25519 prekey; the PQ
+    /// `ek` is pulled from self when `SUITE_PQ` is set. Returns the Ed25519 sig
+    /// (recipients verify it against the Ed25519 key embedded in our PeerId).
+    pub fn sign_prekey_capability(
+        &self,
+        suites: u32,
+        otpk_id: Option<i64>,
+        otpk_pub: Option<&[u8; 32]>,
+    ) -> Signature {
+        let ek = if suites & SUITE_PQ != 0 {
+            Some(self.ml_kem_ek_bytes())
+        } else {
+            None
+        };
+        let bytes = prekey_capability_signing_bytes(
+            suites,
+            self.x25519_public().as_bytes(),
+            otpk_id,
+            otpk_pub,
+            ek,
+        );
+        self.sign(&bytes)
+    }
 }
 
 /// Build the canonical bytes that the Ed25519 key signs to attest the prekey.
@@ -375,6 +413,43 @@ pub fn ml_kem_prekey_signing_bytes(ml_kem_ek: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ML_KEM_PREKEY_SIG_DOMAIN.len() + ml_kem_ek.len());
     out.extend_from_slice(ML_KEM_PREKEY_SIG_DOMAIN);
     out.extend_from_slice(ml_kem_ek);
+    out
+}
+
+/// Canonical bytes the responder signs to attest WHICH prekey kinds it offers
+/// (WP-W F13/F17). Binding the suite bits + the actual field bytes makes a
+/// stripped `pq_prekey`/`otpk` detectable: the initiator recomputes these bytes
+/// from what it RECEIVED, and the signature fails to verify if a suite bit is
+/// set but the corresponding field is missing (a shorter preimage). Layout
+/// (length-prefixed where variable):
+///   `DOMAIN || suites_be(4) || x25519_pub(32)`
+///   `  || [SUITE_OTPK: otpk_id_be(8) || otpk_pub(32)]`
+///   `  || [SUITE_PQ:   ek_len_be(4) || ek]`
+pub fn prekey_capability_signing_bytes(
+    suites: u32,
+    x25519_pub: &[u8; 32],
+    otpk_id: Option<i64>,
+    otpk_pub: Option<&[u8; 32]>,
+    ml_kem_ek: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(PREKEY_CAP_SIG_DOMAIN);
+    out.extend_from_slice(&suites.to_be_bytes());
+    out.extend_from_slice(x25519_pub);
+    if suites & SUITE_OTPK != 0 {
+        // Both present when the bit is set; if a strip leaves the bit set but
+        // the field gone, the (shorter) preimage differs and verify fails.
+        if let (Some(id), Some(pubk)) = (otpk_id, otpk_pub) {
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(pubk);
+        }
+    }
+    if suites & SUITE_PQ != 0 {
+        if let Some(ek) = ml_kem_ek {
+            out.extend_from_slice(&(ek.len() as u32).to_be_bytes());
+            out.extend_from_slice(ek);
+        }
+    }
     out
 }
 
@@ -407,6 +482,37 @@ mod tests {
                 id.x25519_signature(),
             )
             .expect("self-signature must verify");
+    }
+
+    #[test]
+    fn prekey_capability_signs_and_strip_is_detectable() {
+        let id = Identity::generate();
+        let suites = SUITE_CLASSICAL | SUITE_PQ; // offering classical + PQ
+        let sig = id.sign_prekey_capability(suites, None, None);
+        // Initiator recomputes from the FULL received material → verifies.
+        let full = prekey_capability_signing_bytes(
+            suites,
+            id.x25519_public().as_bytes(),
+            None,
+            None,
+            Some(id.ml_kem_ek_bytes()),
+        );
+        id.verifying_key()
+            .verify_strict(&full, &sig)
+            .expect("capability sig must verify against full material");
+        // A stripped PQ field (bit still set, ek gone) yields a different
+        // preimage → the signature must NOT verify (strip is detectable).
+        let stripped = prekey_capability_signing_bytes(
+            suites,
+            id.x25519_public().as_bytes(),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            id.verifying_key().verify_strict(&stripped, &sig).is_err(),
+            "stripped PQ field must fail capability verification"
+        );
     }
 
     #[test]

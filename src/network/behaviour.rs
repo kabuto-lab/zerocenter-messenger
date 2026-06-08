@@ -57,6 +57,25 @@ pub struct PrekeyResponse {
     /// X25519 X3DH (existing wire path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_prekey: Option<MlKemPrekey>,
+
+    /// WP-W (F13/F17): the suite bits the responder asserts — exactly which
+    /// prekey kinds (classical/otpk/pq) it is offering. 0 = legacy/pre-WP-W
+    /// peer that sends no capability assertion. `#[serde(default)]` for wire
+    /// compatibility with old peers.
+    #[serde(default)]
+    pub suites: u32,
+
+    /// WP-W (F13/F17): Ed25519 signature over `prekey_capability_signing_bytes`
+    /// (binds `suites` + the offered field bytes), so a MITM/old-responder strip
+    /// of `otpk`/`pq_prekey` is DETECTABLE — the initiator recomputes the bytes
+    /// from what it received and the signature fails to verify on a strip.
+    /// `None` = unsigned legacy peer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_helpers::serde_opt_arr64"
+    )]
+    pub capability_sig: Option<[u8; 64]>,
 }
 
 /// Phase 2 PQ prekey bundle. `ek` is the raw 1184-byte ML-KEM-768

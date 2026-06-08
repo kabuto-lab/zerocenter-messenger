@@ -1,0 +1,147 @@
+# ME55 — мастер-план: от текущего состояния до подписанного APK
+
+> Сквозной план «harden → ship Android», объединяющий результаты swarm-аудита
+> (3 раунда, 24 подтв. находки) и Android-трек (`plans/APK_PLAN.md` / `plans/ANDROID.md`).
+> Создан 2026-06-08. Источник истины по статусу — этот файл + `audit/SELF_AUDIT.md`.
+
+## Контракт автономии (выбран заказчиком 2026-06-08)
+
+| Кто | Что делает |
+|---|---|
+| **Человек (заказчик)** | (1) Провижининг тулчейна — M0 (rustup + Android Studio SDK/NDK/JDK), без него тут нет build/test/commit. (2) **Гейт каждой крипто/wire-правки** (TLA Level 3). (3) Ops: VPS под relay, генерация `MAINTAINER_PUBKEY`, SSH. (4) git-коммиты (нет git на машине). |
+| **Swarm / ассистент (макс. автономия после M0)** | Планирование, рой-анализ/дизайн (Workflow), написание **не-крипто** кода без поштучного гейта, регресс-тесты, прогон `cargo test --lib`, доки, scaffolding Android-обвязки. Крипто/wire — пишет, но коммит/применение после гейта. |
+
+**Жёсткое правило (ENTITY §8):** ни одна крипто/wire-правка не уходит в дерево без (а) гейта человека и (б) зелёного `cargo test --lib`. До M0 любой код — черновик, не верифицирован.
+
+---
+
+## Фаза 0 — База и провижининг
+
+| Шаг | Владелец | Блокер? | DoD |
+|---|---|---|---|
+| **0.1** Записать все 24 находки в `audit/SELF_AUDIT.md` (F13+), расширить scope §27/§17/§G | ассистент (автономно, без тулчейна) | нет | находки зафиксированы с `file:line`, severity, fix-направлением |
+| **0.2** Провижининг: rustup + `aarch64-linux-android` target + Android Studio (SDK/NDK/JDK) + `cargo-tauri`/`cargo-ndk` | **человек** | **ДА** — всё ниже ждёт | `cargo build` и `cargo test --lib` (119/119) идут локально |
+| **0.3** Зафиксировать зелёную базу desktop: `cargo test --lib` 119/119 | ассистент | нет (после 0.2) | базовый прогон зелёный, снимок до правок |
+
+> До 0.2 ассистент может: писать черновики правок, гонять рой (read-only), писать доки/тесты «вслепую». Верификация — только после 0.2.
+
+---
+
+## Фаза H — Hardening (24 находки → 7 work-packages)
+
+Порядок — по severity и кластеру первопричины. Каждый WP = один TLA-инкремент с гейтом.
+Каждый WP **обязан**: сохранить `cargo test --lib` зелёным + **добавить регресс-тест**, пиннящий фикс.
+
+### WP-G — Group-control authority §25 ⚠️ ПЕРВЫМ (1 Critical + 3 High + 1 Low)
+- **Находки:** C1 founder-takeover; H1/H2 SKD install без watermark; H3 Leave-replay; R1-L7 GroupControl version lever + unsigned SenderKeyDistribution.
+- **Файлы:** `core/node.rs` (`process_group_control` арки CreateGroup/SenderKeyDistribution/Leave), `storage/store.rs` (`group_upsert`; новый watermark-стейт), `protocol/group.rs`.
+- **Суть фикса:** founder_pid **write-once** per group_id (`group_get`-precheck / INSERT-OR-IGNORE); per-(group,sender) `(epoch,index)` watermark для SKD-install; per-(group,member) last-Leave-epoch; epoch-монотонность во всех арках; подписать `SenderKeyDistribution`.
+- **Wire/at-rest:** ⚠️ да — бамп group-control домен-сепаратора (напр. `ME55-group-ctrl-v2`) + `ver` поле; миграция схемы (`storage-migration`, PRAGMA user_version).
+- **Рой:** `crypto-sentinel` + `wire-protocol-architect` дизайн → `red-team` верификация фикса (что takeover закрыт).
+- **Гейт:** крипто+wire → человек. **DoD:** PoC-takeover из C1 больше не проходит (регресс-тест); SKD/Leave-replay отбиваются.
+
+### WP-W — PQ-downgrade hardening (1 High + 1 Medium)
+- **Находки:** R1-H1 `pq_prekey`-strip fails-OPEN; R1-M5 prekey proto-id capability.
+- **Файлы:** `network/behaviour.rs` (PrekeyResponse), `core/node.rs` (X3DH hello/derive), `crypto/x3dh.rs`.
+- **Суть:** свернуть transcript-hash полного PrekeyResponse (вкл. наличие `pq_prekey`) в HKDF info/salt X3DH → strip даёт другой SK и fail-closed; **либо** подписанная capability-аттестация. Расширить scope §27 в доках.
+- **Wire:** ⚠️ да — бамп `/ME55/prekey/<ver>` или X3DH info. **Рой:** `crypto-sentinel` дизайн → `red-team`. **Гейт:** человек.
+- **DoD:** strip `pq_prekey` → сессия НЕ встаёт молча классической (регресс-тест).
+
+### WP-K — Key & session lifecycle (1 High + 1 High + 1 Medium)
+- **Находки:** R1-H2 ephemeral-DEK silent fallback; R3-3 signed-prekey не ротируется; R3-4 offline-outbox не persist'ит сессию.
+- **Файлы:** `crypto/keyring.rs` + `entry.rs` (fail-closed/`--allow-ephemeral-dek`); `core/identity.rs` + `node.rs` (ротация signed-prekey: current+previous, расписание); `node.rs` `try_send_or_queue` (persist_session до постановки ciphertext).
+- **Связь с Android:** desktop-половина DEK-фикса здесь; Keystore-бэкенд — в Android M4.
+- **Wire/at-rest:** prekey-ротация — additive; DEK-фикс меняет поведение запуска, не формат.
+- **Гейт:** крипто → человек. **DoD:** keyring-недоступен → hard-fail (не тихий ephemeral); prekey ротируется; рестарт-then-drain продолжает ту же сессию.
+
+### WP-N — Network trust hardening (2 High + 1 Low)
+- **Находки:** R3-1 PEX poisoning/eclipse; R3-2 open relay; R3-7 `min_client_version` inert.
+- **Файлы:** `core/node.rs` (PEX writeback в `ConnectionEstablished`; min-version проверка), `network/behaviour.rs` (relay `Config` ACL), `storage/store.rs` (peer_cache schema: source/per-/24 cap).
+- **Суть:** writeback **только outbound-dial к проверенному seed**; ранг PEX **ниже** подписанного манифеста; cap per-/24; relay-reservation ACL (контакт-лист / obfs-token); читать и применять `min_client_version`.
+- **Wire:** нет (поведение discovery). **Рой:** `network-transport` дизайн → `red-team` (eclipse-сценарий). **Гейт:** транспорт — лёгкий гейт (не крипто-ядро).
+- **DoD:** 50 Sybil-inbound не вытесняют seed'ы; relay не форвардит произвольным пирам.
+
+### WP-R — Ratchet/megolm auth & persist ordering (2 Medium)
+- **Находки:** R1-M3 `try_skipped` mutation-before-auth; R1-M4 zero-nonce reuse при persist-fail.
+- **Файлы:** `crypto/ratchet.rs` (`try_skipped`: peek → decrypt → remove **только** на Ok); `core/node.rs` + `crypto/megolm.rs` (persist **до** отправки; persist-fail = hard send-fail).
+- **Wire:** нет. **Гейт:** крипто → человек. **DoD:** deniable-mode инъекция не выселяет skipped-ключ; persist-fail не отправляет ciphertext.
+
+### WP-S — Storage & mailbox durability (1 Medium + 1 Medium + 2 Low)
+- **Находки:** R1-M6 F12 неатомичная миграция; R2-M1 mailbox ACK не аутентифицирован; R2-L1 mailbox TTL без `expires`; R3-8 session-count неограничен.
+- **Файлы:** `storage/store.rs` (атомарная миграция; idle-session sweep), `core/node.rs` + `network/mailbox.rs` (recipient-signed ACK-токен; `kad::Record.expires`).
+- **Wire:** ACK-токен — additive (домен-сепаратор новый). **Рой:** `storage-migration` + `network-transport`. **Гейт:** лёгкий. **DoD:** подделанный ACK отвергается; миграция идемпотентна; сессии выселяются по idle.
+
+### WP-D — Docs & hygiene (2 Low + 2 Info)
+- **Находки:** R2-L2 sealed HKDF info namespace; R2-I1 scramble §17 doc-drift; R3-Info chmod→Windows ACL (Windows — основная платформа!); §27 doc scope.
+- **Файлы:** `crypto/sealed.rs` (const rename), `audit/INVARIANTS.md` §17/§27, `core/identity.rs` (Windows DACL в `save()`).
+- **Гейт:** const-rename — крипто (домен-сепаратор!) → человек; доки — автономно. **DoD:** доки сходятся с кодом; identity.json защищён и на Windows.
+
+---
+
+## Фаза A — Android (после Фазы H; детали в `plans/APK_PLAN.md`)
+
+| Веха | Что | Связь с Фазой H |
+|---|---|---|
+| **M0** | Тулчейн зелёный, ядро линкуется под `aarch64` | = Шаг 0.2 (общий) |
+| **M1** | Каркас Tauri-mobile (`mobile_entry_point`, перенос `dist/`) | — |
+| **M2** | Нода на телефоне + DM по LAN (mDNS) | — |
+| **M3** ★ | Relay-VPS развёрнут + интернет Android↔ПК (4G→relay→ПК) | нужен `MAINTAINER_PUBKEY` из WP-N |
+| **M4** | Android Keystore DEK-бэкенд | **дополняет WP-K** (desktop-половина уже сделана) |
+| **M5** ⚠ | Приём в фоне (foreground Service) — самая трудная | — |
+| **M6** ★ | Продуктизация + **подписанный APK** + финальный `red-team`-проход | повторный swarm-audit включает фиксы Фазы H |
+
+---
+
+## Критический путь (end-to-end)
+
+```
+Фаза 0:  0.1(findings)║автономно   0.2(provision)═человек ─► 0.3(green base)
+                                                  │
+Фаза H:  WP-G(Critical) ─► WP-W,WP-K,WP-N(High) ─► WP-R,WP-S(Medium) ─► WP-D
+         (каждый: TLA + крипто-гейт + регресс-тест + cargo test --lib зелёный)
+                                                  │
+Фаза A:  M0(=0.2) ─► M1 ─► M2 ─┬─► M3 ★ интернет-связь (нужен MAINTAINER_PUBKEY ← WP-N)
+                               └─► M4(Keystore ← WP-K) ─► M5(фон) ─► M6 ★ подписанный APK
+```
+
+- **Можно параллелить:** не-крипто WP (WP-N transport, WP-S storage, WP-D docs) идут роем параллельно крипто-WP, которые гейтятся последовательно.
+- **Ранний демо-результат:** M3 (Android↔ПК через интернет). **Финал:** M6.
+
+---
+
+## Сквозные дисциплины
+
+1. **Регресс-гейт:** после каждого WP/M — `cargo test --lib` (база 119/119) + новые тесты фикса. Красный тест = стоп.
+2. **Wire-бампы дёшево СЕЙЧАС:** userbase нет (`MAINTAINER_PUBKEY` placeholder), поэтому WP-G/WP-W/WP-S wire-изменения делать до релиза, пока нет требования обратной совместимости.
+3. **Swarm-чекпойнты (ENTITY §9.1):** дизайн каждого крипто-WP — рой `find→adversarial verify`; перед M6 — финальный `Swarm, audit:` повторно по изменённым модулям.
+4. **Гейт человека:** крипто/wire-файлы — подтверждение перед записью; транспорт/storage/доки — лёгкий гейт или автономно.
+5. **Без git тут:** ассистент правит файлы; коммиты/пуш — человек (author `kabuto-lab` / `hdart.ru@gmail.com`, `-c safe.directory`).
+7. **Координированный wire-bump (интеграция всех WP — батчить В ОДИН).** Четыре правки меняют wire/at-rest деривацию; пре-релиз (нет userbase) их надо свести в ОДИН протокол-версионный бамп, а не 4 флаг-дея: (a) WP-G — `GROUP_CTRL_DOMAIN_SEPARATOR_V2` + `ver:u32` + подписанный SKD; (b) WP-W — `/ME55/prekey/2.0.0` + `pq_mandatory` + capability-поля; (c) WP-K — `x3dh_identity_pub` в FirstMessageHello (DH2-операнд); (d) WP-D F26 — переименование sealed HKDF-info (`ME55-sealed-key-nonce-v1`). Все четыре проходят крипто-гейт ВМЕСТЕ, один регресс-прогон, одна запись «v2 wire» в ROADMAP. Последовательность гейтов: миграционная лестница (§6) → подписи/домен-сепараторы → node.rs enforcement-арки → wire-поля → регресс-тесты 119+.
+
+6. **Аллокация версий миграций (выявлено WP-N design):** независимый дизайн WP столкнул номера — WP-G и WP-K оба брали `1→2`. Канон: **WP-G `1→2`** (group watermarks) → **WP-K `2→3`** (dek_fingerprint / prekey_gen / key_transitions) → **WP-N `3→4`** (peer_cache columns). Применять лестницей в `store.rs::open`, каждый шаг гейтится `< target` и идёт по порядку (v1-БД проходит все), номер не перепрыгивать — иначе пропущенный предшественник тихо не выполнится.
+
+---
+
+## Трекер статуса
+
+- [x] 0.1 SELF_AUDIT.md (F13–F36 записаны 2026-06-08; F1 помечен RESOLVED) ✅
+- [x] T1/B5 черновик Android-манифеста (`plans/android-manifest-snippet.xml`) ✅
+- [x] 0.2 Провижининг тулчейна ✅ (2026-06-08: Rust 1.96 + 4 android targets, NDK r27c, JDK21 JBR, SDK API36, VC++ msvc; env set)
+- [x] 0.3 Зелёная база ✅ **`cargo test --lib` = 145/145** (не 119 — дерево выросло)
+- [~] WP-G Group authority (Critical) — design CONVERGED + **IMPL IN PROGRESS** (storage substrate done, 152/152 green):
+   - Step 1 ✅ `group_upsert` founder write-once + epoch MAX
+   - Step 2 ✅ watermark tables + atomic `user_version 1→2` migration + accessors (`their_sender_watermark_get`/`install_atomic`/`group_leave_epoch_*`) + `group_forget` cascade / `their_sender_key_delete` retain
+   - Step 3 ✅ megolm `gen` counter + `SenderChain::rotated()` + `current_bundle` carries gen (153/153; serde-default backward-compat verified)
+   - Step 4 ✅ group.rs signed-SKD: `DOMAIN_V2`/`VER_CURRENT`, SKD `ver`+`skd_sig`, `canonical_skd_bytes`, `new_sender_key_distribution_signed`, `verify_skd` (anti-re-attribution, returns signed (epoch,gen)), verify_signature SKD→BadSignature; transitional unsigned ctor kept (154/154)
+   - Steps 5-8 ✅ node arms wired: CreateGroup loud-reject (F20) · SKD arm verify_skd→epoch-floor→chain-identity gate→install_atomic (F21/F22) · Leave epoch gate (F23) · send sites emit signed SKD + `rotated()`
+   - Step 9 ✅ gate decision extracted to pure `skd_gate_decision` + 5 adversarial tests (bootstrap/replay/advance/rotation/stale)
+   - **✅ WP-G COMPLETE — all 9 steps implemented & verified. `cargo test --lib` 159/159; aarch64 cross-build green. Critical founder-takeover + F19/F21/F22/F23 closed.** Residual: 2-node e2e integration test (M2+). SELF_AUDIT updated.
+- [~] WP-W PQ-downgrade — **design RESOLVED** (`plans/WP-W-SPEC.md`); F13 reclassified High→Medium (Noise-transport); needs §4 deployment decision (pq_mandatory default?). **IMPL IN PROGRESS** (160/160): Step 1 ✅ identity capability-signing (`prekey_capability_signing_bytes`/`sign_prekey_capability` + strip-detectable test) · Steps 2-3 ✅ PrekeyResponse `suites`+`capability_sig` fields + responder signs. Next: Step 4 initiator verify (cap-sig + bit↔field consistency, crypto·GATE) · Step 5 TOFU pin · Step 6 `/ME55/prekey/2.0.0`+`pq_mandatory`
+- [~] WP-K Key/session lifecycle — **design CONVERGED** (`plans/WP-K-SPEC.md`); folds trial-decrypt-before-seed (DEK) + wire-carried initiator prekey pubkey (DH2 fix); impl blocked on M0 + crypto-gate
+- [~] WP-N Network trust — **design CONVERGED** (`plans/WP-N-SPEC.md`); F29 eclipse fix held; F30 reframed (public relay inherently open → global rate-limit, not ACL); DNSADDR re-dialable; cross-WP migration allocation fixed (§Дисциплины 6)
+- [~] WP-R Ratchet/megolm ordering — **design CONVERGED** (`plans/WP-R-SPEC.md`); F15 sound, F16 extended to `deliver_kind_to_member` (all emission sites)
+- [~] WP-S Storage/mailbox — **design CONVERGED** (`plans/WP-S-SPEC.md`); F36 eviction made mailbox-poll-aware, F24 ACK gets per-drop discriminator
+- [x] WP-D Docs/hygiene — spec `plans/WP-D-SPEC.md` ✅
+
+**▶ HARDENING DESIGN PHASE COMPLETE (2026-06-08):** all 7 WP specs on disk (G/W/K/N/R/S/D), each adversarially design-verified + consolidated. Implementation of ALL of them blocked on M0 (`provision.ps1`) + crypto-gates. Next autonomous step requires the toolchain — design envelope fully spent.
+- [ ] M1 · [ ] M2 · [ ] M3 ★ · [ ] M4 · [ ] M5 · [ ] M6 ★ (подписанный APK)

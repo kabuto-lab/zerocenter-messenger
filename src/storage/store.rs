@@ -443,6 +443,61 @@ impl MessageStore {
             [],
         )?;
 
+        // F21/F22 (WP-G): replay watermark for peers' group sender chains.
+        // Records the highest `(epoch, gen)` AND the chain identity `verify_pub`
+        // we have installed per (group, peer). A SenderKeyDistribution that
+        // rewinds the chain or replays an old bundle is rejected (gen <= stored
+        // on the SAME verify_pub) while a genuine rotation (NEW verify_pub) is
+        // accepted. Holds only integers + public verify keys — NO secret
+        // material — so it is NOT routed through encrypt_at_rest.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS their_sender_watermarks (
+                group_id   BLOB NOT NULL,
+                peer_id    BLOB NOT NULL,
+                epoch      INTEGER NOT NULL,
+                gen        INTEGER NOT NULL,
+                verify_pub BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (group_id, peer_id)
+            )",
+            [],
+        )?;
+        // F23 (WP-G): highest Leave epoch applied per (group, member), so a
+        // captured signed Leave cannot be replayed to evict a member who has
+        // since been re-added.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS group_leave_watermark (
+                group_id    BLOB NOT NULL,
+                member_pid  BLOB NOT NULL,
+                leave_epoch INTEGER NOT NULL,
+                applied_at  INTEGER NOT NULL,
+                PRIMARY KEY (group_id, member_pid)
+            )",
+            [],
+        )?;
+
+        // F21/F22/F23 (WP-G) one-time backfill (user_version 1 -> 2). Seed a
+        // floor watermark for every pre-existing their_sender_keys row so a
+        // legacy chain accepts the next genuine bundle: floor (epoch=0, gen=0,
+        // empty verify_pub) == "no known chain identity yet -> accept-and-seed".
+        // INSERT OR IGNORE makes a crash-retry a no-op. Placed AFTER the group
+        // tables exist (their_sender_keys is the SELECT source); the DDL above is
+        // created unconditionally, and the version bump rides in ONE transaction
+        // with the backfill for atomicity (the F18 lesson).
+        let wm_version: i64 =
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if wm_version < 2 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO their_sender_watermarks
+                     (group_id, peer_id, epoch, gen, verify_pub, updated_at)
+                 SELECT group_id, peer_id, 0, 0, X'', ?1 FROM their_sender_keys",
+                params![chrono_time()],
+            )?;
+            tx.execute("PRAGMA user_version = 2", [])?;
+            tx.commit()?;
+        }
+
         // Create indexes
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_recipient ON messages(recipient)",
@@ -1158,13 +1213,18 @@ impl MessageStore {
         epoch: u64,
     ) -> Result<()> {
         let now = chrono_time();
+        // F20 (WP-G): `founder_pid` is WRITE-ONCE — it is deliberately NOT in the
+        // ON CONFLICT … SET list, so a second CreateGroup for an existing group_id can
+        // never overwrite the stored founder and seize §25 authority. `epoch` is monotone
+        // (`MAX`) so a re-create cannot reset §25.3 epoch back to 0. This SQL clause is the
+        // defence-in-depth backstop; the explicit loud rejection on a founder mismatch lives
+        // in the node `CreateGroup` arm (WP-G Step 5).
         self.conn.execute(
             "INSERT INTO groups (group_id, name, founder_pid, epoch, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(group_id) DO UPDATE SET
                  name = excluded.name,
-                 founder_pid = excluded.founder_pid,
-                 epoch = excluded.epoch",
+                 epoch = MAX(epoch, excluded.epoch)",
             params![&group_id[..], name, founder_pid, epoch as i64, now],
         )?;
         Ok(())
@@ -1260,22 +1320,35 @@ impl MessageStore {
     /// (self-leave) and after receiving a remove-me MembershipUpdate.
     /// Group-message history rows are kept for local audit.
     pub fn group_forget(&self, group_id: &crate::protocol::GroupId) -> Result<()> {
-        self.conn.execute(
+        // One transaction so a crash cannot leave an orphan watermark outliving
+        // its group (WP-G). Whole-group teardown DOES cascade the watermarks
+        // (unlike the per-member their_sender_key_delete, which retains them).
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM their_sender_keys WHERE group_id = ?1",
             params![&group_id[..]],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM my_sender_keys WHERE group_id = ?1",
             params![&group_id[..]],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM group_members WHERE group_id = ?1",
             params![&group_id[..]],
         )?;
-        self.conn.execute(
+        tx.execute(
+            "DELETE FROM their_sender_watermarks WHERE group_id = ?1",
+            params![&group_id[..]],
+        )?;
+        tx.execute(
+            "DELETE FROM group_leave_watermark WHERE group_id = ?1",
+            params![&group_id[..]],
+        )?;
+        tx.execute(
             "DELETE FROM groups WHERE group_id = ?1",
             params![&group_id[..]],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1374,6 +1447,112 @@ impl MessageStore {
         self.conn.execute(
             "DELETE FROM their_sender_keys WHERE group_id = ?1 AND peer_id = ?2",
             params![&group_id[..], peer_id],
+        )?;
+        // NOTE (WP-G): we deliberately do NOT delete the their_sender_watermarks
+        // row here. Retaining the (epoch, gen) high-water mark across a per-member
+        // chain delete closes the remove-then-readd replay window (a captured old
+        // bundle cannot reinstall after the peer rejoins the same group_id). The
+        // whole-group teardown path (group_forget) DOES cascade the watermark.
+        Ok(())
+    }
+
+    /// F21/F22 (WP-G): the highest `(epoch, gen)` and chain identity
+    /// (`verify_pub`) installed for this peer's sender chain. Returns the floor
+    /// `(0, 0, [])` when absent — NEVER unwraps (a peer with no prior SKD cannot
+    /// trigger a panic), and the install gate treats the floor as accept-and-seed.
+    pub fn their_sender_watermark_get(
+        &self,
+        group_id: &crate::protocol::GroupId,
+        peer_id: &[u8],
+    ) -> Result<(u64, u64, Vec<u8>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT epoch, gen, verify_pub FROM their_sender_watermarks
+             WHERE group_id = ?1 AND peer_id = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![&group_id[..], peer_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .ok();
+        Ok(row.unwrap_or((0, 0, Vec::new())))
+    }
+
+    /// F21/F22 (WP-G): install a peer's verified sender-chain bundle AND advance
+    /// its replay watermark in ONE transaction, so the chain blob and the
+    /// `(epoch, gen, verify_pub)` watermark can never diverge on a crash (the
+    /// F18-class hazard). Callers MUST have verified the SKD signature and passed
+    /// the install gate first. `state_plaintext` is the JSON of
+    /// `crypto::megolm::ReceiverChain`, AEAD-wrapped here.
+    pub fn their_sender_key_install_atomic(
+        &self,
+        group_id: &crate::protocol::GroupId,
+        peer_id: &[u8],
+        state_plaintext: &[u8],
+        epoch: u64,
+        gen: u64,
+        verify_pub: &[u8],
+    ) -> Result<()> {
+        let blob = self.encrypt_at_rest(state_plaintext);
+        let now = chrono_time();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO their_sender_keys
+             (group_id, peer_id, state_blob, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![&group_id[..], peer_id, blob, now],
+        )?;
+        tx.execute(
+            "INSERT INTO their_sender_watermarks
+                 (group_id, peer_id, epoch, gen, verify_pub, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(group_id, peer_id) DO UPDATE SET
+                 epoch = excluded.epoch,
+                 gen = excluded.gen,
+                 verify_pub = excluded.verify_pub,
+                 updated_at = excluded.updated_at",
+            params![&group_id[..], peer_id, epoch as i64, gen as i64, verify_pub, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// F23 (WP-G): the highest Leave epoch applied for this member of this
+    /// group, or `None` if no Leave has been applied. A Leave whose signed epoch
+    /// is `<=` this must be rejected (replay of an old, captured Leave).
+    pub fn group_leave_epoch_get(
+        &self,
+        group_id: &crate::protocol::GroupId,
+        member_pid: &[u8],
+    ) -> Result<Option<u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT leave_epoch FROM group_leave_watermark
+             WHERE group_id = ?1 AND member_pid = ?2",
+        )?;
+        let v: Option<i64> = stmt
+            .query_row(params![&group_id[..], member_pid], |r| r.get(0))
+            .ok();
+        Ok(v.map(|e| e as u64))
+    }
+
+    /// F23 (WP-G): record a monotone (`MAX`) Leave epoch for a member.
+    pub fn group_leave_epoch_record(
+        &self,
+        group_id: &crate::protocol::GroupId,
+        member_pid: &[u8],
+        leave_epoch: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO group_leave_watermark
+                 (group_id, member_pid, leave_epoch, applied_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(group_id, member_pid) DO UPDATE SET
+                 leave_epoch = MAX(leave_epoch, excluded.leave_epoch),
+                 applied_at = excluded.applied_at",
+            params![&group_id[..], member_pid, leave_epoch as i64, chrono_time()],
         )?;
         Ok(())
     }
@@ -2116,6 +2295,134 @@ mod tests {
         assert_eq!(row2.name, "team-alpha-v2");
         assert_eq!(row2.epoch, 3);
         assert_eq!(row2.created_at, row.created_at, "created_at preserved on upsert");
+    }
+
+    #[test]
+    fn group_upsert_founder_is_write_once() {
+        // F20 (WP-G) regression: a second CreateGroup for an existing group_id, signed by a
+        // DIFFERENT member, must NOT overwrite the stored founder_pid (no authority takeover),
+        // and must NOT lower the epoch (no §25.3 monotonicity reset).
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+
+        let g = gid(0xF2);
+        let real_founder = [0x11u8; 38];
+        let attacker = [0x99u8; 38];
+
+        store.group_upsert(&g, "real", &real_founder, 5).unwrap();
+
+        // Attacker re-creates the same group_id with their own pid and a reset epoch=0.
+        store.group_upsert(&g, "hijacked", &attacker, 0).unwrap();
+
+        let row = store.group_get(&g).unwrap().expect("present");
+        assert_eq!(row.founder_pid, real_founder.to_vec(), "founder must be write-once");
+        assert_eq!(row.epoch, 5, "epoch must never be lowered by a re-create");
+    }
+
+    #[test]
+    fn their_sender_watermark_get_floor_when_absent() {
+        // F21/F22: a peer with no prior SKD returns the floor, never panics.
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let (epoch, gen, vp) =
+            store.their_sender_watermark_get(&gid(0x5A), &[7u8; 38]).unwrap();
+        assert_eq!((epoch, gen), (0, 0));
+        assert!(vp.is_empty());
+    }
+
+    #[test]
+    fn their_sender_key_install_atomic_writes_blob_and_watermark() {
+        // F21/F22: install writes the chain blob AND advances the watermark together.
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let g = gid(0x5B);
+        let peer = [8u8; 38];
+        let vp = [0xABu8; 32];
+        store
+            .their_sender_key_install_atomic(&g, &peer, b"chain-json", 3, 5, &vp)
+            .unwrap();
+        assert_eq!(
+            store.their_sender_key_load(&g, &peer).unwrap().unwrap(),
+            b"chain-json".to_vec()
+        );
+        let (epoch, gen, got_vp) =
+            store.their_sender_watermark_get(&g, &peer).unwrap();
+        assert_eq!((epoch, gen), (3, 5));
+        assert_eq!(got_vp, vp.to_vec());
+    }
+
+    #[test]
+    fn their_sender_key_delete_retains_watermark() {
+        // F21 conflict-resolution: per-member delete drops the chain blob but
+        // RETAINS the (epoch, gen) high-water mark (closes remove+readd replay).
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let g = gid(0x5E);
+        let peer = [11u8; 38];
+        store
+            .their_sender_key_install_atomic(&g, &peer, b"c", 2, 3, &[2u8; 32])
+            .unwrap();
+        store.their_sender_key_delete(&g, &peer).unwrap();
+        assert!(store.their_sender_key_load(&g, &peer).unwrap().is_none());
+        let (e, gn, _) = store.their_sender_watermark_get(&g, &peer).unwrap();
+        assert_eq!((e, gn), (2, 3), "watermark retained across per-member delete");
+    }
+
+    #[test]
+    fn group_leave_epoch_record_is_monotone() {
+        // F23: a lower replayed Leave epoch cannot lower the stored high-water mark.
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let g = gid(0x5C);
+        let m = [9u8; 38];
+        assert_eq!(store.group_leave_epoch_get(&g, &m).unwrap(), None);
+        store.group_leave_epoch_record(&g, &m, 4).unwrap();
+        store.group_leave_epoch_record(&g, &m, 2).unwrap(); // replay of older Leave
+        assert_eq!(store.group_leave_epoch_get(&g, &m).unwrap(), Some(4));
+    }
+
+    #[test]
+    fn group_forget_cascades_watermarks() {
+        // WP-G: whole-group teardown removes the watermark rows too (no orphans).
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let g = gid(0x5D);
+        let peer = [10u8; 38];
+        store.group_upsert(&g, "g", &[1u8; 38], 0).unwrap();
+        store
+            .their_sender_key_install_atomic(&g, &peer, b"c", 1, 1, &[1u8; 32])
+            .unwrap();
+        store.group_leave_epoch_record(&g, &peer, 1).unwrap();
+        store.group_forget(&g).unwrap();
+        let (e, gn, _) = store.their_sender_watermark_get(&g, &peer).unwrap();
+        assert_eq!((e, gn), (0, 0), "watermark gone after forget");
+        assert_eq!(store.group_leave_epoch_get(&g, &peer).unwrap(), None);
+    }
+
+    #[test]
+    fn migration_v2_backfills_watermark_for_legacy_their_sender_keys() {
+        // WP-G migration: a pre-WP-G their_sender_keys row gets a floor watermark
+        // seeded on the 1->2 backfill (so legacy chains accept the next bundle).
+        let dir = tempdir().unwrap();
+        let g = gid(0x6A);
+        let peer = [12u8; 38];
+        {
+            let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+            store.their_sender_key_save(&g, &peer, b"legacy-chain").unwrap();
+            // Force the WP-G backfill to re-run on next open (simulate pre-WP-G db).
+            store.conn.execute("PRAGMA user_version = 1", []).unwrap();
+            // Remove the watermark the install path would have created, leaving a
+            // bare legacy chain row exactly as a pre-WP-G build would have.
+            store
+                .conn
+                .execute("DELETE FROM their_sender_watermarks", [])
+                .unwrap();
+        }
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let (epoch, gen, vp) =
+            store.their_sender_watermark_get(&g, &peer).unwrap();
+        assert_eq!((epoch, gen), (0, 0));
+        assert!(vp.is_empty(), "legacy backfill seeds empty verify_pub (accept-and-seed)");
     }
 
     #[test]

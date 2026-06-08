@@ -90,6 +90,11 @@ pub struct SenderKeyBundle {
     pub chain_key: [u8; 32],
     pub index: u32,
     pub verify_pub: [u8; 32],
+    /// Monotonic rotation generation (F21/WP-G). Lets the install gate tell a
+    /// genuine rotation apart from a replay of an older bundle. `#[serde(default)]`
+    /// so pre-WP-G bundles (no field on the wire) deserialize as gen 0.
+    #[serde(default)]
+    pub gen: u64,
 }
 
 /// Wire-form of a single encrypted group message. Embedded in the
@@ -119,6 +124,10 @@ pub struct SenderChain {
     /// Raw 32-byte Ed25519 signing-key seed. Reconstructed on demand
     /// via `SigningKey::from_bytes`.
     sign_priv: [u8; 32],
+    /// Monotonic rotation generation (F21/WP-G); 0 for a never-rotated chain.
+    /// `#[serde(default)]` so pre-WP-G stored blobs load as gen 0.
+    #[serde(default)]
+    gen: u64,
 }
 
 impl SenderChain {
@@ -132,7 +141,29 @@ impl SenderChain {
             chain_key,
             index: 0,
             sign_priv: signing.to_bytes(),
+            gen: 0,
         }
+    }
+
+    /// Rotate to a FRESH chain on a membership change (e.g. a member leaving)
+    /// where the group epoch does NOT bump. A new random chain_key + new Ed25519
+    /// keypair give the rotated chain a DISTINCT `verify_pub` (chain identity),
+    /// so a recipient accepts it as a genuine new chain even at the same epoch
+    /// and index 0 — while a replay of an OLD bundle (same verify_pub, gen <=
+    /// stored) is still rejected by the install gate (F21/WP-G). `gen` increases
+    /// monotonically so successive rotations are ordered.
+    pub fn rotated(prev_gen: u64) -> Self {
+        let mut chain = Self::new();
+        chain.gen = prev_gen.saturating_add(1);
+        if chain.gen == u64::MAX {
+            tracing::warn!("megolm sender-chain gen reached u64::MAX ceiling");
+        }
+        chain
+    }
+
+    /// Monotonic rotation generation of this chain (0 = never rotated).
+    pub fn gen(&self) -> u64 {
+        self.gen
     }
 
     /// Current message index — the value the NEXT `encrypt` call
@@ -151,6 +182,7 @@ impl SenderChain {
             chain_key: self.chain_key,
             index: self.index,
             verify_pub: signing.verifying_key().to_bytes(),
+            gen: self.gen,
         }
     }
 
@@ -403,6 +435,24 @@ mod tests {
         let out = r.decrypt(&msg, AD).unwrap();
         assert_eq!(out, b"hello");
         assert_eq!(r.next_index(), 1);
+    }
+
+    #[test]
+    fn rotated_chain_has_incremented_gen_and_fresh_identity() {
+        // F21/WP-G: a rotation restarts at index 0 with a DISTINCT chain identity
+        // (verify_pub) and an incremented gen, so the install gate can accept it
+        // as a genuine new chain while still rejecting a same-chain replay.
+        let base = SenderChain::new();
+        assert_eq!(base.gen(), 0);
+        let b0 = base.current_bundle();
+
+        let rot = SenderChain::rotated(base.gen());
+        assert_eq!(rot.gen(), 1);
+        let b1 = rot.current_bundle();
+        assert_eq!(b1.gen, 1);
+        assert_eq!(b1.index, 0, "rotation restarts at index 0");
+        assert_ne!(b1.verify_pub, b0.verify_pub, "rotation = distinct chain identity");
+        assert_ne!(b1.chain_key, b0.chain_key);
     }
 
     #[test]

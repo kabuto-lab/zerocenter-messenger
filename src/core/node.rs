@@ -1108,11 +1108,28 @@ impl P2PNode {
                         ek: self.identity.ml_kem_ek_bytes().to_vec(),
                         signature: self.identity.ml_kem_signature().to_bytes(),
                     });
+                    // WP-W (F13/F17): assert EXACTLY the prekey kinds we offer and
+                    // sign that assertion, so a downstream strip of otpk/pq_prekey
+                    // is detectable by the initiator.
+                    let suites = crate::core::identity::SUITE_CLASSICAL
+                        | if otpk_bundle.is_some() { crate::core::identity::SUITE_OTPK } else { 0 }
+                        | if pq_prekey.is_some() { crate::core::identity::SUITE_PQ } else { 0 };
+                    let capability_sig = Some(
+                        self.identity
+                            .sign_prekey_capability(
+                                suites,
+                                otpk_bundle.as_ref().map(|o| o.id),
+                                otpk_bundle.as_ref().map(|o| &o.x25519_public),
+                            )
+                            .to_bytes(),
+                    );
                     let resp = PrekeyResponse {
                         x25519_public: *self.identity.x25519_public().as_bytes(),
                         signature: self.identity.x25519_signature().to_bytes(),
                         otpk: otpk_bundle,
                         pq_prekey,
+                        suites,
+                        capability_sig,
                     };
                     if swarm
                         .behaviour_mut()
@@ -2676,6 +2693,26 @@ impl P2PNode {
                     return;
                 }
                 let Some(ref store) = self.message_store else { return };
+                // F20 (WP-G): founder authority is write-once. If we already hold
+                // this group under a DIFFERENT founder, this is a takeover attempt
+                // (or malicious re-create) — reject loudly, touch nothing.
+                // (`group_upsert` is also a silent SQL backstop for this.)
+                match store.group_get(group_id) {
+                    Ok(Some(existing)) if existing.founder_pid != *founder_pid => {
+                        warn!(
+                            "CreateGroup for existing group {} with a DIFFERENT founder — \
+                             rejecting founder-takeover attempt from {}",
+                            hex::encode(group_id),
+                            sender
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("group_get failed: {}", e);
+                        return;
+                    }
+                    _ => {}
+                }
                 if let Err(e) = store.group_upsert(group_id, name, founder_pid, *epoch) {
                     warn!("group_upsert failed: {}", e);
                     return;
@@ -2772,11 +2809,21 @@ impl P2PNode {
                     self.send_my_bundle_to(swarm, &group_id_local, added_pid);
                 }
             }
-            GroupControl::SenderKeyDistribution {
-                group_id,
-                bundle,
-                epoch: _,
-            } => {
+            GroupControl::SenderKeyDistribution { group_id, bundle, .. } => {
+                let sender_bytes = sender.to_bytes();
+                // F19/WP-G: verify the inner SKD signature against the DR-verified
+                // sender BEFORE trusting (epoch, gen, verify_pub, chain_key). This
+                // is the ONLY source of the (epoch, gen) the gate trusts.
+                let (skd_epoch, skd_gen) = match ctrl.verify_skd(&sender_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(
+                            "SenderKeyDistribution from {} failed verify_skd ({}) — ignoring",
+                            sender, e
+                        );
+                        return;
+                    }
+                };
                 let Some(ref store) = self.message_store else { return };
                 let members = match store.group_members(group_id) {
                     Ok(m) => m,
@@ -2785,7 +2832,6 @@ impl P2PNode {
                         return;
                     }
                 };
-                let sender_bytes = sender.to_bytes();
                 if !members.iter().any(|m| m == &sender_bytes) {
                     warn!(
                         "SenderKeyDistribution from {} who isn't a member of group {} — ignoring",
@@ -2793,6 +2839,50 @@ impl P2PNode {
                         hex::encode(group_id)
                     );
                     return;
+                }
+                // F22: reject a bundle whose signed epoch predates the group epoch
+                // we hold (a stale distribution must not reinstate an evicted chain).
+                let group_epoch = match store.group_get(group_id) {
+                    Ok(Some(row)) => row.epoch,
+                    Ok(None) => 0,
+                    Err(e) => {
+                        warn!("group_get failed: {}", e);
+                        return;
+                    }
+                };
+                let (_w_epoch, w_gen, w_verify_pub) =
+                    match store.their_sender_watermark_get(group_id, &sender_bytes) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("their_sender_watermark_get failed: {}", e);
+                            return;
+                        }
+                    };
+                // F21/F22 chain-identity replay gate — pure decision in
+                // `skd_gate_decision` (adversarially unit-tested in skd_gate_tests).
+                match skd_gate_decision(
+                    skd_epoch,
+                    group_epoch,
+                    skd_gen,
+                    &bundle.verify_pub,
+                    w_gen,
+                    &w_verify_pub,
+                ) {
+                    SkdGate::Accept => {}
+                    SkdGate::StaleEpoch => {
+                        warn!(
+                            "SenderKeyDistribution from {} stale (epoch {} < group {}) — ignoring",
+                            sender, skd_epoch, group_epoch
+                        );
+                        return;
+                    }
+                    SkdGate::Replay => {
+                        warn!(
+                            "SenderKeyDistribution from {} is a same-chain replay (gen {} <= stored {}) — ignoring",
+                            sender, skd_gen, w_gen
+                        );
+                        return;
+                    }
                 }
                 let receiver = crate::crypto::megolm::ReceiverChain::from_bundle(bundle);
                 let blob = match receiver.to_json() {
@@ -2802,36 +2892,68 @@ impl P2PNode {
                         return;
                     }
                 };
-                if let Err(e) = store.their_sender_key_save(group_id, &sender_bytes, &blob) {
-                    warn!("their_sender_key_save failed: {}", e);
+                // Atomic: chain blob + (epoch, gen, verify_pub) watermark in one tx
+                // so a crash can't leave the chain installed with a stale watermark.
+                if let Err(e) = store.their_sender_key_install_atomic(
+                    group_id,
+                    &sender_bytes,
+                    &blob,
+                    skd_epoch,
+                    skd_gen,
+                    &bundle.verify_pub,
+                ) {
+                    warn!("their_sender_key_install_atomic failed: {}", e);
                     return;
                 }
                 info!(
-                    "Installed sender-key from {} in group {} at index {}",
+                    "Installed sender-key from {} in group {} at index {} (epoch {}, gen {})",
                     sender,
                     hex::encode(group_id),
-                    bundle.index
+                    bundle.index,
+                    skd_epoch,
+                    skd_gen
                 );
             }
             GroupControl::Leave {
                 group_id,
                 leaver_pid,
-                epoch: _,
+                epoch,
                 leaver_sig: _,
             } => {
                 if let Err(e) = ctrl.verify_signature() {
                     warn!("Leave from {} failed signature: {}", sender, e);
                     return;
                 }
+                let leave_epoch = *epoch;
+                // F23 (WP-G): reject a REPLAYED Leave. leaver_sig binds the epoch,
+                // so a captured Leave can't be re-applied to evict a member who has
+                // since been re-added at a higher epoch.
+                {
+                    let Some(ref store) = self.message_store else { return };
+                    if let Ok(Some(last)) = store.group_leave_epoch_get(group_id, leaver_pid) {
+                        if leave_epoch <= last {
+                            warn!(
+                                "Leave from {} for {} is a replay (epoch {} <= applied {}) — ignoring",
+                                sender,
+                                hex::encode(leaver_pid),
+                                leave_epoch,
+                                last
+                            );
+                            return;
+                        }
+                    }
+                }
                 let group_id_local: crate::protocol::GroupId = *group_id;
                 let rotation_epoch = {
                     let Some(ref store) = self.message_store else { return };
                     let _ = store.group_member_remove(group_id, leaver_pid);
                     let _ = store.their_sender_key_delete(group_id, leaver_pid);
+                    let _ = store.group_leave_epoch_record(group_id, leaver_pid, leave_epoch);
                     info!(
-                        "Removed member {} from group {} (Leave)",
+                        "Removed member {} from group {} (Leave, epoch {})",
                         hex::encode(leaver_pid),
-                        hex::encode(group_id)
+                        hex::encode(group_id),
+                        leave_epoch
                     );
                     store
                         .group_get(group_id)
@@ -2934,11 +3056,19 @@ impl P2PNode {
         // forward secrecy is the design).
         if fresh {
             let bundle = my_chain.current_bundle();
-            let ctrl = crate::protocol::GroupControl::new_sender_key_distribution(
+            let ctrl = match crate::protocol::GroupControl::new_sender_key_distribution_signed(
                 group_id,
                 bundle,
                 group_row.epoch,
-            );
+                &my_pid_bytes,
+                self.identity.keypair(),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("group_send: sign SenderKeyDistribution failed: {}", e);
+                    return;
+                }
+            };
             let ctrl_bytes = match ctrl.to_bytes() {
                 Ok(b) => b,
                 Err(e) => {
@@ -3667,7 +3797,17 @@ impl P2PNode {
         group_id: &crate::protocol::GroupId,
         new_epoch: u64,
     ) {
-        let new_chain = crate::crypto::megolm::SenderChain::new();
+        // F21 (WP-G): rotate to a FRESH chain with a new identity (verify_pub)
+        // and an incremented gen, so recipients accept it as a genuine new chain
+        // (different verify_pub) while a replay of the old chain is rejected.
+        let prev_gen = self
+            .message_store
+            .as_ref()
+            .and_then(|s| s.my_sender_key_load(group_id).ok().flatten())
+            .and_then(|blob| crate::crypto::megolm::SenderChain::from_json(&blob).ok())
+            .map(|c| c.gen())
+            .unwrap_or(0);
+        let new_chain = crate::crypto::megolm::SenderChain::rotated(prev_gen);
         let bundle = new_chain.current_bundle();
         let blob = match new_chain.to_json() {
             Ok(b) => b,
@@ -3687,9 +3827,16 @@ impl P2PNode {
             store.group_members(group_id).unwrap_or_default()
         };
 
-        let ctrl = crate::protocol::GroupControl::new_sender_key_distribution(
-            *group_id, bundle, new_epoch,
-        );
+        let my_pid_bytes = self.identity.peer_id().to_bytes();
+        let ctrl = match crate::protocol::GroupControl::new_sender_key_distribution_signed(
+            *group_id, bundle, new_epoch, &my_pid_bytes, self.identity.keypair(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("rotate: sign SenderKeyDistribution failed: {}", e);
+                return;
+            }
+        };
         let ctrl_bytes = match ctrl.to_bytes() {
             Ok(b) => b,
             Err(e) => {
@@ -3749,9 +3896,13 @@ impl P2PNode {
             };
             (chain.current_bundle(), row.epoch)
         };
-        let ctrl = crate::protocol::GroupControl::new_sender_key_distribution(
-            *group_id, bundle, epoch,
-        );
+        let my_pid_bytes = self.identity.peer_id().to_bytes();
+        let ctrl = match crate::protocol::GroupControl::new_sender_key_distribution_signed(
+            *group_id, bundle, epoch, &my_pid_bytes, self.identity.keypair(),
+        ) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
         let bytes = match ctrl.to_bytes() {
             Ok(b) => b,
             Err(_) => return false,
@@ -4038,6 +4189,88 @@ fn check_and_update_otpk_gate(
         recent.insert(peer, now);
     }
     allow
+}
+
+/// F21/F22 (WP-G) install-gate decision for a *verified* SenderKeyDistribution.
+/// Pure (no I/O) so the security-critical replay logic is adversarially
+/// unit-testable without a P2PNode. The SKD signature MUST already be verified
+/// (so `skd_epoch`/`skd_gen`/`bundle_verify_pub` are trusted) before this runs.
+/// `wm_*` is the stored watermark for (group, sender); an EMPTY `wm_verify_pub`
+/// means "no prior chain identity" (bootstrap / accept-and-seed).
+#[derive(Debug, PartialEq, Eq)]
+enum SkdGate {
+    /// Install allowed: new chain identity, strict gen advance, or bootstrap.
+    Accept,
+    /// Signed epoch predates the current group epoch — stale distribution.
+    StaleEpoch,
+    /// Same chain identity, gen not advancing — replay / rewind.
+    Replay,
+}
+
+fn skd_gate_decision(
+    skd_epoch: u64,
+    group_epoch: u64,
+    skd_gen: u64,
+    bundle_verify_pub: &[u8],
+    wm_gen: u64,
+    wm_verify_pub: &[u8],
+) -> SkdGate {
+    if skd_epoch < group_epoch {
+        return SkdGate::StaleEpoch;
+    }
+    // A genuinely new chain (different — or absent — identity) is accepted even
+    // at gen 0 / same epoch (a rotation or a state-loss rejoin). Because the SKD
+    // is signed, a new verify_pub is authentic, so this cannot reopen replay.
+    let new_chain = wm_verify_pub.is_empty() || wm_verify_pub != bundle_verify_pub;
+    if new_chain || skd_gen > wm_gen {
+        SkdGate::Accept
+    } else {
+        SkdGate::Replay
+    }
+}
+
+#[cfg(test)]
+mod skd_gate_tests {
+    use super::*;
+
+    const VP1: &[u8] = &[1u8; 32];
+    const VP2: &[u8] = &[2u8; 32];
+
+    #[test]
+    fn bootstrap_empty_watermark_accepts() {
+        // No prior chain identity → accept and seed (even gen 0 / epoch 0).
+        assert_eq!(skd_gate_decision(0, 0, 0, VP1, 0, &[]), SkdGate::Accept);
+        assert_eq!(skd_gate_decision(5, 5, 7, VP1, 0, &[]), SkdGate::Accept);
+    }
+
+    #[test]
+    fn same_chain_replay_rejected() {
+        // Same verify_pub, gen not strictly advancing → replay.
+        assert_eq!(skd_gate_decision(5, 5, 3, VP1, 3, VP1), SkdGate::Replay);
+        assert_eq!(skd_gate_decision(5, 5, 2, VP1, 3, VP1), SkdGate::Replay);
+    }
+
+    #[test]
+    fn same_chain_advance_accepted() {
+        // Same verify_pub, strict gen advance → accept.
+        assert_eq!(skd_gate_decision(5, 5, 4, VP1, 3, VP1), SkdGate::Accept);
+    }
+
+    #[test]
+    fn rotation_new_identity_accepted_even_if_gen_resets() {
+        // Different verify_pub (rotation / state-loss rejoin) → accept even when
+        // gen is NOT greater than stored — the F21 self-DoS fix. A replay can't
+        // exploit this because forging a new verify_pub needs the sender's key.
+        assert_eq!(skd_gate_decision(5, 5, 0, VP2, 9, VP1), SkdGate::Accept);
+        assert_eq!(skd_gate_decision(5, 5, 1, VP2, 1, VP1), SkdGate::Accept);
+    }
+
+    #[test]
+    fn stale_epoch_rejected_regardless_of_chain() {
+        // Epoch floor takes precedence over the chain decision.
+        assert_eq!(skd_gate_decision(4, 5, 100, VP2, 0, &[]), SkdGate::StaleEpoch);
+        assert_eq!(skd_gate_decision(4, 5, 100, VP1, 1, VP1), SkdGate::StaleEpoch);
+    }
 }
 
 #[cfg(test)]

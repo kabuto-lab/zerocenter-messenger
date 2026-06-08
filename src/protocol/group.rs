@@ -30,6 +30,14 @@ pub type GroupId = [u8; 32];
 /// produced under the DM path cannot be replayed as a membership-
 /// update authorisation, and vice versa (INVARIANTS §1 hygiene).
 pub const GROUP_CTRL_DOMAIN_SEPARATOR: &[u8] = b"ME55-group-ctrl-v1";
+/// WP-G (F19/F21/F22): domain separator for the SIGNED SenderKeyDistribution
+/// (`canonical_skd_bytes`). Byte-distinct from the v1 separator above (which
+/// still signs create/update/leave — their stable signatures are deliberately
+/// left untouched) and from every separator in INVARIANTS §1.
+pub const GROUP_CTRL_DOMAIN_SEPARATOR_V2: &[u8] = b"ME55-group-ctrl-v2";
+/// Current group-control authority version, stamped into the SKD `ver` field
+/// and bound into `canonical_skd_bytes` so a version downgrade fails closed.
+pub const GROUP_CTRL_VER_CURRENT: u32 = 2;
 
 /// Domain separator for per-message Ed25519 signatures inside the
 /// Megolm sender-chain. Distinct from the founder-control separator
@@ -184,6 +192,16 @@ pub enum GroupControl {
         /// bundle. Recipients use this to spot a stale distribution from
         /// a member who hasn't yet seen the latest MembershipUpdate.
         epoch: u64,
+        /// WP-G (F19) authority version. `#[serde(default)]` => pre-WP-G peers
+        /// (no field on the wire) deserialize as 0.
+        #[serde(default)]
+        ver: u32,
+        /// WP-G (F21/F22): sender's Ed25519 signature over `canonical_skd_bytes`,
+        /// binding (sender_pid, ver, verify_pub, group_id, epoch, gen, chain_key,
+        /// index). Empty = unsigned (rejected by `verify_skd`). `#[serde(default)]`
+        /// for pre-WP-G wire compatibility.
+        #[serde(default)]
+        skd_sig: Vec<u8>,
     },
     /// Member announces they're leaving the group. Self-signed by the
     /// leaver's Ed25519 identity (PeerId-embedded).
@@ -260,11 +278,44 @@ impl GroupControl {
         bundle: SenderKeyBundle,
         epoch: u64,
     ) -> Self {
+        // Transitional (WP-G Step 4): stamps the current authority version but is
+        // UNSIGNED. Send sites migrate to `new_sender_key_distribution_signed` in
+        // Step 8; `verify_skd` (Step 6) rejects the empty signature, so an
+        // unsigned SKD will not pass the install gate.
         Self::SenderKeyDistribution {
             group_id,
             bundle,
             epoch,
+            ver: GROUP_CTRL_VER_CURRENT,
+            skd_sig: Vec::new(),
         }
+    }
+
+    /// Build a SIGNED SenderKeyDistribution (WP-G F21/F22). The signature binds
+    /// the sender PeerId, the authority version, and the full bundle
+    /// (`verify_pub`, `gen`, `chain_key`, `index`) + `epoch`, so a recipient
+    /// (via `verify_skd`) can TRUST `gen`/`epoch` for the replay gate and reject
+    /// a bundle re-attributed to a different sender. `sender_pid` MUST be the
+    /// local node's PeerId and correspond to `sender_keypair`.
+    pub fn new_sender_key_distribution_signed(
+        group_id: GroupId,
+        bundle: SenderKeyBundle,
+        epoch: u64,
+        sender_pid: &[u8],
+        sender_keypair: &Keypair,
+    ) -> Result<Self, GroupControlError> {
+        let ver = GROUP_CTRL_VER_CURRENT;
+        let signing_bytes = canonical_skd_bytes(&group_id, sender_pid, &bundle, epoch, ver);
+        let skd_sig = sender_keypair
+            .sign(&signing_bytes)
+            .map_err(|e| GroupControlError::SignFailed(e.to_string()))?;
+        Ok(Self::SenderKeyDistribution {
+            group_id,
+            bundle,
+            epoch,
+            ver,
+            skd_sig,
+        })
     }
 
     /// Build and sign a Leave control message. `leaver_keypair` must
@@ -318,7 +369,13 @@ impl GroupControl {
                 // to use the founder-pid-attaching helper.
                 Err(GroupControlError::BadSignature)
             }
-            Self::SenderKeyDistribution { .. } => Ok(()),
+            Self::SenderKeyDistribution { .. } => {
+                // WP-G: a signed SKD is verified via `verify_skd` against the
+                // DR-verified sender PID (no founder PID is relevant here).
+                // Return BadSignature to force callers onto `verify_skd`,
+                // mirroring the MembershipUpdate discipline above.
+                Err(GroupControlError::BadSignature)
+            }
             Self::Leave {
                 group_id,
                 leaver_pid,
@@ -349,6 +406,31 @@ impl GroupControl {
                 verify_pid_sig(expected_founder_pid, &signing_bytes, founder_sig)?;
                 PeerId::from_bytes(expected_founder_pid)
                     .map_err(|e| GroupControlError::BadPeerId(e.to_string()))
+            }
+            _ => Err(GroupControlError::BadSignature),
+        }
+    }
+
+    /// Verify a signed `SenderKeyDistribution` against the DR-verified sender
+    /// PeerId. On success returns the signed `(epoch, gen)` — the ONLY trusted
+    /// source of those values for the install gate; callers MUST NOT read the
+    /// wire fields before this succeeds. Mirrors `verify_membership_update`.
+    pub fn verify_skd(&self, dr_sender_pid: &[u8]) -> Result<(u64, u64), GroupControlError> {
+        match self {
+            Self::SenderKeyDistribution {
+                group_id,
+                bundle,
+                epoch,
+                ver,
+                skd_sig,
+            } => {
+                if skd_sig.is_empty() {
+                    return Err(GroupControlError::BadSignature);
+                }
+                let signing_bytes =
+                    canonical_skd_bytes(group_id, dr_sender_pid, bundle, *epoch, *ver);
+                verify_pid_sig(dr_sender_pid, &signing_bytes, skd_sig)?;
+                Ok((*epoch, bundle.gen))
             }
             _ => Err(GroupControlError::BadSignature),
         }
@@ -441,6 +523,39 @@ fn canonical_leave_bytes(group_id: &GroupId, leaver_pid: &[u8], epoch: u64) -> V
     out.extend_from_slice(&group_id[..]);
     push_lp(&mut out, leaver_pid);
     out.extend_from_slice(&epoch.to_be_bytes());
+    out
+}
+
+/// Canonical signing bytes for a SIGNED `SenderKeyDistribution` (WP-G
+/// F21/F22). Layout (fixed-width fields after the one length-prefixed
+/// `sender_pid`):
+///
+/// `DOMAIN_V2 || "skd" || sender_pid_lp || ver_be (4) || verify_pub (32) ||
+///  group_id (32) || epoch_be (8) || gen_be (8) || chain_key (32) ||
+///  index_be (4)`
+///
+/// Binding `sender_pid` makes a captured SKD non-replayable as a different
+/// sender; binding `ver` makes a version downgrade fail closed; binding the
+/// full bundle (`verify_pub`/`gen`/`chain_key`/`index`) lets the recipient
+/// trust those values for the replay gate after `verify_skd` succeeds.
+fn canonical_skd_bytes(
+    group_id: &GroupId,
+    sender_pid: &[u8],
+    bundle: &SenderKeyBundle,
+    epoch: u64,
+    ver: u32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(GROUP_CTRL_DOMAIN_SEPARATOR_V2);
+    out.extend_from_slice(b"skd");
+    push_lp(&mut out, sender_pid);
+    out.extend_from_slice(&ver.to_be_bytes());
+    out.extend_from_slice(&bundle.verify_pub);
+    out.extend_from_slice(&group_id[..]);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&bundle.gen.to_be_bytes());
+    out.extend_from_slice(&bundle.chain_key);
+    out.extend_from_slice(&bundle.index.to_be_bytes());
     out
 }
 
@@ -589,15 +704,58 @@ mod tests {
     }
 
     #[test]
-    fn sender_key_distribution_verifies_trivially() {
-        // No inner signature; outer DR session authenticates.
+    fn signed_skd_roundtrips_via_verify_skd() {
+        let (kp, sender_pid) = pair_keypair_and_pid();
         let bundle = SenderKeyBundle {
-            chain_key: [0u8; 32],
-            index: 0,
-            verify_pub: [1u8; 32],
+            chain_key: [7u8; 32],
+            index: 2,
+            verify_pub: [9u8; 32],
+            gen: 4,
         };
-        let ctrl = GroupControl::new_sender_key_distribution(gid(), bundle, 0);
-        ctrl.verify_signature().unwrap();
+        let ctrl = GroupControl::new_sender_key_distribution_signed(
+            gid(), bundle, 3, &sender_pid, &kp,
+        )
+        .unwrap();
+        // Plain verify_signature returns BadSignature, forcing callers to verify_skd.
+        assert!(matches!(
+            ctrl.verify_signature(),
+            Err(GroupControlError::BadSignature)
+        ));
+        // verify_skd against the correct sender returns the signed (epoch, gen).
+        assert_eq!(ctrl.verify_skd(&sender_pid).unwrap(), (3, 4));
+    }
+
+    #[test]
+    fn skd_verify_rejects_wrong_sender_and_unsigned() {
+        let (kp, sender_pid) = pair_keypair_and_pid();
+        let (_, other_pid) = pair_keypair_and_pid();
+        let bundle = SenderKeyBundle {
+            chain_key: [7u8; 32],
+            index: 2,
+            verify_pub: [9u8; 32],
+            gen: 4,
+        };
+        let ctrl = GroupControl::new_sender_key_distribution_signed(
+            gid(), bundle, 3, &sender_pid, &kp,
+        )
+        .unwrap();
+        // Re-attributing to a different DR sender fails (anti-re-attribution).
+        assert!(matches!(
+            ctrl.verify_skd(&other_pid),
+            Err(GroupControlError::BadSignature)
+        ));
+        // A transitional UNSIGNED SKD is rejected by verify_skd (empty sig).
+        let bundle2 = SenderKeyBundle {
+            chain_key: [7u8; 32],
+            index: 2,
+            verify_pub: [9u8; 32],
+            gen: 4,
+        };
+        let unsigned = GroupControl::new_sender_key_distribution(gid(), bundle2, 3);
+        assert!(matches!(
+            unsigned.verify_skd(&sender_pid),
+            Err(GroupControlError::BadSignature)
+        ));
     }
 
     #[test]
