@@ -89,6 +89,16 @@ gate strictly so a missing predecessor is detectable rather than silently skippe
 
 ## 7. Residual / blocked
 
+- **Seed re-rank (manifest > PEX) — DEFERRED (2026-06-08).** Moot while `MAINTAINER_PUBKEY` is the
+  zero placeholder: the signed-manifest tier never contributes, so its rank vs PEX is irrelevant. The
+  active eclipse defense is the **outbound-only + per-/24** PEX filter (shipped). Re-rank becomes
+  worth doing once a real maintainer key is generated (ops) and the manifest tier goes live; it's a
+  small seed-list reorder (move the PEX read after the manifest insert) at that point.
+- **F30 global accept-rate limiter** beyond the per-peer `relay::Config` caps is not added (libp2p
+  0.53 has no pre-admission hook); the per-peer caps + byte/duration limits bound amplification.
+
+### (original residual notes)
+
 - Public relay is inherently open (metadata-visible to operator; content E2EE). Documented, not a bug.
 - Closed-relay obfs-token transport deferred to a separate design.
 - With `MAINTAINER_PUBKEY=0` the signed tier never contributes — generate a real key (ops, §5.8).

@@ -626,6 +626,22 @@ ON is the recommended pre-release cutover (one-line, a deployment decision). F13
   is unrecoverable. A signed `KeyTransition` record (new key signs over old, OOB-distributed) is the
   documented future remedy. Disclosed here per the §33 finding.
 
+**Remediation status — WP-N (F29/F30/F35) 2026-06-08** (`plans/WP-N-SPEC.md`):
+- **F29 PEX-eclipse — FIXED (core):** `peer_cache` gains `source`/`dial_direction`/`subnet24`;
+  `peer_cache_recent_good` re-serves OUTBOUND-dialed peers only, ≤3 per /24 (`subnet24_of`); `trim`
+  evicts inbound before outbound; the node tags each `ConnectionEstablished` by direction (relayed
+  circuits are not re-served). An inbound Sybil flood can no longer poison cold-start. **Seed re-rank
+  (manifest > PEX) DEFERRED** — moot while `MAINTAINER_PUBKEY` is the zero placeholder (signed tier
+  dead); the outbound-only filter is the active eclipse defense (WP-N-SPEC §7).
+- **F35 min_client_version — FIXED:** `bootstrap::client_below_floor` (pure, unit-tested) compared at
+  the manifest-success arm; warns when the client is below the floor, and `--enforce-min-version`
+  (default off) refuses such a manifest's bootstraps. The field was previously inert.
+- **F30 open-relay — BOUNDED (reframed):** a public relay is inherently open (a per-peer ACL would
+  break the legitimate M3 path). `relay::Config` now caps `max_circuit_bytes` (was 0 = unlimited →
+  a free amplifier) + circuit duration + per-peer reservation/circuit counts. Open-relay semantics
+  accepted; amplification bounded.
+- `cargo test --lib` 174/174; aarch64 cross green.
+
 ### F20: Group founder takeover via unconditional `CreateGroup` upsert
 **Severity:** Critical · **Quorum:** 3/3 · **WP-G**
 **Location:** `src/core/node.rs:2651-2694` (CreateGroup arm); `src/storage/store.rs:1162-1168` (`group_upsert` `ON CONFLICT DO UPDATE SET founder_pid`).

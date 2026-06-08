@@ -114,6 +114,12 @@ pub struct Cli {
     #[arg(long = "allow-ephemeral-dek")]
     pub allow_ephemeral_dek: bool,
 
+    /// WP-N (F35): enforce the signed bootstrap manifest's min_client_version —
+    /// refuse to use a manifest from a network that deems this client too old
+    /// (warn-only when unset).
+    #[arg(long = "enforce-min-version")]
+    pub enforce_min_version: bool,
+
     /// Disable mDNS local-network discovery. Skip the 224.0.0.251
     /// multicast leg entirely — peer discovery then comes only from
     /// Kademlia (bootstrap + DHT). Use when testing two instances on

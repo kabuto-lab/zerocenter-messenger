@@ -99,6 +99,25 @@ pub struct BootstrapManifest {
     pub min_client_version: String,
 }
 
+/// F35 (WP-N): is client `current` semver strictly below `floor`? Empty floor =
+/// no minimum = false. Parses `major.minor.patch` (ignoring any `-pre`/`+build`
+/// suffix); unparseable components count as 0. Pure, for unit-testing.
+pub fn client_below_floor(current: &str, floor: &str) -> bool {
+    if floor.trim().is_empty() {
+        return false;
+    }
+    fn parse(v: &str) -> (u32, u32, u32) {
+        let core = v.trim().split(['-', '+']).next().unwrap_or("");
+        let mut it = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        (
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+        )
+    }
+    parse(current) < parse(floor)
+}
+
 /// Reasonable cap on manifest size. The signed JSON has no reason to
 /// exceed this; bounding the fetch body protects against a hostile
 /// manifest host trying to OOM us.
@@ -309,5 +328,15 @@ mod tests {
             "expected placeholder refusal, got: {}",
             err
         );
+    }
+
+    #[test]
+    fn client_below_floor_compares_semver() {
+        assert!(client_below_floor("0.1.0", "0.2.0"));
+        assert!(client_below_floor("0.1.0", "0.1.1"));
+        assert!(!client_below_floor("0.2.0", "0.1.9"));
+        assert!(!client_below_floor("1.0.0", "1.0.0")); // equal is not "below"
+        assert!(!client_below_floor("0.1.0", "")); // empty floor = no minimum
+        assert!(!client_below_floor("0.1.0-rc1", "0.1.0")); // pre-release suffix ignored
     }
 }

@@ -351,12 +351,31 @@ impl MessageStore {
         // — see `peer_cache_trim` for the cap.
         conn.execute(
             "CREATE TABLE IF NOT EXISTS peer_cache (
-                peer_id       BLOB PRIMARY KEY,
-                multiaddr     TEXT NOT NULL,
-                last_good_at  INTEGER NOT NULL
+                peer_id        BLOB PRIMARY KEY,
+                multiaddr      TEXT NOT NULL,
+                last_good_at   INTEGER NOT NULL,
+                -- F29 (WP-N): provenance so only OUTBOUND dials to a VETTED seed
+                -- are re-served as bootstrap candidates (eclipse resistance).
+                source         TEXT NOT NULL DEFAULT 'legacy',
+                dial_direction TEXT NOT NULL DEFAULT 'unknown',
+                subnet24       TEXT
             )",
             [],
         )?;
+        // F29 migration for pre-WP-N DBs: add the provenance columns if absent.
+        // Idempotent via duplicate-column-swallow (no user_version bump needed —
+        // ADD COLUMN with DEFAULT is a pure schema op, no row backfill).
+        for col in [
+            "source TEXT NOT NULL DEFAULT 'legacy'",
+            "dial_direction TEXT NOT NULL DEFAULT 'unknown'",
+            "subnet24 TEXT",
+        ] {
+            if let Err(e) = conn.execute(&format!("ALTER TABLE peer_cache ADD COLUMN {col}"), []) {
+                if !e.to_string().contains("duplicate column") {
+                    return Err(e.into());
+                }
+            }
+        }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_peer_cache_recent
              ON peer_cache(last_good_at DESC)",
@@ -1742,15 +1761,27 @@ impl MessageStore {
         &self,
         peer_id: &[u8],
         multiaddr: &str,
+        source: &str,
+        dial_direction: &str,
         now: i64,
     ) -> Result<()> {
+        let subnet24 = subnet24_of(multiaddr);
         self.conn.execute(
-            "INSERT INTO peer_cache (peer_id, multiaddr, last_good_at)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO peer_cache
+                 (peer_id, multiaddr, last_good_at, source, dial_direction, subnet24)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(peer_id) DO UPDATE SET
                  multiaddr = excluded.multiaddr,
-                 last_good_at = excluded.last_good_at",
-            params![peer_id, multiaddr, now],
+                 last_good_at = excluded.last_good_at,
+                 subnet24 = excluded.subnet24,
+                 source = excluded.source,
+                 -- F29: dial_direction is promote-only — once we've OUTBOUND-dialed
+                 -- a peer it stays 'outbound', so a later inbound Sybil connection
+                 -- can't demote it out of the served set.
+                 dial_direction = CASE
+                     WHEN peer_cache.dial_direction = 'outbound' THEN 'outbound'
+                     ELSE excluded.dial_direction END",
+            params![peer_id, multiaddr, now, source, dial_direction, subnet24],
         )?;
         Ok(())
     }
@@ -1761,13 +1792,26 @@ impl MessageStore {
     /// Failures to parse the stored multiaddr at dial time are the
     /// caller's problem (logged and skipped, not propagated here).
     pub fn peer_cache_recent_good(&self, limit: i64) -> Result<Vec<(Vec<u8>, String)>> {
+        // F29 (WP-N): only OUTBOUND-dialed peers are re-served as bootstrap
+        // candidates (an inbound Sybil flood never reaches here), and at most
+        // PER_SUBNET_SEED_CAP per /24 so one subnet can't dominate cold-start.
+        const PER_SUBNET_SEED_CAP: i64 = 3;
         let mut stmt = self.conn.prepare(
-            "SELECT peer_id, multiaddr FROM peer_cache
+            "SELECT peer_id, multiaddr FROM (
+                 SELECT peer_id, multiaddr, last_good_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY COALESCE(subnet24, hex(peer_id))
+                            ORDER BY last_good_at DESC
+                        ) AS rn
+                   FROM peer_cache
+                  WHERE dial_direction = 'outbound'
+             )
+              WHERE rn <= ?1
               ORDER BY last_good_at DESC
-              LIMIT ?1",
+              LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![limit], |row| {
+            .query_map(params![PER_SUBNET_SEED_CAP, limit], |row| {
                 Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
             })?
             .filter_map(|r| r.ok())
@@ -1779,17 +1823,48 @@ impl MessageStore {
     /// Cheap: indexed by `last_good_at`. Called periodically (on the
     /// hourly cleanup tick) rather than on every upsert.
     pub fn peer_cache_trim(&self, max_rows: i64) -> Result<usize> {
+        // F29 (WP-N): keep the newest `max_rows`, but PRIORITIZE outbound-dialed
+        // rows so a flood of inbound Sybil rows is evicted before our vetted
+        // outbound peers (which would otherwise be lost from cold-start).
         let deleted = self.conn.execute(
             "DELETE FROM peer_cache
               WHERE peer_id IN (
                   SELECT peer_id FROM peer_cache
-                   ORDER BY last_good_at DESC
+                   ORDER BY (dial_direction = 'outbound') DESC, last_good_at DESC
                    LIMIT -1 OFFSET ?1
               )",
             params![max_rows],
         )?;
         Ok(deleted)
     }
+}
+
+/// F29 (WP-N): coarse subnet bucket of a multiaddr, for per-subnet diversity
+/// caps in the peer cache. `/ip4/a.b.c.d/...` → `"a.b.c"` (the /24); `/ip6/…`
+/// → a coarse /48-ish textual prefix; `/dns*` or relay-circuit addrs → `None`
+/// (own partition). Used only for eviction diversity, not routing — exactness
+/// matters only enough that one /24 can't dominate the cache.
+fn subnet24_of(multiaddr: &str) -> Option<String> {
+    let parts: Vec<&str> = multiaddr.split('/').collect();
+    for w in parts.windows(2) {
+        match w[0] {
+            "ip4" => {
+                let o: Vec<&str> = w[1].split('.').collect();
+                if o.len() == 4 {
+                    return Some(format!("{}.{}.{}", o[0], o[1], o[2]));
+                }
+            }
+            "ip6" => {
+                let g: Vec<&str> = w[1].split(':').filter(|s| !s.is_empty()).collect();
+                if g.len() >= 3 {
+                    return Some(format!("{}:{}:{}", g[0], g[1], g[2]));
+                }
+                return Some(w[1].to_string());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Inflate a `groups` row from SQL. Outer `Result` is sqlite's; inner
@@ -2423,6 +2498,72 @@ mod tests {
             MessageStore::open(dir.path(), [1u8; 32]).is_ok(),
             "correct DEK on a legacy DB must seed and open"
         );
+    }
+
+    #[test]
+    fn subnet24_of_buckets_ipv4_and_skips_dns() {
+        assert_eq!(subnet24_of("/ip4/1.2.3.4/tcp/4001").as_deref(), Some("1.2.3"));
+        assert_eq!(subnet24_of("/ip4/10.0.0.99/udp/1").as_deref(), Some("10.0.0"));
+        assert_eq!(subnet24_of("/dns4/relay.example/tcp/443"), None);
+        assert_eq!(
+            subnet24_of("/ip6/2001:db8:abcd::1/tcp/4001").as_deref(),
+            Some("2001:db8:abcd")
+        );
+    }
+
+    #[test]
+    fn peer_cache_recent_good_serves_outbound_only() {
+        // F29: an inbound (Sybil-flood) row is NOT re-served as a seed.
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        store
+            .peer_cache_upsert(b"\x01", "/ip4/1.2.3.4/tcp/1", "dialed", "outbound", 10)
+            .unwrap();
+        store
+            .peer_cache_upsert(b"\x02", "/ip4/5.6.7.8/tcp/2", "inbound", "inbound", 20)
+            .unwrap();
+        let served = store.peer_cache_recent_good(50).unwrap();
+        assert_eq!(served.len(), 1, "only the outbound peer is served");
+        assert_eq!(served[0].0, b"\x01".to_vec());
+    }
+
+    #[test]
+    fn peer_cache_per_subnet_cap_limits_one_24() {
+        // F29: a flood of outbound peers all in one /24 is capped (eclipse).
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        for i in 0..5u8 {
+            store
+                .peer_cache_upsert(
+                    &[i],
+                    &format!("/ip4/9.9.9.{}/tcp/1", i),
+                    "dialed",
+                    "outbound",
+                    i as i64,
+                )
+                .unwrap();
+        }
+        let served = store.peer_cache_recent_good(50).unwrap();
+        assert_eq!(served.len(), 3, "one /24 capped at PER_SUBNET_SEED_CAP");
+    }
+
+    #[test]
+    fn peer_cache_provenance_columns_present_and_reopen_idempotent() {
+        let dir = tempdir().unwrap();
+        {
+            let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO peer_cache
+                         (peer_id, multiaddr, last_good_at, source, dial_direction, subnet24)
+                     VALUES (X'01', '/ip4/1.2.3.4/tcp/1', 1, 'dialed-vetted', 'outbound', '1.2.3')",
+                    [],
+                )
+                .unwrap();
+        }
+        // Reopen re-runs the ADD COLUMN migration — must be idempotent (no error).
+        assert!(MessageStore::open(dir.path(), test_dek()).is_ok());
     }
 
     // ─────────────────── Phase 5 group-chat storage tests ───────────────────

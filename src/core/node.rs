@@ -447,9 +447,27 @@ impl P2PNode {
                         manifest.bootstraps.len(),
                         manifest.expires_at
                     );
-                    for entry in manifest.bootstraps {
-                        if seen.insert(entry.multiaddr.clone()) {
-                            seeds.push(entry.multiaddr);
+                    // F35 (WP-N): the manifest's min_client_version was inert.
+                    // Read it and warn when we're below the floor; if
+                    // enforce_min_version is set, refuse to use this manifest.
+                    let below = crate::network::bootstrap::client_below_floor(
+                        env!("CARGO_PKG_VERSION"),
+                        &manifest.min_client_version,
+                    );
+                    if below {
+                        warn!(
+                            "Client v{} is below the network's minimum v{} — upgrade recommended (F35).",
+                            env!("CARGO_PKG_VERSION"),
+                            manifest.min_client_version
+                        );
+                    }
+                    if below && self.config.enforce_min_version {
+                        warn!("--enforce-min-version set: refusing this manifest's bootstraps.");
+                    } else {
+                        for entry in manifest.bootstraps {
+                            if seen.insert(entry.multiaddr.clone()) {
+                                seeds.push(entry.multiaddr);
+                            }
                         }
                     }
                 }
@@ -921,9 +939,31 @@ impl P2PNode {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_secs() as i64)
                                     .unwrap_or(0);
+                                // F29 (WP-N): record provenance. Only OUTBOUND
+                                // direct dials are re-served by recent_good, so an
+                                // inbound Sybil flood (or a relay circuit) can't
+                                // poison cold-start.
+                                let is_outbound = matches!(
+                                    endpoint,
+                                    libp2p::core::ConnectedPoint::Dialer { .. }
+                                );
+                                let relayed = addr.iter().any(|p| {
+                                    matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
+                                });
+                                let source = if relayed {
+                                    "relayed"
+                                } else if is_outbound {
+                                    "dialed"
+                                } else {
+                                    "inbound"
+                                };
+                                let dial_direction =
+                                    if is_outbound && !relayed { "outbound" } else { "inbound" };
                                 if let Err(e) = store.peer_cache_upsert(
                                     &peer_id.to_bytes(),
                                     &dialable.to_string(),
+                                    source,
+                                    dial_direction,
                                     now,
                                 ) {
                                     debug!("PEX upsert failed for {}: {}", peer_id, e);

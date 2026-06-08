@@ -141,7 +141,7 @@
    - **DEFERRED — F31b** (gated core-handshake): wire-carried `x3dh_identity_pub` DH2 operand + responder current/previous trial + rotation scheduler. Changes X3DH + first-message wire; needs a 2-node integration test (lib suite can't cover). Design ready in WP-K-SPEC §8. Until then the signed prekey still doesn't rotate (F31 not closed).
    - **F33** = accepted v1 limitation (identity key not revocable; documented in SELF_AUDIT). KeyTransition record = future.
    - Remaining-small: F14 GUI error-surface on windowless ME55AGUI.
-- [~] WP-N Network trust — **design CONVERGED** (`plans/WP-N-SPEC.md`); F29 eclipse fix held; F30 reframed (public relay inherently open → global rate-limit, not ACL); DNSADDR re-dialable; cross-WP migration allocation fixed (§Дисциплины 6)
+- [x] WP-N Network trust — **IMPLEMENTED** (174/174, aarch64 cross green): F29 PEX-eclipse core (peer_cache provenance + outbound-only recent_good + per-/24 cap + trim prefer-outbound + node gating); F35 min_client_version (`client_below_floor` + `--enforce-min-version`); F30 relay amplification bounds (`max_circuit_bytes`/duration/per-peer caps). Seed-rank (manifest>PEX) deferred — moot while MAINTAINER_PUBKEY=0 (WP-N-SPEC §7). Commit pending.
 - [~] WP-R Ratchet/megolm ordering — **design CONVERGED** (`plans/WP-R-SPEC.md`); F15 sound, F16 extended to `deliver_kind_to_member` (all emission sites)
 - [~] WP-S Storage/mailbox — **design CONVERGED** (`plans/WP-S-SPEC.md`); F36 eviction made mailbox-poll-aware, F24 ACK gets per-drop discriminator
 - [x] WP-D Docs/hygiene — spec `plans/WP-D-SPEC.md` ✅

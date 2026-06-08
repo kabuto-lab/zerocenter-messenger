@@ -68,6 +68,11 @@ pub struct Config {
     /// default for interop with genuinely pre-Phase-2 peers; recommended ON for
     /// a uniform PQ deployment (no deployed pre-PQ userbase pre-release).
     pub pq_mandatory: bool,
+
+    /// F35 (WP-N): enforce the signed manifest's `min_client_version`. When true,
+    /// a client below the floor REFUSES to use that manifest's bootstraps (it
+    /// still warns either way). Off by default = warn-only.
+    pub enforce_min_version: bool,
 }
 
 impl Default for Config {
@@ -85,6 +90,7 @@ impl Default for Config {
             deniable_dm: false,
             disable_mdns: false,
             pq_mandatory: false,
+            enforce_min_version: false,
         }
     }
 }

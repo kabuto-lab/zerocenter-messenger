@@ -118,6 +118,7 @@ pub async fn run() -> Result<()> {
         deniable_dm: cli.deniable_dm,
         disable_mdns: cli.no_mdns,
         pq_mandatory: cli.pq_mandatory,
+        enforce_min_version: cli.enforce_min_version,
     };
 
     // Initialize P2P node

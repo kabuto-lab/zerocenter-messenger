@@ -252,7 +252,18 @@ impl Behaviour {
         // keep the same Behaviour struct shape for both relay-server and
         // pure-client deployments.
         let relay_server: Toggle<relay::Behaviour> = if enable_relay_server {
-            Some(relay::Behaviour::new(peer_id, relay::Config::default())).into()
+            // F30 (WP-N): a public relay is INHERENTLY open — there is no
+            // per-peer ACL that doesn't break the legitimate M3 path (see
+            // WP-N-SPEC §1 reframe). So bound amplification/abuse instead:
+            // cap bytes + duration per circuit (the libp2p default
+            // max_circuit_bytes is 0 = UNLIMITED → a free amplifier) and
+            // tighten the per-peer reservation/circuit counts.
+            let mut relay_config = relay::Config::default();
+            relay_config.max_circuit_bytes = 512 * 1024;
+            relay_config.max_circuit_duration = std::time::Duration::from_secs(120);
+            relay_config.max_reservations_per_peer = 2;
+            relay_config.max_circuits_per_peer = 4;
+            Some(relay::Behaviour::new(peer_id, relay_config)).into()
         } else {
             None.into()
         };
