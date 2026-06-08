@@ -12,9 +12,32 @@ icons/*.ico
 # on a fresh clone. Replace with a real branded icon if you ship a build.
 !icons/icon.ico
 
-# Tauri build script writes generated capability schemas here; regenerated
-# on every build with `--features gui` and not meant to be committed.
-gen/
+# Tauri build script writes generated capability schemas here (gen/schemas,
+# gen/apple, …); regenerated on every build with `--features gui` and not meant
+# to be committed. We ignore the *contents* of gen/ rather than the dir itself,
+# so we can selectively re-include the Android gradle project below.
+gen/*
+# …but the Android gradle project (gen/android) carries hand-applied
+# customizations (release signingConfig, manifest perms, foreground Service)
+# that must survive `cargo tauri android init` regen, so it IS committed.
+# Build outputs and secrets inside it stay ignored (rules below + the nested
+# gen/android/.gitignore).
+!gen/android/
+
+# --- gen/android: commit sources, never build artifacts or secrets ---
+gen/android/.gradle/
+gen/android/**/build/
+gen/android/local.properties
+gen/android/.tauri/
+gen/android/tauri.settings.gradle
+gen/android/app/tauri.properties
+# Native libs are produced by the Rust build, not source — never commit (300MB+).
+gen/android/**/*.so
+gen/android/**/*.apk
+gen/android/**/*.aab
+# Signing material — never commit.
+gen/android/keystore.properties
+gen/android/key.properties
 
 # Development
 *.log
@@ -42,6 +65,12 @@ data/
 # Secrets — never commit identity keys
 identity.json
 **/identity.json
+
+# Secrets — never commit signing keystores or their passwords
+*.jks
+*.keystore
+**/keystore.properties
+**/key.properties
 
 # Build staging dir for the friend ZIP (contents go into release/ME55-windows.zip)
 dist-friend/
