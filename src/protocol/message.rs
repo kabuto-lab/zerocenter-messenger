@@ -643,6 +643,72 @@ mod tests {
     // -------- Phase 3 deniable tests --------
 
     #[test]
+    fn deniable_sealed_mismatched_inner_sender_fails_ratchet_aead() {
+        // F28 (WP-D): a deniable-sealed envelope carries NO inner signature, so
+        // `verify_sealed` returns whatever sender_pid the sender claims,
+        // unchecked — an attacker can claim to be anyone. Authenticity
+        // therefore rests ENTIRELY on the downstream ratchet AEAD: a payload
+        // encrypted under the real (Alice↔Bob) session cannot be decrypted
+        // under the session Bob holds for the CLAIMED sender (Charlie), so the
+        // impersonation fails closed. Locks that authenticity is a property of
+        // the established session, not the sealed sender field.
+        use crate::crypto::ratchet::RatchetState;
+        use crate::crypto::x3dh;
+        use rand::rngs::OsRng;
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        const AD: &[u8] = b"f28-ad";
+
+        // Bob's signed prekey doubles as his X25519 sealing key + initial DH.
+        let bob_spk = StaticSecret::random_from_rng(OsRng);
+        let bob_spk_pub = PublicKey::from(&bob_spk);
+        let bob_pid = PeerId::from(Keypair::generate_ed25519().public()).to_bytes();
+
+        // Real session: Alice ↔ Bob.
+        let alice_id = StaticSecret::random_from_rng(OsRng);
+        let alice_id_pub = PublicKey::from(&alice_id);
+        let (a_eph, sk_alice) = x3dh::initiator_derive(&alice_id, &bob_spk_pub);
+        let sk_bob_alice = x3dh::responder_derive(&bob_spk, &a_eph, &alice_id_pub);
+        let mut alice = RatchetState::new_initiator(sk_alice, bob_spk_pub);
+        let mut bob_for_alice = RatchetState::new_responder(sk_bob_alice, bob_spk.clone());
+
+        // A DIFFERENT session Bob holds for Charlie (the impersonated identity).
+        let charlie_id = StaticSecret::random_from_rng(OsRng);
+        let charlie_id_pub = PublicKey::from(&charlie_id);
+        let (c_eph, _sk_charlie) = x3dh::initiator_derive(&charlie_id, &bob_spk_pub);
+        let sk_bob_charlie = x3dh::responder_derive(&bob_spk, &c_eph, &charlie_id_pub);
+        let mut bob_for_charlie = RatchetState::new_responder(sk_bob_charlie, bob_spk.clone());
+        let charlie_pid = PeerId::from(Keypair::generate_ed25519().public()).to_bytes();
+
+        // Alice encrypts under the genuine Alice↔Bob ratchet.
+        let rm = alice.encrypt(b"deniable hi", AD).unwrap();
+
+        // Attacker wraps it in a deniable-sealed envelope CLAIMING to be Charlie.
+        let env = ProtocolMessage::new_sealed_deniable(
+            bob_pid,
+            charlie_pid.clone(),
+            b"opaque-ratchet-payload".to_vec(),
+            bob_spk_pub.as_bytes(),
+        )
+        .expect("seal");
+        // The sealed layer does NOT catch the lie — that is the deniability.
+        assert!(env.is_sealed());
+        assert_eq!(
+            env.verify_sealed(&bob_spk).unwrap().to_bytes(),
+            charlie_pid,
+            "deniable-sealed returns the claimed sender unchecked"
+        );
+
+        // The ratchet AEAD is the real backstop: Bob's Charlie-session rejects it.
+        assert!(
+            bob_for_charlie.decrypt(&rm, AD).is_err(),
+            "must NOT decrypt under the impersonated sender's session"
+        );
+        // Control: the genuine Alice-session decrypts it fine.
+        assert_eq!(bob_for_alice.decrypt(&rm, AD).unwrap(), b"deniable hi");
+    }
+
+    #[test]
     fn deniable_envelope_verifies_to_parsed_sender() {
         // A deniable envelope: empty signature, valid `from`. verify()
         // returns the parsed sender PeerId WITHOUT a cryptographic

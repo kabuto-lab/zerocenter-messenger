@@ -681,6 +681,30 @@ ON is the recommended pre-release cutover (one-line, a deployment decision). F13
   flagged. New store getters `all_session_peer_ids` / `idle_session_peer_ids` (both tested). `cargo
   test --lib` 182/182; aarch64 cross green.
 
+**Remediation status — WP-D (F26/F27/F28/§27 + Windows-ACL) 2026-06-08** (`plans/WP-D-SPEC.md`):
+- **F26 — FIXED:** sealed-sender `HKDF_INFO` renamed `chacha-key-nonce` → `ME55-sealed-key-nonce-v1`,
+  landing the sealed layer in the `ME55-*-v1` namespace. Domain-separator change (alters the derived
+  key) — free pre-release. Tests `sealed_hkdf_info_is_namespaced_and_pinned` (pins the new tag value
+  AND proves it derives a different key than the old tag) + `sealed_roundtrip_under_new_info`.
+- **F27 — FIXED:** the NTOR info strings are now named consts `NTOR_INFO_D2L` / `NTOR_INFO_L2D`
+  (+ `NTOR_HKDF_SALT`) in `scramble.rs`, used by `derive_ntor_keystream_pairs` and cited verbatim in
+  INVARIANTS §17 (the stale doc-only `zc-*` names are corrected to the actual `ME55-*` constants and
+  cross-referenced to the const, so code and doc cannot drift again). No behaviour change.
+- **F28 — FIXED (regression lock):** `deniable_sealed_mismatched_inner_sender_fails_ratchet_aead`
+  (`protocol/message.rs`) constructs a real deniable-sealed envelope claiming a false sender, asserts
+  `verify_sealed` returns that claimed pid unchecked (the deniability), then proves the message —
+  encrypted under the genuine Alice↔Bob ratchet — FAILS AEAD when decrypted under Bob's session for
+  the impersonated Charlie, with the genuine session as the passing control. Locks that authenticity
+  rests on the established session, not the sealed sender field.
+- **§27 doc — DONE:** §27 extended to cover the `PrekeyResponse`-level `pq_prekey` strip (not just the
+  first-message `ml_kem_ct`), recording the WP-W resolution (capability pin + TOFU `is_pq_downgrade` +
+  `pq_mandatory` cutover) and the honest first-contact 1.0.0 residual.
+- **Windows owner-only DACL — FIXED:** `identity.rs::save` now applies an `icacls /inheritance:r
+  /grant:r <user>:F` owner-only DACL under `#[cfg(windows)]` (dependency-free), failing closed like
+  the Unix `chmod 0600`, so INVARIANTS §13 (user-account boundary = identity boundary) holds on
+  Windows. `#[cfg(windows)]` test `identity_file_is_owner_only_on_windows` (no inherited ACEs / no
+  Everyone / no BUILTIN\Users) passes on Windows. `cargo test --lib` 186/186; aarch64 cross green.
+
 ### F20: Group founder takeover via unconditional `CreateGroup` upsert
 **Severity:** Critical · **Quorum:** 3/3 · **WP-G**
 **Location:** `src/core/node.rs:2651-2694` (CreateGroup arm); `src/storage/store.rs:1162-1168` (`group_upsert` `ON CONFLICT DO UPDATE SET founder_pid`).

@@ -59,7 +59,12 @@ use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const HKDF_SALT: &[u8] = b"ME55-sealed-sender-v1";
-const HKDF_INFO: &[u8] = b"chacha-key-nonce";
+// F26 (WP-D): namespaced into the `ME55-*-v1` family (was the un-namespaced
+// `chacha-key-nonce`). This is a domain-separator change — it alters the
+// derived sealed key, so a renamed-info node and an old node derive different
+// keys. Landed pre-release in the same wire-bump window as WP-W/WP-G (no
+// deployed peers), so there is no interop break to manage.
+const HKDF_INFO: &[u8] = b"ME55-sealed-key-nonce-v1";
 
 /// Encrypt `sender_cert` to `recipient_x25519_pub`. See the module
 /// docstring for the wire layout. `sender_cert` is opaque to this
@@ -175,6 +180,34 @@ mod tests {
 
         let recovered = unseal_sender_cert(&recipient_priv, &sealed).unwrap();
         assert_eq!(recovered, cert);
+    }
+
+    #[test]
+    fn sealed_hkdf_info_is_namespaced_and_pinned() {
+        // F26 (WP-D): lock the domain-separator values so an accidental rename
+        // is caught, and prove the rename is a REAL separator (it changes the
+        // derived key) rather than a cosmetic relabel.
+        assert_eq!(HKDF_INFO, b"ME55-sealed-key-nonce-v1");
+        assert_eq!(HKDF_SALT, b"ME55-sealed-sender-v1");
+        let shared = [0x42u8; 32];
+        let (k_new, n_new) = hkdf_derive(&shared).unwrap();
+        let old = {
+            let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), &shared);
+            let mut okm = [0u8; 44];
+            hk.expand(b"chacha-key-nonce", &mut okm).unwrap();
+            okm
+        };
+        assert_ne!(&k_new[..], &old[..32], "new info must derive a different key");
+        assert_ne!(&n_new[..], &old[32..], "new info must derive a different nonce");
+    }
+
+    #[test]
+    fn sealed_roundtrip_under_new_info() {
+        // F26: roundtrip still holds end-to-end under the renamed info tag.
+        let (recipient_priv, recipient_pub) = random_keypair();
+        let cert = b"cert-under-new-info";
+        let sealed = seal_sender_cert(&recipient_pub, cert).unwrap();
+        assert_eq!(unseal_sender_cert(&recipient_priv, &sealed).unwrap(), cert);
     }
 
     #[test]

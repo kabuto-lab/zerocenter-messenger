@@ -345,6 +345,36 @@ impl Identity {
             std::fs::set_permissions(&key_path, perms)?;
         }
 
+        // WP-D: owner-only DACL on Windows, where std exposes no permission
+        // bits. `icacls /inheritance:r` strips the inherited ACEs (which would
+        // otherwise grant BUILTIN\Users / Authenticated Users) and `/grant:r`
+        // re-grants full control to ONLY the current user — the DACL analogue
+        // of the Unix 0600 above, so INVARIANTS §13 (user-account boundary =
+        // identity boundary) holds on Windows too. Fail closed, matching the
+        // Unix `?`: an under-protected private key must not be left on disk.
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME")
+                .map_err(|_| anyhow::anyhow!("USERNAME not set; cannot apply identity DACL"))?;
+            let principal = match std::env::var("USERDOMAIN") {
+                Ok(dom) if !dom.is_empty() => format!("{}\\{}", dom, user),
+                _ => user,
+            };
+            let out = std::process::Command::new("icacls")
+                .arg(key_path.as_os_str())
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(format!("{}:F", principal))
+                .output()
+                .map_err(|e| anyhow::anyhow!("failed to invoke icacls for identity DACL: {}", e))?;
+            if !out.status.success() {
+                return Err(anyhow::anyhow!(
+                    "icacls owner-only DACL on identity.json failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+
         Ok(())
     }
 
@@ -560,6 +590,37 @@ fn generate_signed_ml_kem_prekey(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn identity_file_is_owner_only_on_windows() {
+        // WP-D: after save, the identity.json DACL must have inheritance
+        // stripped (no inherited broad ACEs) so only the owner can read the
+        // private key — the Windows analogue of the Unix 0600.
+        let dir = tempdir().unwrap();
+        Identity::generate().save(dir.path()).unwrap();
+        let path = dir.path().join("identity.json");
+        let out = std::process::Command::new("icacls")
+            .arg(path.as_os_str())
+            .output()
+            .expect("icacls must be available on Windows");
+        assert!(out.status.success(), "icacls query failed");
+        let acl = String::from_utf8_lossy(&out.stdout);
+        // `(I)` marks an INHERITED ACE; `/inheritance:r` removes them all, so
+        // none should remain. Locale-independent (unlike principal names).
+        assert!(
+            !acl.contains("(I)"),
+            "inherited ACEs must be stripped (no (I) marker): {}",
+            acl
+        );
+        // Belt-and-suspenders: no broad principals retain access.
+        assert!(!acl.contains("Everyone"), "Everyone must not have access: {}", acl);
+        assert!(
+            !acl.contains("BUILTIN\\Users"),
+            "BUILTIN\\Users must not have access: {}",
+            acl
+        );
+    }
 
     #[test]
     fn generate_produces_valid_signed_prekey() {

@@ -546,8 +546,9 @@ fn drain_pending<S: AsyncWrite + Unpin>(
 /// **Key + nonce derivation.** Both sides Diffie-Hellman their own
 /// ephemeral private with the peer's decoded public, producing
 /// `shared_secret`. From `shared_secret || obfs_key` we HKDF-SHA256
-/// (salt = `"ME55-ntor-v1"`, info = `"chacha-key-nonce"`) a
-/// 44-byte OKM that splits into a fresh ChaCha20 `(key32 || nonce12)`.
+/// (salt = [`NTOR_HKDF_SALT`], per-direction info [`NTOR_INFO_D2L`] /
+/// [`NTOR_INFO_L2D`]) a 44-byte OKM per direction that splits into a fresh
+/// ChaCha20 `(key32 || nonce12)`.
 /// The pre-shared `obfs_key` keeps its role as the authenticator: a
 /// MITM substituting their own ephemerals derives a different OKM and
 /// can't decrypt either side's scrambled stream.
@@ -676,6 +677,15 @@ where
 /// keeps the math identical to the v1 single-key form modulo the
 /// info-string XOR through the HKDF HMAC, which is the standard way
 /// to derive multiple keys from one secret.
+/// HKDF salt for the NTOR-lite keystream derivation. F27 (WP-D): a single
+/// named source of truth so `audit/INVARIANTS.md` §17 cannot drift from code.
+pub(crate) const NTOR_HKDF_SALT: &[u8] = b"ME55-ntor-v1";
+/// Per-direction HKDF info strings (the F1 fix): dialer→listener and
+/// listener→dialer derive disjoint `(key, nonce)` so the two directions never
+/// share a keystream. Documented verbatim in INVARIANTS §17.
+pub(crate) const NTOR_INFO_D2L: &[u8] = b"ME55-chacha-d2l-v1";
+pub(crate) const NTOR_INFO_L2D: &[u8] = b"ME55-chacha-l2d-v1";
+
 pub(crate) fn derive_ntor_keystream_pairs(
     shared_secret: &[u8; 32],
     obfs_key: &[u8; 32],
@@ -683,13 +693,13 @@ pub(crate) fn derive_ntor_keystream_pairs(
     let mut ikm = [0u8; 64];
     ikm[..32].copy_from_slice(shared_secret);
     ikm[32..].copy_from_slice(obfs_key);
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(b"ME55-ntor-v1"), &ikm);
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(NTOR_HKDF_SALT), &ikm);
 
     let mut okm_d2l = [0u8; 44];
-    hk.expand(b"ME55-chacha-d2l-v1", &mut okm_d2l)
+    hk.expand(NTOR_INFO_D2L, &mut okm_d2l)
         .expect("44 bytes < 32 * 255 = HKDF max output");
     let mut okm_l2d = [0u8; 44];
-    hk.expand(b"ME55-chacha-l2d-v1", &mut okm_l2d)
+    hk.expand(NTOR_INFO_L2D, &mut okm_l2d)
         .expect("44 bytes < 32 * 255 = HKDF max output");
 
     let mut k1 = [0u8; 32];

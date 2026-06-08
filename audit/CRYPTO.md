@@ -708,7 +708,7 @@ ss_pq = ml_kem_decapsulate(my.ml_kem_dk, ct)
 
 And reconstructs the same HKDF on its side.
 
-**Domain separation.** Hybrid uses DISTINCT info tags from classical X3DH (`ME55-x3dh-pq-v1` vs `ME55-x3dh-v1`, `ME55-x3dh-otpk-pq-v1` vs `ME55-x3dh-otpk-v1`). A downgrade-attacker who strips `ml_kem_ct` causes the responder to switch to classical info tag; the resulting SKs differ, AEAD on the first message fails, no SK leak (INVARIANTS §27).
+**Domain separation.** Hybrid uses DISTINCT info tags from classical X3DH (`ME55-x3dh-pq-v1` vs `ME55-x3dh-v1`, `ME55-x3dh-otpk-pq-v1` vs `ME55-x3dh-otpk-v1`). A downgrade-attacker who strips `ml_kem_ct` causes the responder to switch to classical info tag; the resulting SKs differ, AEAD on the first message fails, no SK leak (INVARIANTS §27). A subtler vector strips `pq_prekey` from the fetched `PrekeyResponse` so the initiator never attempts the PQ leg (no AEAD tripwire) — this is over the Noise channel (network MITM can't), and WP-W defends a malicious responder with a signed capability assertion (`suites` bitmap, verified by `capability_consistent`), TOFU capability pinning (`is_pq_downgrade`), and an operator `pq_mandatory` cutover; first-contact-with-no-pin residual is documented in INVARIANTS §27.
 
 **Sizes.**
 - Long-term identity storage: +3648 bytes (ek + dk + sig).
