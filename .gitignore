@@ -84,4 +84,6 @@ Managing_Public_Money_*.docx
 # Android emulator smoke-test artifacts (do not commit)
 m1-emulator-*.png
 m1-emulator-*.txt
+mobile-*.png
+emulator-*.png
 

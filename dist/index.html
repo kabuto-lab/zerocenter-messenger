@@ -390,6 +390,94 @@
             background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
             color: var(--bg-primary);
         }
+
+        /* ─── Desktop defaults for mobile-only elements (no-ops on wide screens) ─── */
+        /* `.pane` wrappers vanish from layout on desktop so the two-column
+           sidebar looks exactly as before; on mobile they become switchable
+           full-height tabs. */
+        .pane { display: contents; }
+        .chat-back { display: none; }
+        .bottom-nav { display: none; }
+
+        /* ─── Mobile layout: single column + in-flow bottom navigation ─── */
+        /* Uses a flex COLUMN with the nav as a normal flow item at the end —
+           deliberately NO position:fixed (Android WebView has quirks pinning
+           fixed elements to the visual viewport bottom). */
+        @media (max-width: 768px) {
+            body { -webkit-tap-highlight-color: transparent; }
+
+            .app-container { flex-direction: column; }
+
+            /* Sidebar = the list screen (contacts/groups tabs). */
+            .sidebar {
+                width: 100%;
+                flex: 1;
+                min-height: 0;
+                border-right: none;
+            }
+            .pane {
+                display: none;
+                flex: 1;
+                flex-direction: column;
+                min-height: 0;
+                overflow-y: auto;
+            }
+            /* Active tab: contacts by default, groups when body.tab-groups. */
+            body:not(.tab-groups) #contactsPane { display: flex; }
+            body.tab-groups #groupsPane { display: flex; }
+
+            /* Chat = the other screen; shown only once a chat is opened. */
+            .chat-area { display: none; }
+            body.view-chat .chat-area { display: flex; flex: 1; min-height: 0; }
+            body.view-chat .sidebar,
+            body.view-chat .bottom-nav { display: none; }
+
+            /* Back arrow in the chat header (mobile only). */
+            .chat-header { position: relative; padding-left: 54px; }
+            .chat-back {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                position: absolute;
+                left: 12px; top: 50%;
+                transform: translateY(-50%);
+                width: 34px; height: 34px;
+                border-radius: 50%;
+                border: 1px solid var(--border-color);
+                background: var(--bg-tertiary);
+                color: var(--accent-primary);
+                font-size: 1.4rem;
+                line-height: 1;
+                cursor: pointer;
+            }
+
+            .message-bubble { max-width: 85%; }
+
+            /* Bottom navigation: a normal flow flex item pinned at the column's
+               end (last child of .app-container). */
+            .bottom-nav {
+                display: flex;
+                flex: 0 0 58px;
+                background: var(--bg-secondary);
+                border-top: 1px solid var(--border-color);
+            }
+            .bottom-nav button {
+                flex: 1;
+                background: none;
+                border: none;
+                color: var(--text-secondary);
+                font-size: 0.68rem;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 3px;
+                cursor: pointer;
+                padding: 6px 0;
+            }
+            .bottom-nav button .nav-icon { font-size: 1.35rem; line-height: 1; }
+            .bottom-nav button.active { color: var(--accent-primary); }
+        }
     </style>
 </head>
 <body>
@@ -401,23 +489,26 @@
                 <div class="peer-id" id="peerId" title="Нажмите, чтобы скопировать ваш полный PeerId">Loading...</div>
             </div>
             
-            <div class="contacts-list" id="contactsList">
-                <!-- Contacts will be rendered here -->
+            <div class="pane" id="contactsPane">
+                <div class="contacts-list" id="contactsList">
+                    <!-- Contacts will be rendered here -->
+                </div>
+                <button class="add-contact-btn" onclick="showAddContactModal()">+ Add Contact</button>
             </div>
 
-            <button class="add-contact-btn" onclick="showAddContactModal()">+ Add Contact</button>
-
-            <div class="groups-header">Groups</div>
-            <div class="contacts-list" id="groupsList">
-                <!-- Groups will be rendered here -->
+            <div class="pane" id="groupsPane">
+                <div class="groups-header">Groups</div>
+                <div class="contacts-list" id="groupsList">
+                    <!-- Groups will be rendered here -->
+                </div>
+                <button class="add-contact-btn" onclick="showCreateGroupModal()">+ New Group</button>
             </div>
-
-            <button class="add-contact-btn" onclick="showCreateGroupModal()">+ New Group</button>
         </div>
 
         <!-- Chat Area -->
         <div class="chat-area">
             <div class="chat-header">
+                <button class="chat-back" onclick="mobileShowList()" title="Назад">‹</button>
                 <h2 id="chatTitle">Select a contact</h2>
                 <span class="status" id="connectionStatus">● Connected</span>
                 <div id="chatControls"></div>
@@ -443,6 +534,23 @@
                 </div>
             </div>
         </div>
+
+        <!-- Mobile bottom navigation: last child of .app-container, a normal
+             flow flex item on mobile; hidden on desktop via CSS. -->
+        <nav class="bottom-nav" id="bottomNav">
+            <button id="navContacts" class="active" onclick="mobileTab('contacts')">
+                <span class="nav-icon">💬</span><span>Чаты</span>
+            </button>
+            <button id="navGroups" onclick="mobileTab('groups')">
+                <span class="nav-icon">👥</span><span>Группы</span>
+            </button>
+            <button onclick="showAddContactModal()">
+                <span class="nav-icon">➕</span><span>Контакт</span>
+            </button>
+            <button onclick="showCreateGroupModal()">
+                <span class="nav-icon">＋</span><span>Группа</span>
+            </button>
+        </nav>
     </div>
 
     <!-- Add Contact Modal -->
@@ -634,6 +742,7 @@
             renderContacts();
             renderGroups();
             loadMessages(peerId);
+            mobileShowChat();
         }
 
         function selectGroup(groupId, name, isFounder) {
@@ -652,6 +761,7 @@
             renderContacts();
             renderGroups();
             loadGroupMessages(groupId);
+            mobileShowChat();
         }
 
         // Load messages for a contact
@@ -809,11 +919,25 @@
                 document.getElementById('chatControls').innerHTML = '';
                 document.getElementById('messagesContainer').innerHTML =
                     '<div class="empty-state"><div class="icon">💬</div><p>Select a contact to start messaging</p></div>';
+                mobileShowList();
                 loadGroups();
             } catch (error) {
                 alert('Error leaving group: ' + error);
             }
         }
+
+        // ─── Mobile navigation (visually no-ops on desktop) ───
+        // Switch the bottom-nav tab between the contacts and groups lists.
+        function mobileTab(tab) {
+            const isGroups = tab === 'groups';
+            document.body.classList.toggle('tab-groups', isGroups);
+            document.getElementById('navContacts').classList.toggle('active', !isGroups);
+            document.getElementById('navGroups').classList.toggle('active', isGroups);
+        }
+        // Slide the chat overlay in (mobile). Harmless on desktop (no transform).
+        function mobileShowChat() { document.body.classList.add('view-chat'); }
+        // Return to the list view (mobile back button). Harmless on desktop.
+        function mobileShowList() { document.body.classList.remove('view-chat'); }
 
         function escapeHtml(s) {
             if (s == null) return '';

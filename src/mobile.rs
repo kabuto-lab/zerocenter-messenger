@@ -1,4 +1,4 @@
-//! Android (Tauri 2 mobile) entry point.
+//! Android (Tauri 2 mobile) entry point. (UI: M6 responsive mobile layout.)
 //!
 //! This module is the platform shim for the Android port (M1). It is
 //! gated behind both:
