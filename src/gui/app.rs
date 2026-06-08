@@ -109,6 +109,16 @@ where
                     while let Some(ev) = rx.recv().await {
                         match ev {
                             GuiEvent::DmReceived { peer } => {
+                                // Surface as a system notification (M5). On
+                                // Android this posts via NotificationManager so
+                                // the user is alerted even when the webview is
+                                // backgrounded; the foreground ME55Service keeps
+                                // this forwarder's process alive to receive it.
+                                // Off-Android this is a compiled-in no-op.
+                                crate::gui::android_notify::post_message_notification(
+                                    "New message",
+                                    &format!("From {peer}"),
+                                );
                                 let _ = handle.emit("dm-received", peer);
                             }
                             GuiEvent::GroupMessageReceived { group_id, sender } => {

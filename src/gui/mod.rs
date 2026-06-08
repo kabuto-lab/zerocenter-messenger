@@ -1,3 +1,7 @@
 mod app;
+// Android inbound-message system notifications (M5). The module compiles on
+// every target (it exposes a no-op stub off-Android) so the forwarder call
+// site in `app.rs` needs no `cfg`; the JNI body inside is Android+gui gated.
+pub(crate) mod android_notify;
 
 pub use app::{build_app, run};

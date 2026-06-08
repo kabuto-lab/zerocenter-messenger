@@ -86,4 +86,7 @@ m1-emulator-*.png
 m1-emulator-*.txt
 mobile-*.png
 emulator-*.png
+# M5 background-receive smoke-test artifacts (do not commit)
+m5-*.png
+m5-*.txt
 

@@ -192,24 +192,84 @@ async fn setup_and_run_node(
 /// Tauri Android plugin handle; for the M1 shell the env/derived path is
 /// sufficient and keeps this layer JNI-free.)
 fn android_profile_dir(profile: &str) -> anyhow::Result<PathBuf> {
-    // Tauri/Android set TMPDIR to the app-private cache dir; its parent
-    // is the sandbox root that also contains `files/`. Prefer an explicit
-    // override if present.
-    let base = std::env::var_os("ME55_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("TMPDIR").map(|tmp| {
-                // TMPDIR is typically <sandbox>/cache; sibling `files`
-                // is the durable app-private store.
-                PathBuf::from(tmp)
-                    .parent()
-                    .map(|p| p.join("files"))
-                    .unwrap_or_else(|| PathBuf::from("/data/local/tmp"))
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp"));
+    // Authoritative source: ask the Activity `Context` for its app-private
+    // files dir over JNI (`Context.getFilesDir()`), the same tao context the
+    // Keystore backend uses. This is robust across emulators/devices where
+    // `TMPDIR` is unset or points at a non-app path (observed on the x86_64
+    // emulator: `TMPDIR` empty → the old heuristic fell back to
+    // `/data/local/tmp`, which the app cannot write → "Permission denied"
+    // before the node even started).
+    let mut via = "Context.getFilesDir";
+    let base = match android_files_dir() {
+        Ok(p) => p,
+        Err(e) => {
+            // Fall back to the env/heuristic path so a context-less build still
+            // has *some* path (and a clear earlier error if that is unwritable).
+            via = "TMPDIR heuristic";
+            info!("Context.getFilesDir() unavailable ({e:#}); falling back to TMPDIR heuristic");
+            std::env::var_os("ME55_DATA_DIR")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("TMPDIR").and_then(|tmp| {
+                        // TMPDIR is typically <sandbox>/cache; sibling `files`
+                        // is the durable app-private store.
+                        PathBuf::from(tmp).parent().map(|p| p.join("files"))
+                    })
+                })
+                .unwrap_or_else(|| PathBuf::from("/data/local/tmp"))
+        }
+    };
 
     let dir = base.join("ME55").join(profile);
-    std::fs::create_dir_all(&dir)?;
+    info!("Resolved Android profile dir via {via}: base={base:?} dir={dir:?}");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| anyhow::anyhow!("create_dir_all({dir:?}) [via {via}] failed: {e}"))?;
     Ok(dir)
+}
+
+/// Resolve the app-private files dir via JNI `Context.getFilesDir().getAbsolutePath()`.
+///
+/// Reaches the live JavaVM + Activity `Context` through tao's
+/// `main_android_context()` (the proven pattern from
+/// [`crate::crypto::keyring`]); this is only reachable on-device with the
+/// `gui` (Tauri) feature present. Returns the absolute path as a `PathBuf`.
+#[cfg(all(target_os = "android", feature = "gui"))]
+fn android_files_dir() -> anyhow::Result<PathBuf> {
+    use anyhow::{anyhow, Context as _};
+    use jni::objects::{JObject, JString};
+    use tauri::tao::platform::android::prelude::main_android_context;
+
+    let ctx = main_android_context()
+        .ok_or_else(|| anyhow!("tao has not published the Android context yet"))?;
+    // SAFETY: tao's JavaVM pointer is valid for the process lifetime.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.java_vm.cast()) }
+        .context("adopt JavaVM from tao")?;
+    let mut env = vm
+        .attach_current_thread()
+        .context("attach JNIEnv to current thread")?;
+    // SAFETY: the Activity GlobalRef tao holds is a Context for the process life.
+    let context = unsafe { JObject::from_raw(ctx.context_jobject.cast()) };
+    if context.is_null() {
+        return Err(anyhow!("Android Context is null"));
+    }
+
+    // File f = context.getFilesDir();
+    let file = env
+        .call_method(&context, "getFilesDir", "()Ljava/io/File;", &[])?
+        .l()?;
+    if file.is_null() {
+        return Err(anyhow!("Context.getFilesDir() returned null"));
+    }
+    // String path = f.getAbsolutePath();
+    let path_obj = env
+        .call_method(&file, "getAbsolutePath", "()Ljava/lang/String;", &[])?
+        .l()?;
+    let path: String = env.get_string(&JString::from(path_obj))?.into();
+    Ok(PathBuf::from(path))
+}
+
+/// No JNI available without the `gui` feature; force the env/heuristic path.
+#[cfg(not(all(target_os = "android", feature = "gui")))]
+fn android_files_dir() -> anyhow::Result<PathBuf> {
+    anyhow::bail!("Context.getFilesDir() requires the Android `gui` build")
 }
