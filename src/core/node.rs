@@ -152,6 +152,17 @@ pub enum NodeCommand {
     /// Ask the node to print its own multiaddrs (with `/p2p/<PeerId>`
     /// suffix appended). Used by the `addr` CLI command.
     ListAddrs,
+    /// Return this node's currently-bound listen multiaddrs (without the
+    /// `/p2p/<PeerId>` suffix). Unlike [`Self::ListAddrs`] this is a
+    /// structured oneshot reply rather than a stdout print, so callers
+    /// (e.g. integration tests dialing an ephemeral `tcp/0` port) can
+    /// read the bound address back programmatically.
+    QueryListenAddrs(tokio::sync::oneshot::Sender<Vec<Multiaddr>>),
+    /// Return the PeerIds this node currently holds a live connection to.
+    /// Structured counterpart to [`Self::ListPeers`] — lets a caller (e.g.
+    /// an integration test) block until a dial has actually established
+    /// before driving traffic, rather than racing a fixed sleep.
+    QueryConnectedPeers(tokio::sync::oneshot::Sender<Vec<PeerId>>),
 
     // ---- Phase 5 group chats, CLI-shaped fire-and-forget ----
     /// Create a new group with `name` and the given members. Founder
@@ -827,6 +838,12 @@ impl P2PNode {
                                 println!("─────────────────────────────────────");
                                 println!("Send any of these to a peer; they `connect` to it.");
                             }
+                        }
+                        Some(NodeCommand::QueryListenAddrs(reply)) => {
+                            let _ = reply.send(self.listen_addrs.clone());
+                        }
+                        Some(NodeCommand::QueryConnectedPeers(reply)) => {
+                            let _ = reply.send(self.connected_peers.keys().copied().collect());
                         }
                         Some(NodeCommand::History(limit)) => {
                             if let Some(ref store) = self.message_store {
