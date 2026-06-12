@@ -848,26 +848,36 @@
             container.scrollTop = container.scrollHeight;
         }
 
+        // Re-entrancy guard: a soft-keyboard Enter and the on-screen send
+        // button can both fire within ~2 ms. Without the flag (and clearing
+        // the input synchronously) the second call reads the not-yet-cleared
+        // text and sends a duplicate. Capturing + clearing up front makes
+        // any second call a no-op.
+        let sending = false;
         async function sendMessage() {
+            if (sending) return;
             const input = document.getElementById('messageInput');
             const content = input.value.trim();
             if (!content) return;
 
+            sending = true;
+            input.value = '';
             try {
                 if (selectedMode === 'contact' && selectedContact) {
                     await invoke('send_message', { recipient: selectedContact, content });
-                    input.value = '';
                     loadMessages(selectedContact);
                 } else if (selectedMode === 'group' && selectedGroup) {
                     await invoke('send_group_message', {
                         groupId: selectedGroup.group_id,
                         content,
                     });
-                    input.value = '';
                     loadGroupMessages(selectedGroup.group_id);
                 }
             } catch (error) {
                 console.error('Error sending message:', error);
+                input.value = content; // restore so the user can retry
+            } finally {
+                sending = false;
             }
         }
 

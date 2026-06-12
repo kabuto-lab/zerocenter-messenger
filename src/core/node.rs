@@ -996,7 +996,7 @@ impl P2PNode {
                                 swarm.add_external_address(address.clone());
                             }
                         }
-                        SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                        SwarmEvent::ConnectionEstablished { peer_id, endpoint, num_established, .. } => {
                             info!("Connected to: {} via {:?}", peer_id, endpoint);
                             let addr = endpoint.get_remote_address();
                             self.connected_peers.insert(peer_id, addr.clone());
@@ -1047,12 +1047,30 @@ impl P2PNode {
                                 }
                             }
                             // Send anything queued for this peer while they
-                            // were offline.
-                            self.drain_outbox_for(&mut swarm, peer_id);
+                            // were offline — but ONLY on the offline→online
+                            // transition (the first connection). With mutual
+                            // auto-dial + DCUtR a peer can have several
+                            // connections; draining on every one of them races
+                            // the outbox/X3DH bootstrap and can deliver a queued
+                            // message twice. The first connection is the moment
+                            // the peer becomes reachable, so drain there.
+                            if num_established.get() == 1 {
+                                self.drain_outbox_for(&mut swarm, peer_id);
+                            }
                         }
-                        SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+                        SwarmEvent::ConnectionClosed { peer_id, cause, num_established, .. } => {
                             warn!("Connection closed to: {} (cause: {:?})", peer_id, cause);
-                            self.connected_peers.remove(&peer_id);
+                            // A peer can hold several connections at once (mutual
+                            // relay dials, a relayed circuit + a DCUtR direct
+                            // upgrade, …). `connected_peers` is keyed by PeerId,
+                            // so only treat the peer as gone once the LAST
+                            // connection closes — otherwise one circuit reset
+                            // flips us to a false "offline", which re-queues sends
+                            // into the outbox and triggers duplicate delivery on
+                            // the next reconnect.
+                            if num_established == 0 {
+                                self.connected_peers.remove(&peer_id);
+                            }
                         }
                         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                             warn!("Outgoing connection error to {:?}: {}", peer_id, error);

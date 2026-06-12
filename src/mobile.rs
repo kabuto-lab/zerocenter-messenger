@@ -1,4 +1,5 @@
 //! Android (Tauri 2 mobile) entry point. (UI: M6 responsive mobile layout + QR PeerId.)
+//! (UI: send-button re-entrancy guard so a soft-keyboard Enter + tap don't double-send.)
 //!
 //! This module is the platform shim for the Android port (M1). It is
 //! gated behind both:
