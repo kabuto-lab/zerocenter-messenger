@@ -781,6 +781,25 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Delete a contact and its conversation history.
+    ///
+    /// Removes the `contacts` row plus every `messages` row where this
+    /// peer is the sender or recipient, so a deleted contact leaves no
+    /// residual messages behind (and none resurface if it is re-added).
+    /// `peer_id` is the same `PeerId::to_bytes()` encoding used by
+    /// [`Self::add_contact`] and the `messages.sender`/`recipient`
+    /// columns. The persisted ratchet session and prekey cache are left
+    /// intact (see the `DeleteContact` handler for the rationale).
+    pub fn delete_contact(&self, peer_id: &[u8]) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM contacts WHERE peer_id = ?1", params![peer_id])?;
+        self.conn.execute(
+            "DELETE FROM messages WHERE sender = ?1 OR recipient = ?1",
+            params![peer_id],
+        )?;
+        Ok(())
+    }
+
     /// Get all contacts
     pub fn get_contacts(&self) -> Result<Vec<ContactRow>> {
         let mut stmt = self.conn.prepare(

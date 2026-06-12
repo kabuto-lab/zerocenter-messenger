@@ -194,6 +194,12 @@ pub enum NodeCommand {
         alias: Option<String>,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
+    /// Delete a contact and its conversation history. Reply is `Ok(())`
+    /// on success or `Err(string)` on failure.
+    DeleteContact {
+        peer_id: PeerId,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     /// Phase 5 GUI: return all local groups as GroupDto rows.
     QueryGroups(tokio::sync::oneshot::Sender<Vec<GroupDto>>),
     /// Phase 5 GUI: return the message history for `group_id` (newest last).
@@ -823,6 +829,22 @@ impl P2PNode {
                             };
                             let _ = reply.send(result);
                         }
+                        Some(NodeCommand::DeleteContact { peer_id, reply }) => {
+                            // Removes the contact row + the conversation
+                            // history. Crypto state (persisted ratchet
+                            // session, cached prekey) is intentionally left
+                            // untouched, so re-adding the same peer resumes
+                            // the existing ratchet rather than forcing a
+                            // fresh X3DH bootstrap.
+                            let result = if let Some(ref store) = self.message_store {
+                                store
+                                    .delete_contact(&peer_id.to_bytes())
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                Err("no message store".to_string())
+                            };
+                            let _ = reply.send(result);
+                        }
                         Some(NodeCommand::ListAddrs) => {
                             let me = self.identity.peer_id();
                             if self.listen_addrs.is_empty() {
@@ -955,7 +977,23 @@ impl P2PNode {
                         SwarmEvent::NewListenAddr { address, .. } => {
                             info!("Listening on: {}", address);
                             if !self.listen_addrs.contains(&address) {
-                                self.listen_addrs.push(address);
+                                self.listen_addrs.push(address.clone());
+                            }
+                            // Relay-server only: advertise our listen addresses as
+                            // confirmed external addresses. Without this the relay
+                            // grants reservations with an EMPTY address list, and
+                            // libp2p's `make_reservation` on the destination rejects
+                            // an empty-address reservation (`NoAddressesInReservation`)
+                            // → the destination's relay-client never enters the
+                            // `Reservation::Accepted` state → it answers every inbound
+                            // circuit STOP with `NO_RESERVATION`, which the relay
+                            // surfaces to the dialer as `UNEXPECTED_MESSAGE`. Net
+                            // effect without this line: client↔client relayed DM can
+                            // NEVER establish. A relay-server is publicly reachable by
+                            // definition, so treating its bound addresses as external
+                            // is correct.
+                            if self.config.enable_relay_server {
+                                swarm.add_external_address(address.clone());
                             }
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
@@ -1417,6 +1455,34 @@ impl P2PNode {
     // Ratchet integration: send path
     // ============================================================
 
+    /// Best-effort dial of `peer` through every configured relay, using
+    /// the deterministically-constructible circuit address
+    /// `<relay>/p2p-circuit/p2p/<peer>`. No DHT lookup is needed: we know
+    /// the relay (it is hardcoded / `--relay`) and the target PeerId (it
+    /// is the contact). `PeerCondition::DisconnectedAndNotDialing` makes
+    /// this a no-op when we are already connected to or dialing the peer,
+    /// so calling it on every send-to-offline-peer is cheap and safe.
+    fn dial_via_relay(&self, swarm: &mut Swarm<Behaviour>, peer: PeerId) {
+        use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+        for relay in &self.config.relay_addrs {
+            let circuit: Multiaddr = match format!("{}/p2p-circuit/p2p/{}", relay, peer).parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    warn!("Bad relay-circuit addr from {:?}: {}", relay, e);
+                    continue;
+                }
+            };
+            let opts = DialOpts::peer_id(peer)
+                .addresses(vec![circuit])
+                .condition(PeerCondition::DisconnectedAndNotDialing)
+                .build();
+            match swarm.dial(opts) {
+                Ok(()) => info!("Relay-dialing {} via {}", peer, relay),
+                Err(e) => debug!("Relay dial to {} skipped/failed: {}", peer, e),
+            }
+        }
+    }
+
     /// User-initiated send. Three cases:
     /// 1. Session already exists  → encrypt and send straight away.
     /// 2. No session, but we have the peer's prekey cached/loaded
@@ -1437,6 +1503,18 @@ impl P2PNode {
         // We accept that this doesn't help the "both never online at
         // once" case; that needs a relay layer, which is its own feature.
         if !self.connected_peers.contains_key(&peer) {
+            // Best-effort relayed dial. Two NAT'd peers that are each
+            // only connected to the relay never form an A<->B link on
+            // their own — so a first message would sit in the outbox
+            // forever (the mailbox can't help before a prekey is
+            // cached). The relay-circuit address is fully constructible
+            // from the known relay + the target PeerId, so we can dial
+            // it directly with NO DHT lookup. If/when the dial lands,
+            // ConnectionEstablished drains this very outbox, fetches the
+            // prekey, runs X3DH and delivers. Idempotent across repeated
+            // sends via PeerCondition::DisconnectedAndNotDialing.
+            self.dial_via_relay(swarm, peer);
+
             // Phase 5 encrypt-once. If we can ratchet-encrypt right
             // now (session exists OR cached prekey allows X3DH
             // bootstrap), do it ONCE and feed the same ciphertext into

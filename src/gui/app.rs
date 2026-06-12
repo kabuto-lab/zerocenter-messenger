@@ -78,6 +78,7 @@ where
             cmd::get_messages,
             cmd::send_message,
             cmd::add_contact,
+            cmd::delete_contact,
             cmd::get_groups,
             cmd::get_group_messages,
             cmd::create_group,
@@ -253,6 +254,18 @@ mod cmd {
             reply,
         })
         .await?;
+        result
+    }
+
+    #[tauri::command]
+    pub async fn delete_contact(
+        state: tauri::State<'_, AppState>,
+        peer_id: String,
+    ) -> Result<(), String> {
+        let peer = peer_id.parse::<PeerId>().map_err(err)?;
+        let result: Result<(), String> =
+            round_trip(&state, |reply| NodeCommand::DeleteContact { peer_id: peer, reply })
+                .await?;
         result
     }
 
