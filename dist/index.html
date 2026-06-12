@@ -2,32 +2,49 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
     <title>ME55 Messenger</title>
     <style>
         * {
             margin: 0;
             padding: 0;
             box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
         }
 
+        /* iOS-style dark theme. Colours mirror the iOS system palette
+           (systemBackground / secondarySystemBackground, systemBlue,
+           systemGreen, systemRed, label / secondaryLabel). */
         :root {
-            --bg-primary: #0a0a0f;
-            --bg-secondary: #12121a;
-            --bg-tertiary: #1a1a25;
-            --accent-primary: #00f0ff;
-            --accent-secondary: #7000ff;
-            --text-primary: #e0e0ff;
-            --text-secondary: #9090b0;
-            --border-color: #2a2a3a;
+            --bg: #000000;
+            --bg-elev: #1c1c1e;
+            --bg-elev-2: #2c2c2e;
+            --bg-input: #1c1c1e;
+            --separator: rgba(84, 84, 88, 0.55);
+            --blue: #0a84ff;
+            --blue-press: #0768cc;
+            --green: #30d158;
+            --red: #ff453a;
+            --label: #ffffff;
+            --label-2: rgba(235, 235, 245, 0.6);
+            --label-3: rgba(235, 235, 245, 0.3);
+            --bubble-in: #262629;
+            --nav-blur: saturate(180%) blur(20px);
+            --radius: 14px;
+            --safe-top: env(safe-area-inset-top, 0px);
+            --safe-bottom: env(safe-area-inset-bottom, 0px);
         }
 
         body {
-            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-            background: var(--bg-primary);
-            color: var(--text-primary);
+            font-family: -apple-system, "SF Pro Text", "SF Pro Display",
+                system-ui, "Segoe UI", Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--label);
             height: 100vh;
             overflow: hidden;
+            -webkit-font-smoothing: antialiased;
+            font-size: 17px;
+            line-height: 1.35;
         }
 
         .app-container {
@@ -35,518 +52,461 @@
             height: 100vh;
         }
 
-        /* Sidebar */
+        /* ───────────────────────── Sidebar ───────────────────────── */
         .sidebar {
-            width: 300px;
-            background: var(--bg-secondary);
-            border-right: 1px solid var(--border-color);
+            width: 340px;
+            background: var(--bg);
+            border-right: 1px solid var(--separator);
             display: flex;
             flex-direction: column;
+            min-height: 0;
         }
 
         .sidebar-header {
-            padding: 20px;
-            border-bottom: 1px solid var(--border-color);
+            padding: calc(14px + var(--safe-top)) 18px 12px;
+            border-bottom: 1px solid var(--separator);
+            background: rgba(20, 20, 22, 0.7);
+            backdrop-filter: var(--nav-blur);
+            -webkit-backdrop-filter: var(--nav-blur);
         }
 
         .sidebar-header h1 {
-            font-size: 1.2rem;
-            background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
+            font-family: "SF Pro Display", -apple-system, system-ui, sans-serif;
+            font-size: 1.7rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            color: var(--label);
         }
 
-        .peer-id {
-            font-size: 0.75rem;
-            color: var(--text-secondary);
-            margin-top: 5px;
-            font-family: monospace;
-            cursor: pointer;
-            padding: 3px 6px;
-            margin-left: -6px;
-            border-radius: 4px;
-            transition: background 0.15s, color 0.15s;
-            user-select: none;
-        }
-        .peer-id:hover {
-            background: rgba(255, 255, 255, 0.06);
-        }
-        .peer-id.copied {
-            color: #3fb950;
-        }
-
-        /* Row holding the (copyable) PeerId + the Show-QR icon button. */
         .peer-id-row {
             display: flex;
             align-items: center;
-            gap: 6px;
-            margin-top: 5px;
+            gap: 8px;
+            margin-top: 6px;
         }
-        .peer-id-row .peer-id {
-            margin-top: 0;
+        .peer-id {
             flex: 1;
             min-width: 0;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
+            font-size: 0.8rem;
+            color: var(--label-2);
+            font-family: ui-monospace, "SF Mono", Menlo, monospace;
+            cursor: pointer;
+            padding: 4px 8px;
+            margin-left: -8px;
+            border-radius: 8px;
+            transition: background 0.15s, color 0.15s;
+            user-select: none;
         }
+        .peer-id:active { background: rgba(255, 255, 255, 0.08); }
+        .peer-id.copied { color: var(--green); }
+
         .qr-btn {
             flex: 0 0 auto;
-            width: 28px;
-            height: 28px;
-            border-radius: 6px;
-            border: 1px solid var(--border-color);
-            background: var(--bg-tertiary);
-            color: var(--accent-primary);
+            width: 32px;
+            height: 32px;
+            border-radius: 50%;
+            border: none;
+            background: var(--bg-elev);
+            color: var(--blue);
             cursor: pointer;
             font-size: 1rem;
             line-height: 1;
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            transition: border-color 0.15s, background 0.15s;
+            transition: background 0.15s, transform 0.1s;
         }
-        .qr-btn:hover {
-            border-color: var(--accent-primary);
-            background: rgba(0, 240, 255, 0.12);
-        }
+        .qr-btn:active { background: var(--bg-elev-2); transform: scale(0.92); }
 
-        /* QR modal: centered code on a white quiet-zone card so it scans
-           reliably regardless of the dark app theme. */
+        /* QR modal keeps a white quiet-zone card so it scans on a dark UI. */
         .qr-canvas-wrap {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            background: #ffffff;
-            padding: 16px;
-            border-radius: 12px;
-            margin-bottom: 16px;
+            display: flex; align-items: center; justify-content: center;
+            background: #ffffff; padding: 16px;
+            border-radius: 12px; margin: 4px 0 16px;
         }
         .qr-canvas-wrap canvas {
-            display: block;
-            width: 240px;
-            height: 240px;
-            image-rendering: pixelated;
+            display: block; width: 240px; height: 240px; image-rendering: pixelated;
         }
         .qr-peerid-text {
-            font-family: monospace;
-            font-size: 0.8rem;
-            color: var(--text-secondary);
-            word-break: break-all;
-            text-align: center;
-            margin-bottom: 18px;
-            user-select: text;
+            font-family: ui-monospace, "SF Mono", Menlo, monospace;
+            font-size: 0.8rem; color: var(--label-2);
+            word-break: break-all; text-align: center;
+            margin-bottom: 18px; user-select: text;
         }
 
         .contacts-list {
             flex: 1;
             overflow-y: auto;
-            padding: 10px;
+            padding: 6px 0;
+            -webkit-overflow-scrolling: touch;
         }
 
         .contact-item {
             display: flex;
             align-items: center;
-            padding: 12px;
-            border-radius: 8px;
+            padding: 9px 16px;
             cursor: pointer;
-            transition: background 0.2s;
+            position: relative;
+            transition: background 0.12s;
         }
-
-        .contact-item:hover {
-            background: rgba(0, 240, 255, 0.1);
-        }
-
-        .contact-item.active {
-            background: rgba(0, 240, 255, 0.15);
+        .contact-item:active { background: var(--bg-elev); }
+        .contact-item.active { background: var(--bg-elev); }
+        /* Inset hairline separator (iOS list style), aligned past the avatar. */
+        .contact-item:not(:last-child)::after {
+            content: "";
+            position: absolute;
+            left: 72px; right: 0; bottom: 0;
+            height: 1px;
+            background: var(--separator);
         }
 
         .contact-avatar {
-            width: 40px;
-            height: 40px;
+            width: 44px;
+            height: 44px;
             border-radius: 50%;
-            background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-weight: bold;
-            margin-right: 12px;
+            background: linear-gradient(135deg, #3a3a3c, #1c1c1e);
+            display: flex; align-items: center; justify-content: center;
+            font-weight: 600; font-size: 1.1rem; color: var(--label);
+            margin-right: 12px; flex: 0 0 auto;
+        }
+        .group-avatar {
+            width: 44px; height: 44px;
+            border-radius: 12px;
+            background: linear-gradient(135deg, var(--blue), #5e5ce6);
+            display: flex; align-items: center; justify-content: center;
+            font-weight: 600; font-size: 1.1rem; color: #fff;
+            margin-right: 12px; flex: 0 0 auto;
         }
 
-        .contact-info {
-            flex: 1;
-        }
-
+        .contact-info { flex: 1; min-width: 0; }
         .contact-name {
-            font-weight: 600;
-            font-size: 0.95rem;
+            font-weight: 600; font-size: 1.02rem; letter-spacing: -0.01em;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         }
-
         .contact-status {
-            font-size: 0.75rem;
-            color: var(--text-secondary);
+            font-size: 0.85rem; color: var(--label-2);
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            margin-top: 1px;
         }
 
         .add-contact-btn {
-            margin: 10px;
-            padding: 12px;
-            background: rgba(0, 240, 255, 0.1);
-            border: 1px solid var(--accent-primary);
-            border-radius: 8px;
-            color: var(--accent-primary);
+            margin: 8px 16px calc(10px + var(--safe-bottom));
+            padding: 13px;
+            background: var(--bg-elev);
+            border: none;
+            border-radius: 12px;
+            color: var(--blue);
             cursor: pointer;
             font-weight: 600;
-            transition: all 0.2s;
+            font-size: 1rem;
+            transition: background 0.15s;
         }
-
-        .add-contact-btn:hover {
-            background: rgba(0, 240, 255, 0.2);
-        }
+        .add-contact-btn:active { background: var(--bg-elev-2); }
 
         .groups-header {
-            padding: 10px 20px 4px;
-            font-size: 0.75rem;
-            color: var(--text-secondary);
+            padding: 16px 16px 6px;
+            font-size: 0.78rem;
+            color: var(--label-2);
             text-transform: uppercase;
-            letter-spacing: 0.08em;
-            border-top: 1px solid var(--border-color);
+            letter-spacing: 0.04em;
+            font-weight: 600;
         }
 
-        .group-avatar {
-            width: 40px;
-            height: 40px;
-            border-radius: 8px;
-            background: linear-gradient(135deg, var(--accent-secondary), var(--accent-primary));
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-weight: bold;
-            margin-right: 12px;
-        }
-
-        .group-controls {
-            display: flex;
-            gap: 6px;
-            margin-top: 6px;
-        }
-
+        .group-controls { display: flex; gap: 8px; flex-wrap: wrap; }
         .group-controls button {
-            padding: 4px 10px;
-            font-size: 0.75rem;
-            border-radius: 6px;
-            border: 1px solid var(--border-color);
-            background: var(--bg-tertiary);
-            color: var(--text-secondary);
+            padding: 6px 14px;
+            font-size: 0.85rem;
+            border-radius: 16px;
+            border: none;
+            background: var(--bg-elev-2);
+            color: var(--blue);
             cursor: pointer;
+            font-weight: 500;
         }
-
-        .group-controls button:hover {
-            border-color: var(--accent-primary);
-            color: var(--accent-primary);
-        }
+        .group-controls button:active { background: #3a3a3c; }
+        .group-controls button.danger { color: var(--red); }
 
         textarea.modal-textarea {
             width: 100%;
             min-height: 90px;
-            padding: 10px;
-            background: var(--bg-tertiary);
-            border: 1px solid var(--border-color);
-            border-radius: 8px;
-            color: var(--text-primary);
-            margin-bottom: 15px;
-            font-family: monospace;
-            font-size: 0.85rem;
+            padding: 11px 12px;
+            background: var(--bg-elev-2);
+            border: none;
+            border-radius: 10px;
+            color: var(--label);
+            margin-bottom: 14px;
+            font-family: ui-monospace, "SF Mono", Menlo, monospace;
+            font-size: 0.9rem;
             resize: vertical;
+            outline: none;
         }
 
-        /* Main chat area */
+        /* ───────────────────── Main chat area ───────────────────── */
         .chat-area {
             flex: 1;
             display: flex;
             flex-direction: column;
+            min-width: 0;
+            background: var(--bg);
         }
 
         .chat-header {
-            padding: 20px;
-            border-bottom: 1px solid var(--border-color);
-            background: var(--bg-secondary);
+            padding: calc(10px + var(--safe-top)) 18px 10px;
+            border-bottom: 1px solid var(--separator);
+            background: rgba(20, 20, 22, 0.72);
+            backdrop-filter: var(--nav-blur);
+            -webkit-backdrop-filter: var(--nav-blur);
+            position: relative;
+            z-index: 5;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
         }
-
         .chat-header h2 {
-            font-size: 1.1rem;
+            font-size: 1.05rem; font-weight: 600; letter-spacing: -0.01em;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         }
-
         .chat-header .status {
-            font-size: 0.8rem;
-            color: var(--success, #00ff88);
+            font-size: 0.78rem; color: var(--label-2);
         }
+        .chat-header .status.online { color: var(--green); }
+        #chatControls:empty { display: none; }
+        #chatControls { margin-top: 6px; }
 
         .messages-container {
             flex: 1;
             overflow-y: auto;
-            padding: 20px;
+            padding: 16px 16px 8px;
+            display: flex;
+            flex-direction: column;
+            -webkit-overflow-scrolling: touch;
         }
 
         .message {
-            margin-bottom: 15px;
+            margin-bottom: 3px;
             display: flex;
             flex-direction: column;
+            align-items: flex-start;
+            max-width: 100%;
         }
-
-        .message.own {
-            align-items: flex-end;
-        }
+        .message.own { align-items: flex-end; }
+        /* Extra gap when the author switches (group consecutive bubbles). */
+        .message + .message.own:not(.own + .own),
+        .message.own + .message:not(.own) { margin-top: 10px; }
 
         .message-bubble {
-            max-width: 70%;
-            padding: 12px 16px;
-            border-radius: 12px;
-            background: var(--bg-tertiary);
-            border: 1px solid var(--border-color);
+            max-width: 75%;
+            padding: 8px 13px;
+            border-radius: 19px;
+            background: var(--bubble-in);
+            color: var(--label);
+            font-size: 1rem;
+            word-wrap: break-word;
+            overflow-wrap: anywhere;
         }
-
         .message.own .message-bubble {
-            background: linear-gradient(135deg, rgba(0, 240, 255, 0.2), rgba(112, 0, 255, 0.2));
-            border-color: var(--accent-primary);
+            background: var(--blue);
+            color: #fff;
+            border-bottom-right-radius: 5px;
+        }
+        .message:not(.own) .message-bubble {
+            border-bottom-left-radius: 5px;
         }
 
         .message-sender {
-            font-size: 0.75rem;
-            color: var(--text-secondary);
-            margin-bottom: 4px;
+            font-size: 0.72rem;
+            color: var(--label-2);
+            margin: 0 0 3px 14px;
         }
-
-        .message-content {
-            line-height: 1.4;
-        }
-
+        .message.own .message-sender { display: none; }
+        .message-content { line-height: 1.35; }
         .message-time {
-            font-size: 0.7rem;
-            color: var(--text-secondary);
-            margin-top: 4px;
+            font-size: 0.66rem;
+            color: var(--label-3);
+            margin: 2px 8px 0;
         }
 
-        /* Message input */
+        /* ───────────────────── Message input ───────────────────── */
         .message-input-container {
-            padding: 20px;
-            border-top: 1px solid var(--border-color);
-            background: var(--bg-secondary);
+            padding: 10px 14px calc(10px + var(--safe-bottom));
+            border-top: 1px solid var(--separator);
+            background: rgba(20, 20, 22, 0.72);
+            backdrop-filter: var(--nav-blur);
+            -webkit-backdrop-filter: var(--nav-blur);
         }
-
         .message-input-wrapper {
-            display: flex;
-            gap: 10px;
+            display: flex; align-items: flex-end; gap: 8px;
         }
-
         .message-input {
             flex: 1;
-            padding: 12px 16px;
-            background: var(--bg-tertiary);
-            border: 1px solid var(--border-color);
-            border-radius: 24px;
-            color: var(--text-primary);
-            font-size: 0.95rem;
+            padding: 10px 16px;
+            background: var(--bg-input);
+            border: 1px solid var(--separator);
+            border-radius: 20px;
+            color: var(--label);
+            font-size: 1rem;
             outline: none;
         }
-
-        .message-input:focus {
-            border-color: var(--accent-primary);
-        }
+        .message-input::placeholder { color: var(--label-3); }
+        .message-input:focus { border-color: var(--blue); }
 
         .send-btn {
-            width: 44px;
-            height: 44px;
+            width: 36px; height: 36px;
             border-radius: 50%;
-            background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+            background: var(--blue);
             border: none;
-            color: var(--bg-primary);
+            color: #fff;
             cursor: pointer;
-            font-size: 1.2rem;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            transition: transform 0.2s;
+            font-size: 1.15rem;
+            display: flex; align-items: center; justify-content: center;
+            flex: 0 0 auto;
+            transition: background 0.12s, transform 0.1s;
         }
+        .send-btn:active { background: var(--blue-press); transform: scale(0.92); }
 
-        .send-btn:hover {
-            transform: scale(1.05);
-        }
-
-        /* Empty state */
+        /* ───────────────────── Empty state ───────────────────── */
         .empty-state {
             flex: 1;
             display: flex;
             align-items: center;
             justify-content: center;
             flex-direction: column;
-            color: var(--text-secondary);
+            color: var(--label-2);
+            text-align: center;
+            padding: 24px;
         }
+        .empty-state .icon { font-size: 3.4rem; margin-bottom: 14px; opacity: 0.9; }
 
-        .empty-state .icon {
-            font-size: 4rem;
-            margin-bottom: 20px;
-        }
-
-        /* Modal */
+        /* ───────────────────────── Modals ───────────────────────── */
         .modal-overlay {
-            position: fixed;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            background: rgba(0, 0, 0, 0.7);
+            position: fixed; inset: 0;
+            background: rgba(0, 0, 0, 0.55);
+            backdrop-filter: blur(4px);
+            -webkit-backdrop-filter: blur(4px);
             display: none;
             align-items: center;
             justify-content: center;
             z-index: 1000;
+            padding: 20px;
         }
-
-        .modal-overlay.active {
-            display: flex;
-        }
+        .modal-overlay.active { display: flex; }
 
         .modal {
-            background: var(--bg-secondary);
-            border: 1px solid var(--border-color);
-            border-radius: 16px;
-            padding: 30px;
-            width: 400px;
-            max-width: 90%;
+            background: var(--bg-elev);
+            border: 0.5px solid var(--separator);
+            border-radius: 20px;
+            padding: 22px 20px 18px;
+            width: 380px;
+            max-width: 100%;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
         }
-
         .modal h3 {
-            margin-bottom: 20px;
-            color: var(--accent-primary);
+            margin-bottom: 18px;
+            color: var(--label);
+            font-size: 1.2rem;
+            font-weight: 700;
+            text-align: center;
+            letter-spacing: -0.01em;
         }
-
         .modal input {
             width: 100%;
-            padding: 12px;
-            background: var(--bg-tertiary);
-            border: 1px solid var(--border-color);
-            border-radius: 8px;
-            color: var(--text-primary);
-            margin-bottom: 15px;
+            padding: 12px 14px;
+            background: var(--bg-elev-2);
+            border: none;
+            border-radius: 10px;
+            color: var(--label);
+            font-size: 1rem;
+            margin-bottom: 12px;
+            outline: none;
         }
+        .modal input::placeholder { color: var(--label-3); }
+        .modal input:focus { box-shadow: 0 0 0 2px var(--blue) inset; }
 
         .modal-buttons {
             display: flex;
             gap: 10px;
-            justify-content: flex-end;
+            justify-content: stretch;
+            margin-top: 8px;
         }
-
         .modal-btn {
-            padding: 10px 20px;
-            border-radius: 8px;
+            flex: 1;
+            padding: 12px 18px;
+            border-radius: 12px;
             border: none;
             cursor: pointer;
             font-weight: 600;
+            font-size: 1rem;
         }
-
-        .modal-btn.cancel {
-            background: transparent;
-            border: 1px solid var(--border-color);
-            color: var(--text-secondary);
-        }
-
-        .modal-btn.confirm {
-            background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-            color: var(--bg-primary);
-        }
+        .modal-btn.cancel { background: var(--bg-elev-2); color: var(--label); }
+        .modal-btn.cancel:active { background: #3a3a3c; }
+        .modal-btn.confirm { background: var(--blue); color: #fff; }
+        .modal-btn.confirm:active { background: var(--blue-press); }
 
         /* ─── Desktop defaults for mobile-only elements (no-ops on wide screens) ─── */
-        /* `.pane` wrappers vanish from layout on desktop so the two-column
-           sidebar looks exactly as before; on mobile they become switchable
-           full-height tabs. */
         .pane { display: contents; }
         .chat-back { display: none; }
         .bottom-nav { display: none; }
 
-        /* ─── Mobile layout: single column + in-flow bottom navigation ─── */
-        /* Uses a flex COLUMN with the nav as a normal flow item at the end —
-           deliberately NO position:fixed (Android WebView has quirks pinning
-           fixed elements to the visual viewport bottom). */
+        /* ───────────── Mobile layout: single column + bottom nav ───────────── */
         @media (max-width: 768px) {
-            body { -webkit-tap-highlight-color: transparent; }
-
             .app-container { flex-direction: column; }
 
-            /* Sidebar = the list screen (contacts/groups tabs). */
             .sidebar {
-                width: 100%;
-                flex: 1;
-                min-height: 0;
-                border-right: none;
+                width: 100%; flex: 1; min-height: 0; border-right: none;
             }
             .pane {
-                display: none;
-                flex: 1;
-                flex-direction: column;
-                min-height: 0;
-                overflow-y: auto;
+                display: none; flex: 1; flex-direction: column;
+                min-height: 0; overflow-y: auto;
             }
-            /* Active tab: contacts by default, groups when body.tab-groups. */
             body:not(.tab-groups) #contactsPane { display: flex; }
             body.tab-groups #groupsPane { display: flex; }
 
-            /* Chat = the other screen; shown only once a chat is opened. */
             .chat-area { display: none; }
             body.view-chat .chat-area { display: flex; flex: 1; min-height: 0; }
             body.view-chat .sidebar,
             body.view-chat .bottom-nav { display: none; }
 
-            /* Back arrow in the chat header (mobile only). */
-            .chat-header { position: relative; padding-left: 54px; }
+            .chat-header { padding-left: 50px; }
             .chat-back {
-                display: inline-flex;
-                align-items: center;
-                justify-content: center;
+                display: inline-flex; align-items: center; justify-content: center;
                 position: absolute;
-                left: 12px; top: 50%;
-                transform: translateY(-50%);
-                width: 34px; height: 34px;
+                left: 10px; top: calc(8px + var(--safe-top));
+                width: 36px; height: 36px;
                 border-radius: 50%;
-                border: 1px solid var(--border-color);
-                background: var(--bg-tertiary);
-                color: var(--accent-primary);
-                font-size: 1.4rem;
-                line-height: 1;
-                cursor: pointer;
+                border: none;
+                background: transparent;
+                color: var(--blue);
+                font-size: 1.9rem; line-height: 1; cursor: pointer;
             }
 
-            .message-bubble { max-width: 85%; }
+            .message-bubble { max-width: 82%; }
 
-            /* Bottom navigation: a normal flow flex item pinned at the column's
-               end (last child of .app-container). */
             .bottom-nav {
                 display: flex;
-                flex: 0 0 58px;
-                background: var(--bg-secondary);
-                border-top: 1px solid var(--border-color);
+                flex: 0 0 auto;
+                padding-bottom: var(--safe-bottom);
+                background: rgba(20, 20, 22, 0.82);
+                backdrop-filter: var(--nav-blur);
+                -webkit-backdrop-filter: var(--nav-blur);
+                border-top: 1px solid var(--separator);
             }
             .bottom-nav button {
                 flex: 1;
-                background: none;
-                border: none;
-                color: var(--text-secondary);
-                font-size: 0.68rem;
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                justify-content: center;
-                gap: 3px;
-                cursor: pointer;
-                padding: 6px 0;
+                background: none; border: none;
+                color: var(--label-2);
+                font-size: 0.62rem;
+                display: flex; flex-direction: column;
+                align-items: center; justify-content: center;
+                gap: 2px; cursor: pointer;
+                padding: 8px 0 9px;
             }
-            .bottom-nav button .nav-icon { font-size: 1.35rem; line-height: 1; }
-            .bottom-nav button.active { color: var(--accent-primary); }
+            .bottom-nav button .nav-icon { font-size: 1.4rem; line-height: 1; }
+            .bottom-nav button.active { color: var(--blue); }
 
-            /* On phones the QR card scales to the modal width; cap canvas size
-               so it never overflows the (90% max-width) modal. */
-            .qr-canvas-wrap canvas {
-                width: 200px;
-                height: 200px;
-            }
+            .qr-canvas-wrap canvas { width: 200px; height: 200px; }
         }
     </style>
 </head>
@@ -555,26 +515,22 @@
         <!-- Sidebar -->
         <div class="sidebar">
             <div class="sidebar-header">
-                <h1>📡 ME55</h1>
+                <h1>ME55</h1>
                 <div class="peer-id-row">
-                    <div class="peer-id" id="peerId" title="Нажмите, чтобы скопировать ваш полный PeerId">Loading...</div>
+                    <div class="peer-id" id="peerId" title="Нажмите, чтобы скопировать ваш полный PeerId">Loading…</div>
                     <button class="qr-btn" id="qrBtn" title="Показать мой PeerId как QR-код" onclick="showQrModal()">▦</button>
                 </div>
             </div>
-            
+
             <div class="pane" id="contactsPane">
-                <div class="contacts-list" id="contactsList">
-                    <!-- Contacts will be rendered here -->
-                </div>
-                <button class="add-contact-btn" onclick="showAddContactModal()">+ Add Contact</button>
+                <div class="contacts-list" id="contactsList"></div>
+                <button class="add-contact-btn" onclick="showAddContactModal()">+ Добавить контакт</button>
             </div>
 
             <div class="pane" id="groupsPane">
-                <div class="groups-header">Groups</div>
-                <div class="contacts-list" id="groupsList">
-                    <!-- Groups will be rendered here -->
-                </div>
-                <button class="add-contact-btn" onclick="showCreateGroupModal()">+ New Group</button>
+                <div class="groups-header">Группы</div>
+                <div class="contacts-list" id="groupsList"></div>
+                <button class="add-contact-btn" onclick="showCreateGroupModal()">+ Новая группа</button>
             </div>
         </div>
 
@@ -582,34 +538,33 @@
         <div class="chat-area">
             <div class="chat-header">
                 <button class="chat-back" onclick="mobileShowList()" title="Назад">‹</button>
-                <h2 id="chatTitle">Select a contact</h2>
-                <span class="status" id="connectionStatus">● Connected</span>
+                <h2 id="chatTitle">Выберите чат</h2>
+                <span class="status online" id="connectionStatus">Connected</span>
                 <div id="chatControls"></div>
             </div>
 
             <div class="messages-container" id="messagesContainer">
                 <div class="empty-state">
                     <div class="icon">💬</div>
-                    <p>Select a contact to start messaging</p>
+                    <p>Выберите контакт, чтобы начать переписку</p>
                 </div>
             </div>
 
             <div class="message-input-container">
                 <div class="message-input-wrapper">
-                    <input 
-                        type="text" 
-                        class="message-input" 
+                    <input
+                        type="text"
+                        class="message-input"
                         id="messageInput"
-                        placeholder="Type a message..."
+                        placeholder="Сообщение…"
                         onkeypress="handleKeyPress(event)"
                     />
-                    <button class="send-btn" onclick="sendMessage()">➤</button>
+                    <button class="send-btn" onclick="sendMessage()">↑</button>
                 </div>
             </div>
         </div>
 
-        <!-- Mobile bottom navigation: last child of .app-container, a normal
-             flow flex item on mobile; hidden on desktop via CSS. -->
+        <!-- Mobile bottom navigation -->
         <nav class="bottom-nav" id="bottomNav">
             <button id="navContacts" class="active" onclick="mobileTab('contacts')">
                 <span class="nav-icon">💬</span><span>Чаты</span>
@@ -629,20 +584,12 @@
     <!-- Add Contact Modal -->
     <div class="modal-overlay" id="addContactModal">
         <div class="modal">
-            <h3>Add Contact</h3>
-            <input
-                type="text"
-                id="contactPeerId"
-                placeholder="Enter Peer ID"
-            />
-            <input
-                type="text"
-                id="contactAlias"
-                placeholder="Alias (optional)"
-            />
+            <h3>Добавить контакт</h3>
+            <input type="text" id="contactPeerId" placeholder="Peer ID" />
+            <input type="text" id="contactAlias" placeholder="Имя (необязательно)" />
             <div class="modal-buttons">
-                <button class="modal-btn cancel" onclick="hideAddContactModal()">Cancel</button>
-                <button class="modal-btn confirm" onclick="addContact()">Add</button>
+                <button class="modal-btn cancel" onclick="hideAddContactModal()">Отмена</button>
+                <button class="modal-btn confirm" onclick="addContact()">Добавить</button>
             </div>
         </div>
     </div>
@@ -650,13 +597,13 @@
     <!-- Create Group Modal -->
     <div class="modal-overlay" id="createGroupModal">
         <div class="modal">
-            <h3>Create Group</h3>
-            <input type="text" id="newGroupName" placeholder="Group name" />
+            <h3>Создать группу</h3>
+            <input type="text" id="newGroupName" placeholder="Название группы" />
             <textarea class="modal-textarea" id="newGroupMembers"
-                placeholder="Member Peer IDs (one per line)"></textarea>
+                placeholder="Peer ID участников (по одному в строке)"></textarea>
             <div class="modal-buttons">
-                <button class="modal-btn cancel" onclick="hideCreateGroupModal()">Cancel</button>
-                <button class="modal-btn confirm" onclick="createGroup()">Create</button>
+                <button class="modal-btn cancel" onclick="hideCreateGroupModal()">Отмена</button>
+                <button class="modal-btn confirm" onclick="createGroup()">Создать</button>
             </div>
         </div>
     </div>
@@ -664,11 +611,11 @@
     <!-- Add Group Member Modal -->
     <div class="modal-overlay" id="addGroupMemberModal">
         <div class="modal">
-            <h3>Add member to group</h3>
-            <input type="text" id="addGroupMemberPid" placeholder="Peer ID to add" />
+            <h3>Добавить участника</h3>
+            <input type="text" id="addGroupMemberPid" placeholder="Peer ID" />
             <div class="modal-buttons">
-                <button class="modal-btn cancel" onclick="hideAddGroupMemberModal()">Cancel</button>
-                <button class="modal-btn confirm" onclick="submitAddGroupMember()">Add</button>
+                <button class="modal-btn cancel" onclick="hideAddGroupMemberModal()">Отмена</button>
+                <button class="modal-btn confirm" onclick="submitAddGroupMember()">Добавить</button>
             </div>
         </div>
     </div>
@@ -676,38 +623,38 @@
     <!-- Remove Group Member Modal -->
     <div class="modal-overlay" id="removeGroupMemberModal">
         <div class="modal">
-            <h3>Remove member from group</h3>
-            <input type="text" id="removeGroupMemberPid" placeholder="Peer ID to remove" />
+            <h3>Удалить участника</h3>
+            <input type="text" id="removeGroupMemberPid" placeholder="Peer ID" />
             <div class="modal-buttons">
-                <button class="modal-btn cancel" onclick="hideRemoveGroupMemberModal()">Cancel</button>
-                <button class="modal-btn confirm" onclick="submitRemoveGroupMember()">Remove</button>
+                <button class="modal-btn cancel" onclick="hideRemoveGroupMemberModal()">Отмена</button>
+                <button class="modal-btn confirm" onclick="submitRemoveGroupMember()">Удалить</button>
             </div>
         </div>
     </div>
 
-    <!-- My PeerId QR Modal (display-only; scanning is OUT OF SCOPE — see TODO
-         in showQrModal()). Renders the full local PeerId so a peer can scan
-         it instead of pasting the 52-char base58 string. -->
+    <!-- My PeerId QR Modal (display-only) -->
     <div class="modal-overlay" id="qrModal">
         <div class="modal">
-            <h3>My PeerId</h3>
+            <h3>Мой PeerId</h3>
             <div class="qr-canvas-wrap">
                 <canvas id="qrCanvas" width="240" height="240"></canvas>
             </div>
             <div class="qr-peerid-text" id="qrPeerIdText"></div>
             <div class="modal-buttons">
-                <button class="modal-btn confirm" onclick="hideQrModal()">Close</button>
+                <button class="modal-btn confirm" onclick="hideQrModal()">Закрыть</button>
             </div>
         </div>
     </div>
 
-    <!-- Vendored, offline QR generator (Kazuhiko Arase, MIT). NO CDN — loaded
-         locally from dist/qrcode.js so the offline webview can render the
-         PeerId QR. Exposes the global `qrcode(typeNumber, ecLevel)`. -->
+    <!-- Vendored offline QR generator (Kazuhiko Arase, MIT). -->
     <script src="qrcode.js"></script>
     <script>
         const { invoke } = window.__TAURI__.core;
         const { listen } = window.__TAURI__.event;
+
+        const EMPTY_CHAT_HTML =
+            '<div class="empty-state"><div class="icon">💬</div>' +
+            '<p>Выберите контакт, чтобы начать переписку</p></div>';
 
         // 'contact' | 'group' | null — which sidebar entry is open.
         let selectedMode = null;
@@ -731,7 +678,6 @@
                     try {
                         await navigator.clipboard.writeText(peerId);
                     } catch (e) {
-                        // Fallback for older webview: select + execCommand.
                         const ta = document.createElement('textarea');
                         ta.value = peerId;
                         ta.style.position = 'fixed'; ta.style.opacity = '0';
@@ -754,7 +700,6 @@
             await loadContacts();
             await loadGroups();
 
-            // Push-refresh on inbound DMs.
             await listen('dm-received', (event) => {
                 const peer = event.payload;
                 loadContacts();
@@ -763,10 +708,6 @@
                 }
             });
 
-            // Push-refresh on inbound group messages. Payload is
-            // { group_id: <hex>, sender: <base58> }. We always reload
-            // the groups list (member count or recency may have shifted)
-            // and re-fetch messages when the matching group is open.
             await listen('group-msg-received', (event) => {
                 const { group_id } = event.payload || {};
                 loadGroups();
@@ -776,7 +717,6 @@
             });
         }
 
-        // Load contacts
         async function loadContacts() {
             try {
                 contacts = await invoke('get_contacts');
@@ -795,16 +735,21 @@
             }
         }
 
-        // Render contacts list
         function renderContacts() {
             const container = document.getElementById('contactsList');
+            if (!contacts || contacts.length === 0) {
+                container.innerHTML =
+                    '<div class="empty-state" style="min-height:160px"><div class="icon">📇</div>' +
+                    '<p>Пока нет контактов</p></div>';
+                return;
+            }
             container.innerHTML = contacts.map(contact => `
                 <div class="contact-item ${selectedMode === 'contact' && selectedContact === contact.peer_id ? 'active' : ''}"
                      onclick="selectContact('${contact.peer_id}', '${escapeHtml(contact.alias || contact.peer_id)}')">
                     <div class="contact-avatar">${(contact.alias || contact.peer_id)[0].toUpperCase()}</div>
                     <div class="contact-info">
-                        <div class="contact-name">${escapeHtml(contact.alias || contact.peer_id.slice(0, 8))}</div>
-                        <div class="contact-status">● Online</div>
+                        <div class="contact-name">${escapeHtml(contact.alias || contact.peer_id.slice(0, 12) + '…')}</div>
+                        <div class="contact-status">${escapeHtml(contact.peer_id.slice(0, 20))}…</div>
                     </div>
                 </div>
             `).join('');
@@ -822,19 +767,19 @@
                     <div class="group-avatar">${(g.name || '#')[0].toUpperCase()}</div>
                     <div class="contact-info">
                         <div class="contact-name">${escapeHtml(g.name)}</div>
-                        <div class="contact-status">${g.member_count} member(s) · epoch ${g.epoch}${g.is_founder ? ' · founder' : ''}</div>
+                        <div class="contact-status">${g.member_count} участн. · epoch ${g.epoch}${g.is_founder ? ' · основатель' : ''}</div>
                     </div>
                 </div>
             `).join('');
         }
 
-        // Select a contact
         function selectContact(peerId, name) {
             selectedMode = 'contact';
             selectedContact = peerId;
             selectedGroup = null;
             document.getElementById('chatTitle').textContent = name;
-            document.getElementById('chatControls').innerHTML = '';
+            document.getElementById('chatControls').innerHTML =
+                '<div class="group-controls"><button class="danger" onclick="deleteContact()">Удалить контакт</button></div>';
             renderContacts();
             renderGroups();
             loadMessages(peerId);
@@ -849,10 +794,10 @@
             const controls = document.getElementById('chatControls');
             const buttons = [];
             if (isFounder) {
-                buttons.push('<button onclick="showAddGroupMemberModal()">+ Add member</button>');
-                buttons.push('<button onclick="showRemoveGroupMemberModal()">- Remove member</button>');
+                buttons.push('<button onclick="showAddGroupMemberModal()">+ Участник</button>');
+                buttons.push('<button onclick="showRemoveGroupMemberModal()">− Участник</button>');
             }
-            buttons.push('<button onclick="leaveGroup()">Leave</button>');
+            buttons.push('<button class="danger" onclick="leaveGroup()">Выйти</button>');
             controls.innerHTML = `<div class="group-controls">${buttons.join('')}</div>`;
             renderContacts();
             renderGroups();
@@ -860,7 +805,6 @@
             mobileShowChat();
         }
 
-        // Load messages for a contact
         async function loadMessages(contactId) {
             try {
                 const messages = await invoke('get_messages', { contact: contactId });
@@ -879,14 +823,13 @@
             }
         }
 
-        // Render messages
         function renderMessages(messages) {
             const container = document.getElementById('messagesContainer');
             if (messages.length === 0) {
                 container.innerHTML = `
                     <div class="empty-state">
                         <div class="icon">👋</div>
-                        <p>No messages yet. Say hello!</p>
+                        <p>Сообщений пока нет. Поздоровайтесь!</p>
                     </div>
                 `;
                 return;
@@ -894,22 +837,20 @@
 
             container.innerHTML = messages.map(msg => `
                 <div class="message ${msg.is_own ? 'own' : ''}">
+                    <div class="message-sender">${escapeHtml(msg.sender.slice(0, 8))}…</div>
                     <div class="message-bubble">
-                        <div class="message-sender">${msg.sender}</div>
-                        <div class="message-content">${msg.content}</div>
-                        <div class="message-time">${new Date(msg.timestamp * 1000).toLocaleTimeString()}</div>
+                        <div class="message-content">${escapeHtml(msg.content)}</div>
                     </div>
+                    <div class="message-time">${new Date(msg.timestamp * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}</div>
                 </div>
             `).join('');
 
             container.scrollTop = container.scrollHeight;
         }
 
-        // Send a message into the currently-open chat (contact OR group).
         async function sendMessage() {
             const input = document.getElementById('messageInput');
             const content = input.value.trim();
-
             if (!content) return;
 
             try {
@@ -930,6 +871,25 @@
             }
         }
 
+        // ─── Delete contact ───
+        async function deleteContact() {
+            if (!selectedContact) return;
+            const label = document.getElementById('chatTitle').textContent;
+            if (!confirm(`Удалить контакт «${label}» и всю переписку?`)) return;
+            try {
+                await invoke('delete_contact', { peerId: selectedContact });
+                selectedMode = null;
+                selectedContact = null;
+                document.getElementById('chatTitle').textContent = 'Выберите чат';
+                document.getElementById('chatControls').innerHTML = '';
+                document.getElementById('messagesContainer').innerHTML = EMPTY_CHAT_HTML;
+                mobileShowList();
+                loadContacts();
+            } catch (error) {
+                alert('Ошибка удаления контакта: ' + error);
+            }
+        }
+
         // ─── Group modals ───
         function showCreateGroupModal() {
             document.getElementById('createGroupModal').classList.add('active');
@@ -942,7 +902,7 @@
         async function createGroup() {
             const name = document.getElementById('newGroupName').value.trim();
             const membersRaw = document.getElementById('newGroupMembers').value;
-            if (!name) { alert('Group name is required'); return; }
+            if (!name) { alert('Введите название группы'); return; }
             const members = membersRaw
                 .split(/\r?\n/)
                 .map(s => s.trim())
@@ -950,11 +910,9 @@
             try {
                 await invoke('create_group', { name, members });
                 hideCreateGroupModal();
-                // Group list refresh happens via the next event; trigger
-                // a manual reload too for snappy feedback.
                 setTimeout(loadGroups, 250);
             } catch (error) {
-                alert('Error creating group: ' + error);
+                alert('Ошибка создания группы: ' + error);
             }
         }
 
@@ -977,7 +935,7 @@
                 hideAddGroupMemberModal();
                 setTimeout(loadGroups, 250);
             } catch (error) {
-                alert('Error adding member: ' + error);
+                alert('Ошибка добавления участника: ' + error);
             }
         }
 
@@ -1000,39 +958,35 @@
                 hideRemoveGroupMemberModal();
                 setTimeout(loadGroups, 250);
             } catch (error) {
-                alert('Error removing member: ' + error);
+                alert('Ошибка удаления участника: ' + error);
             }
         }
 
         async function leaveGroup() {
             if (!selectedGroup) return;
-            if (!confirm(`Leave group "${selectedGroup.name}"?`)) return;
+            if (!confirm(`Выйти из группы «${selectedGroup.name}»?`)) return;
             try {
                 await invoke('leave_group', { groupId: selectedGroup.group_id });
                 selectedMode = null;
                 selectedGroup = null;
-                document.getElementById('chatTitle').textContent = 'Select a contact';
+                document.getElementById('chatTitle').textContent = 'Выберите чат';
                 document.getElementById('chatControls').innerHTML = '';
-                document.getElementById('messagesContainer').innerHTML =
-                    '<div class="empty-state"><div class="icon">💬</div><p>Select a contact to start messaging</p></div>';
+                document.getElementById('messagesContainer').innerHTML = EMPTY_CHAT_HTML;
                 mobileShowList();
                 loadGroups();
             } catch (error) {
-                alert('Error leaving group: ' + error);
+                alert('Ошибка выхода из группы: ' + error);
             }
         }
 
         // ─── Mobile navigation (visually no-ops on desktop) ───
-        // Switch the bottom-nav tab between the contacts and groups lists.
         function mobileTab(tab) {
             const isGroups = tab === 'groups';
             document.body.classList.toggle('tab-groups', isGroups);
             document.getElementById('navContacts').classList.toggle('active', !isGroups);
             document.getElementById('navGroups').classList.toggle('active', isGroups);
         }
-        // Slide the chat overlay in (mobile). Harmless on desktop (no transform).
         function mobileShowChat() { document.body.classList.add('view-chat'); }
-        // Return to the list view (mobile back button). Harmless on desktop.
         function mobileShowList() { document.body.classList.remove('view-chat'); }
 
         function escapeHtml(s) {
@@ -1045,64 +999,49 @@
                 .replace(/'/g, '&#39;');
         }
 
-        // Handle Enter key
         function handleKeyPress(event) {
             if (event.key === 'Enter') {
                 sendMessage();
             }
         }
 
-        // Show add contact modal
         function showAddContactModal() {
             document.getElementById('addContactModal').classList.add('active');
         }
-
-        // Hide add contact modal
         function hideAddContactModal() {
             document.getElementById('addContactModal').classList.remove('active');
             document.getElementById('contactPeerId').value = '';
             document.getElementById('contactAlias').value = '';
         }
-
-        // Add a contact
         async function addContact() {
             const peerId = document.getElementById('contactPeerId').value.trim();
             const alias = document.getElementById('contactAlias').value.trim();
-
             if (!peerId) {
-                alert('Please enter a Peer ID');
+                alert('Введите Peer ID');
                 return;
             }
-
             try {
                 await invoke('add_contact', { peerId, alias });
                 hideAddContactModal();
                 loadContacts();
             } catch (error) {
-                alert('Error adding contact: ' + error);
+                alert('Ошибка добавления контакта: ' + error);
             }
         }
 
         // ─── PeerId QR modal (display-only) ───
-        // TODO: scanning a peer's QR (camera access) is OUT OF SCOPE here —
-        // WebView camera access is device/permission-gated and complex. This
-        // only SHOWS the local PeerId so a peer can scan it with any reader.
         function showQrModal() {
             if (!myPeerId) {
-                alert('PeerId not loaded yet.');
+                alert('PeerId ещё не загружен.');
                 return;
             }
             document.getElementById('qrPeerIdText').textContent = myPeerId;
             document.getElementById('qrModal').classList.add('active');
-            // Render after the modal is laid out so the canvas has its size.
             renderPeerIdQr(myPeerId);
         }
         function hideQrModal() {
             document.getElementById('qrModal').classList.remove('active');
         }
-        // Draw `text` as a QR code onto #qrCanvas using the vendored generator.
-        // typeNumber 0 = auto-pick the smallest version that fits; EC level 'M'
-        // gives ~15% recovery, plenty for a clean on-screen render.
         function renderPeerIdQr(text) {
             const canvas = document.getElementById('qrCanvas');
             const ctx = canvas.getContext('2d');
@@ -1114,9 +1053,8 @@
                 qr.addData(text);
                 qr.make();
                 const count = qr.getModuleCount();
-                const quiet = 4; // standard quiet-zone, in modules
+                const quiet = 4;
                 const total = count + quiet * 2;
-                // Backing-store resolution: integer module size for crisp edges.
                 const cell = Math.max(2, Math.floor(240 / total));
                 const dim = total * cell;
                 canvas.width = dim;
@@ -1127,11 +1065,7 @@
                 for (let r = 0; r < count; r++) {
                     for (let c = 0; c < count; c++) {
                         if (qr.isDark(r, c)) {
-                            ctx.fillRect(
-                                (c + quiet) * cell,
-                                (r + quiet) * cell,
-                                cell, cell
-                            );
+                            ctx.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell);
                         }
                     }
                 }
@@ -1146,7 +1080,6 @@
             }
         }
 
-        // Initialize on load
         init();
     </script>
 </body>
