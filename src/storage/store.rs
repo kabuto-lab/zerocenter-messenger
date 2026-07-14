@@ -917,6 +917,19 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Delete the persisted ratchet session for `peer_id`, if any.
+    /// Used when a session must be abandoned and replaced (the
+    /// simultaneous-initiation collision resolver drops the losing
+    /// session so a later `load_session` can't resurrect it). Deleting a
+    /// non-existent row is a no-op success.
+    pub fn delete_session(&self, peer_id: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM ratchet_sessions WHERE peer_id = ?1",
+            params![peer_id],
+        )?;
+        Ok(())
+    }
+
     /// Load and decrypt the ratchet session JSON for `peer_id`, if any.
     /// Returns `Ok(None)` for an unknown peer; `Err` if a row exists but
     /// cannot be decrypted (DEK rotated, file tampered, format changed).

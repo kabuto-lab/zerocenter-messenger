@@ -168,9 +168,32 @@ pub struct RatchetState {
     /// migration zero-touch.
     #[serde(default)]
     session_id: [u8; 32],
+    /// `true` iff we created this session as the X3DH **initiator**.
+    /// Used only to resolve a simultaneous-initiation collision (both
+    /// peers bootstrap as initiator before either receives the other):
+    /// the deterministic PeerId tie-break needs to know which side we
+    /// played. `#[serde(default)]` → legacy blobs deserialize to `false`;
+    /// those are always past their first round-trip (`nr > 0`), so the
+    /// collision path never keys off them. Never sent on the wire.
+    #[serde(default)]
+    initiator: bool,
 }
 
 impl RatchetState {
+    /// Whether we created this session as the X3DH initiator. See the
+    /// `initiator` field; only the simultaneous-init collision resolver
+    /// in the node reads it.
+    pub fn is_initiator(&self) -> bool {
+        self.initiator
+    }
+
+    /// Whether this session has successfully decrypted at least one
+    /// inbound message (`nr > 0`). A freshly bootstrapped initiator
+    /// session is unconfirmed until the responder's first reply arrives;
+    /// the collision resolver only tie-breaks on unconfirmed sessions.
+    pub fn has_received(&self) -> bool {
+        self.nr > 0
+    }
     /// Initialise on the **initiator** side after X3DH has produced `sk`.
     ///
     /// `their_dh_pub` is the responder's signed X25519 prekey (which is
@@ -204,6 +227,7 @@ impl RatchetState {
             pn: 0,
             skipped: VecDeque::new(),
             session_id,
+            initiator: true,
         }
     }
 
@@ -227,6 +251,7 @@ impl RatchetState {
             pn: 0,
             skipped: VecDeque::new(),
             session_id,
+            initiator: false,
         }
     }
 

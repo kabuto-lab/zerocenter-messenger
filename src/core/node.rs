@@ -2654,7 +2654,21 @@ impl P2PNode {
 
         // Step 5: route to the right decrypt path.
         if self.restore_session_if_persisted(&verified_sender) {
-            return self.decrypt_and_store(swarm, verified_sender, &payload);
+            // An ordinary in-session message: decrypt with the existing
+            // session. Only a bootstrap message (one carrying `x3dh_eph`)
+            // needs the collision check, and even then our session might
+            // legitimately own it (a duplicate/retransmit), so probe on a
+            // CLONE first — a real `decrypt` mutates ratchet state before the
+            // AEAD check, which would corrupt our session on a wrong-session
+            // message.
+            if payload.x3dh_eph.is_none()
+                || self.session_decrypts_clone(&verified_sender, &payload)
+            {
+                return self.decrypt_and_store(swarm, verified_sender, &payload);
+            }
+            // Bootstrap message our session can't decrypt → simultaneous-init
+            // collision or a peer that reset its session. Resolve it.
+            return self.resolve_bootstrap_collision(swarm, verified_sender, &payload);
         }
 
         // No session yet — need responder bootstrap. We need both the
@@ -2707,6 +2721,30 @@ impl P2PNode {
         initiator_x25519: X25519Pub,
         payload: &EncryptedPayload,
     ) -> bool {
+        self.bootstrap_responder_inner(swarm, peer, eph_bytes, initiator_x25519, payload, true)
+    }
+
+    /// Core of the responder bootstrap. `keep = true` installs the derived
+    /// session as the peer's session (the normal path). `keep = false`
+    /// derives a *throwaway* responder session, decrypts+dispatches the one
+    /// first message, then discards it WITHOUT touching `self.sessions` or
+    /// the persisted blob — used by the simultaneous-init tie-break winner to
+    /// read the loser's colliding first message without abandoning its own
+    /// (winning) session. Either way a consumed OTPK is marked spent.
+    fn bootstrap_responder_inner(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        peer: PeerId,
+        eph_bytes: [u8; 32],
+        initiator_x25519: X25519Pub,
+        payload: &EncryptedPayload,
+        keep: bool,
+    ) -> bool {
+        // All fallible X3DH derivation below (PQ-decap, OTPK load) runs on
+        // locals and returns early WITHOUT touching `self.sessions`. That is
+        // what makes the `keep = false` throwaway path safe: we only perturb
+        // `self.sessions` at the single swap point far below, so an early
+        // return here can never drop the tie-break winner's real session.
         let eph_pub = X25519Pub::from(eph_bytes);
 
         // Phase 2 PQ-X3DH. If the initiator attached an ML-KEM
@@ -2786,11 +2824,33 @@ impl P2PNode {
             x25519_dalek::StaticSecret::from(self.identity.x25519_secret().to_bytes());
         let session = RatchetState::new_responder(sk, my_spk_clone);
 
-        // Audit F9: install the session ONLY if first-message decrypt
-        // succeeds.
-        self.sessions.insert(peer, session);
-        let decrypted_ok = self.decrypt_first_message(swarm, peer, payload);
-        if !decrypted_ok {
+        // The single point where `self.sessions` is perturbed. `insert`
+        // returns whatever occupied the slot — for `keep = false` that is the
+        // tie-break winner's real session, which we restore immediately after
+        // the one decrypt call on EVERY exit path (success or failure).
+        let saved_session = self.sessions.insert(peer, session);
+        let decrypted_ok = self.decrypt_first_message(swarm, peer, payload, keep);
+
+        if !keep {
+            // Throwaway responder session: the message was displayed (or not);
+            // either way, put the winner's real session back exactly as it was
+            // and drop the throwaway. The on-disk blob was never written
+            // (decrypt_first_message skips persist when keep=false).
+            match saved_session {
+                Some(prev) => {
+                    self.sessions.insert(peer, prev);
+                }
+                None => {
+                    self.sessions.remove(&peer);
+                }
+            }
+            if !decrypted_ok {
+                return false;
+            }
+        } else if !decrypted_ok {
+            // Audit F9: never leave a half-open session on a failed first
+            // decrypt. (keep=true is only reached with an empty slot, so
+            // `saved_session` is None; removing is correct.)
             self.sessions.remove(&peer);
             return false;
         }
@@ -2817,6 +2877,144 @@ impl P2PNode {
         true
     }
 
+    /// Non-mutating probe: does our existing session for `peer` decrypt
+    /// `payload`? Runs `decrypt` on a CLONE so the live session's ratchet
+    /// state is untouched whether the probe succeeds or fails. Used to tell a
+    /// genuine duplicate/retransmit of a first message (which our session DOES
+    /// own) apart from a simultaneous-init collision (which it does not).
+    fn session_decrypts_clone(&self, peer: &PeerId, payload: &EncryptedPayload) -> bool {
+        let Some(session) = self.sessions.get(peer) else {
+            return false;
+        };
+        let ad = Self::ratchet_ad(peer, &self.identity.peer_id());
+        let ratchet_msg = crate::crypto::ratchet::RatchetMessage {
+            header: crate::crypto::ratchet::Header {
+                dh: payload.dh,
+                pn: payload.pn,
+                n: payload.n,
+            },
+            ciphertext: payload.ct.clone(),
+        };
+        session.clone().decrypt(&ratchet_msg, &ad).is_ok()
+    }
+
+    /// Deterministic tie-break for a simultaneous X3DH initiation. Both
+    /// peers compute the same answer from the same two PeerIds, so exactly
+    /// one keeps its initiator session and the other adopts it. "We win" iff
+    /// our PeerId sorts before theirs.
+    fn wins_initiator_tiebreak(&self, peer: &PeerId) -> bool {
+        self.identity.peer_id().to_bytes() < peer.to_bytes()
+    }
+
+    /// Resolve an inbound bootstrap message (`x3dh_eph` present) that our
+    /// existing session could not decrypt. Two cases:
+    ///
+    /// **Simultaneous initiation only.** This fires exclusively when OUR
+    /// session is an *unconfirmed initiator* session — we bootstrapped as
+    /// initiator and have not yet decrypted any reply (`is_initiator &&
+    /// !has_received`). That state is purely local: it exists only in the
+    /// brief window after we sent our own first message, so an attacker
+    /// cannot manufacture it by injecting traffic. When we're in it and the
+    /// peer's *authenticated* first message can't decrypt under our session,
+    /// both sides independently initiated. A deterministic PeerId tie-break
+    /// picks the one surviving session:
+    ///   - we win  → keep our session; decrypt their colliding first message
+    ///     on a THROWAWAY responder session so it isn't lost, then discard
+    ///     the throwaway (the peer adopts our session when our own first
+    ///     message reaches them);
+    ///   - we lose → drop our session (memory + disk) and adopt theirs.
+    ///
+    /// Any OTHER state — a confirmed session (either role) receiving a
+    /// failing bootstrap — is deliberately DROPPED, not adopted. Adopting on
+    /// a confirmed session would let a replayed/old authenticated first
+    /// message tear down a healthy session (a session-reset DoS). Genuine
+    /// session repair after a real loss is a separate, anti-replay-gated
+    /// feature and is intentionally out of scope here.
+    ///
+    /// Returns whether a message was successfully decrypted and dispatched.
+    fn resolve_bootstrap_collision(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        peer: PeerId,
+        payload: &EncryptedPayload,
+    ) -> bool {
+        let Some(eph_bytes) = payload.x3dh_eph else {
+            return false; // caller only routes here with x3dh_eph present
+        };
+
+        let unconfirmed_initiator = self
+            .sessions
+            .get(&peer)
+            .map(|s| s.is_initiator() && !s.has_received())
+            .unwrap_or(false);
+
+        if !unconfirmed_initiator {
+            // Confirmed/established session got a bootstrap it can't decrypt:
+            // a stale retransmit, a replay, or garbage. Drop it — never tear
+            // down a healthy session on an undecryptable message.
+            debug!(
+                "Dropping undecryptable bootstrap from {} against an established \
+                 session (no reset-on-replay)",
+                peer
+            );
+            return false;
+        }
+
+        if self.wins_initiator_tiebreak(&peer) {
+            info!(
+                "Simultaneous X3DH init with {}: we win the tie-break — keeping our \
+                 session, decrypting the peer's colliding first message out-of-band",
+                peer
+            );
+            // Read their first message WITHOUT abandoning our winning session.
+            if let Some(initiator_x25519) = self.cached_prekey(&peer) {
+                return self.bootstrap_responder_inner(
+                    swarm, peer, eph_bytes, initiator_x25519, payload, /* keep = */ false,
+                );
+            }
+            // Prekey not cached: we can't derive the throwaway session yet.
+            // Queue and fetch; process_pending retries once it arrives. Our
+            // winning session stays in place regardless.
+            self.pending_recvs.entry(peer).or_default().push(payload.clone());
+            if self.inflight_prekey_fetches.insert(peer) {
+                info!("Fetching prekey from {} to read colliding first message", peer);
+                swarm.behaviour_mut().prekey.send_request(&peer, PrekeyRequest);
+            }
+            return false;
+        }
+
+        // We lose the tie-break: drop our session (memory AND disk, so a
+        // later restore/process_pending can't resurrect it) and adopt the
+        // peer's via responder bootstrap.
+        info!(
+            "Simultaneous X3DH init with {}: peer wins the tie-break — adopting \
+             their session",
+            peer
+        );
+        self.sessions.remove(&peer);
+        if let Some(store) = self.message_store.as_ref() {
+            if let Err(e) = store.delete_session(&peer.to_bytes()) {
+                warn!("Failed to delete abandoned session for {}: {}", peer, e);
+            }
+        }
+
+        if let Some(initiator_x25519) = self.cached_prekey(&peer) {
+            self.bootstrap_responder_and_decrypt(
+                swarm, peer, eph_bytes, initiator_x25519, payload,
+            )
+        } else {
+            self.pending_recvs.entry(peer).or_default().push(payload.clone());
+            if self.inflight_prekey_fetches.insert(peer) {
+                info!(
+                    "Fetching prekey from {} to complete responder X3DH (session adopt)",
+                    peer
+                );
+                swarm.behaviour_mut().prekey.send_request(&peer, PrekeyRequest);
+            }
+            false
+        }
+    }
+
     /// Variant of `decrypt_and_store` that returns a bool — used by the
     /// responder bootstrap path which needs to know whether the first
     /// message decrypted (to decide whether to clean up the OTPK row).
@@ -2825,6 +3023,7 @@ impl P2PNode {
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
         payload: &EncryptedPayload,
+        keep: bool,
     ) -> bool {
         let ad = Self::ratchet_ad(&peer, &self.identity.peer_id());
         let ratchet_msg = crate::crypto::ratchet::RatchetMessage {
@@ -2847,7 +3046,12 @@ impl P2PNode {
             }
         };
 
-        self.persist_session(&peer);
+        // keep=false is the throwaway tie-break-winner path: display the
+        // message but never persist the throwaway session (persisting would
+        // overwrite the winner's real on-disk session with this discard).
+        if keep {
+            self.persist_session(&peer);
+        }
         self.dispatch_decrypted_content(swarm, peer, payload.kind, &plaintext);
         true
     }
@@ -4237,7 +4441,16 @@ impl P2PNode {
         if let Some(payloads) = self.pending_recvs.remove(&peer) {
             for payload in payloads {
                 if self.restore_session_if_persisted(&peer) {
-                    self.decrypt_and_store(swarm, peer, &payload);
+                    // Mirror process_incoming_dm step 5: a bootstrap message
+                    // our session can't decrypt is a simultaneous-init
+                    // collision / peer reset, not an ordinary in-session DM.
+                    if payload.x3dh_eph.is_none()
+                        || self.session_decrypts_clone(&peer, &payload)
+                    {
+                        self.decrypt_and_store(swarm, peer, &payload);
+                    } else {
+                        self.resolve_bootstrap_collision(swarm, peer, &payload);
+                    }
                 } else if let Some(eph_bytes) = payload.x3dh_eph {
                     self.bootstrap_responder_and_decrypt(swarm, peer, eph_bytes, prekey_pub, &payload);
                 } else {
@@ -4929,10 +5142,17 @@ fn chrono_format(timestamp: i64) -> String {
     format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
 }
 
-/// Truncate peer ID for display
+/// Truncate a string for display. Operates on `char`s (not bytes) so it
+/// never panics on a non-ASCII boundary — `peer` here is usually a base58
+/// PeerId (ASCII) but the same helper is also used on message content,
+/// which can be arbitrary UTF-8 (e.g. Cyrillic). Byte-slicing such a
+/// string at `max_len - 3` could land inside a multi-byte code point and
+/// panic; counting/taking `char`s is boundary-safe.
 fn truncate_peer(peer: &str, max_len: usize) -> String {
-    if peer.len() > max_len {
-        format!("{}...", &peer[..max_len.saturating_sub(3)])
+    if peer.chars().count() > max_len {
+        let keep = max_len.saturating_sub(3);
+        let truncated: String = peer.chars().take(keep).collect();
+        format!("{}...", truncated)
     } else {
         peer.to_string()
     }
