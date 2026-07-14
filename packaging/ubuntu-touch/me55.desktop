@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=ME55
+Comment=P2P encrypted messenger
+Exec=./run.sh
+Icon=me55.png
+Terminal=false
+Type=Application
+X-Lomiri-Touch=true

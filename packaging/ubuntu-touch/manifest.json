@@ -1,0 +1,15 @@
+{
+    "name": "me55.kabuto",
+    "title": "ME55",
+    "version": "0.1.0",
+    "description": "P2P encrypted messenger (serverless, E2EE)",
+    "framework": "ubuntu-sdk-20.04",
+    "maintainer": "kabuto <burningnot@inbox.eu>",
+    "architecture": "arm64",
+    "hooks": {
+        "me55": {
+            "desktop": "me55.desktop",
+            "apparmor": "me55.apparmor"
+        }
+    }
+}

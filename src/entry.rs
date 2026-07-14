@@ -125,9 +125,12 @@ pub async fn run() -> Result<()> {
     // Initialize P2P node
     let mut node = P2PNode::new(config, identity, dek, dek_handle.source).await?;
 
-    // GUI push-refresh channel — only wired when the GUI surface runs.
-    // CLI path leaves the sender None so `emit_gui` becomes a no-op.
-    let gui_event_rx = if use_gui {
+    // GUI push-refresh channel — wired when a GUI surface runs: the Tauri
+    // webview OR the WebSocket bridge (both consume node-side GuiEvents to
+    // refresh the UI in real time). CLI path leaves the sender None so
+    // `emit_gui` becomes a no-op.
+    let wants_events = use_gui || cli.webbridge.is_some();
+    let gui_event_rx = if wants_events {
         let (tx, rx) = mpsc::channel::<GuiEvent>(32);
         node.set_gui_event_sender(tx);
         Some(rx)
@@ -335,6 +338,11 @@ pub async fn run() -> Result<()> {
         // killed externally, and a plain pending future achieves the
         // same shutdown latency.
         futures::future::pending::<()>().await;
+    } else if let Some(port) = cli.webbridge {
+        // Explicit --webbridge takes precedence over the default GUI: run the
+        // WebSocket bridge headless (the click-package WebView is the client).
+        let rx = gui_event_rx.expect("gui_event_rx initialized when webbridge is set");
+        run_webbridge(port, cmd_tx, rx).await?;
     } else if use_gui {
         let rx = gui_event_rx.expect("gui_event_rx initialized when use_gui is set");
         run_gui(cmd_tx, rx).await?;
@@ -368,6 +376,27 @@ async fn run_gui(
         "--gui was passed but this binary was built without the `gui` feature. \
          Rebuild with: cargo build --release --features gui \
          (and see plans/phase4-gui.md for the Tauri integration checklist)."
+    )
+}
+
+#[cfg(feature = "webbridge")]
+async fn run_webbridge(
+    port: u16,
+    cmd_tx: tokio::sync::mpsc::Sender<NodeCommand>,
+    gui_event_rx: tokio::sync::mpsc::Receiver<GuiEvent>,
+) -> Result<()> {
+    crate::webbridge::serve(port, cmd_tx, gui_event_rx).await
+}
+
+#[cfg(not(feature = "webbridge"))]
+async fn run_webbridge(
+    _port: u16,
+    _cmd_tx: tokio::sync::mpsc::Sender<NodeCommand>,
+    _gui_event_rx: tokio::sync::mpsc::Receiver<GuiEvent>,
+) -> Result<()> {
+    anyhow::bail!(
+        "--webbridge was passed but this binary was built without the `webbridge` \
+         feature. Rebuild with: cargo build --release --features webbridge"
     )
 }
 

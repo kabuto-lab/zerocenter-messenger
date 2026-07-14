@@ -148,13 +148,26 @@ bs58 = "0.5"
 # automatically; we don't use that CLI, so we set it explicitly.
 tauri = { version = "2", optional = true, features = ["custom-protocol"] }
 
+# WebSocket transport for the `webbridge` feature (localhost-only, no TLS).
+tokio-tungstenite = { version = "0.24", optional = true }
+
 # ── Per-target deps (M4) ──────────────────────────────────────────────
-# `keyring` brings OS-native secret storage (Windows Credential Manager /
-# macOS Keychain / Linux secret-service). It has NO Android backend, so it
-# is gated to non-Android targets; the desktop/CLI DEK path in
-# `src/crypto/keyring.rs` is unchanged.
-[target.'cfg(not(target_os = "android"))'.dependencies]
-keyring = "3"
+# `keyring` brings OS-native secret storage. It is declared ONLY for
+# Windows/macOS: keyring 3.x ships its platform backends behind cargo
+# features, and with NONE enabled it silently falls back to an in-memory
+# MOCK store — `set_password` returns Ok but nothing persists across process
+# restarts, so the DEK is regenerated every launch and the at-rest
+# DEK-fingerprint gate then refuses to open the existing DB ("written under
+# a different DEK"). Android uses a Keystore-KEK-wrapped blob instead (below);
+# Linux/other unixes (Ubuntu Touch, headless relay) use a 0600 plaintext key
+# file in the profile dir (`src/crypto/keyring.rs::load_or_create_dek_file`) —
+# keyutils isn't reboot-durable and Secret Service needs a daemon those
+# systems don't run, so the crate is not pulled in there at all.
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
 
 # On Android the DEK is wrapped by a non-exportable Keystore KEK accessed
 # over JNI:
@@ -191,6 +204,13 @@ tauri-build = { version = "2", optional = true , features = [] }
 # The Tauri runtime + build script are pulled in only when this is on,
 # courtesy of the `optional = true` flags on the deps below.
 gui = ["dep:tauri", "dep:tauri-build"]
+
+# WebSocket command bridge — the non-Tauri GUI transport. Exposes the same
+# command surface as the Tauri `invoke` handler over a localhost WebSocket so
+# a plain WebView frontend (e.g. the Ubuntu Touch click package) can drive the
+# node. Off by default; pulls only `tokio-tungstenite`. Enable with
+# `--features webbridge`; run with `ME55 --webbridge <port>`.
+webbridge = ["dep:tokio-tungstenite"]
 
 [dev-dependencies]
 # Temp dirs for identity/load-roundtrip tests.

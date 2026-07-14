@@ -13,6 +13,13 @@ pub(crate) mod serde_helpers;
 #[cfg(feature = "gui")]
 pub mod gui;
 
+// WebSocket command bridge. Gated on the `webbridge` feature. Mirrors the
+// Tauri `invoke` command surface over a localhost WebSocket so a plain
+// WebView frontend (Ubuntu Touch click package, any browser) can drive the
+// node without Tauri. See `src/webbridge.rs`.
+#[cfg(feature = "webbridge")]
+pub mod webbridge;
+
 // Android (Tauri 2 mobile) entry point. Gated on BOTH `cfg(mobile)`
 // (set by the Tauri mobile CLI during `cargo tauri android build`) and
 // the `gui` feature (so `tauri` / `crate::gui` are present). A plain

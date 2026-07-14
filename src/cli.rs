@@ -127,6 +127,15 @@ pub struct Cli {
     /// public bootstrap node instead of via instant loopback mDNS.
     #[arg(long = "no-mdns")]
     pub no_mdns: bool,
+
+    /// Serve the WebSocket command bridge on `127.0.0.1:<PORT>` and run
+    /// headless (no REPL, no Tauri window). This is the transport a plain
+    /// WebView frontend (e.g. the Ubuntu Touch click package) uses to drive
+    /// the node: it exposes the same command surface as the Tauri `invoke`
+    /// handler over a localhost WebSocket. Requires the `webbridge` build
+    /// feature. Localhost-only by design — never a network service.
+    #[arg(long = "webbridge", value_name = "PORT")]
+    pub webbridge: Option<u16>,
 }
 
 impl Cli {
