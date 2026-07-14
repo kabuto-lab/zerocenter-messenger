@@ -6,19 +6,29 @@
 //! Android** — M4 changes only *where/how the DEK itself is protected*,
 //! never the DEK's nature (still 32 random bytes) nor the at-rest layout.
 //!
-//! ## Desktop / CLI (`cfg(not(target_os = "android"))`)
-//! The DEK is **stored in the OS-native secret store** (the `keyring`
-//! crate) so the bytes never touch disk in our data directory:
+//! ## Windows / macOS (`keyring` crate)
+//! The DEK is **stored in the OS-native secret store** so the bytes never
+//! touch disk in our data directory:
 //!
 //! - **Windows:** Credential Manager (DPAPI-backed).
 //! - **macOS:** Keychain.
-//! - **Linux:** Secret Service via dbus (gnome-keyring, kwallet, ...).
 //!
 //! Service / account convention:
 //! - service = `"ME55-messenger"` (constant)
 //! - account = the profile name (e.g. `"alice"`)
 //!
 //! The DEK is encoded as lowercase hex (64 chars) inside the keyring.
+//!
+//! ## Linux / other unixes (Ubuntu Touch, headless servers)
+//! The DEK is a **plaintext hex file** `dek.key` (mode 0600) in the
+//! per-profile data dir. Rationale: the `keyring` crate's Linux backends are
+//! either not reboot-durable (`linux-native` = kernel keyutils, per-boot) or
+//! require a running Secret Service daemon (absent on Ubuntu Touch, headless
+//! boxes, and most non-GNOME/KDE setups) — and with *no* backend feature
+//! enabled the crate silently uses an in-memory mock that reports success,
+//! which is exactly the F14 corruption trap. A 0600 file is durable and is
+//! honest about the actual protection boundary: the OS user account. Reports
+//! [`DekSource::PlainFile`] (durable, so the DEK-fingerprint gate applies).
 //!
 //! ## Android (`cfg(target_os = "android")`)
 //! The `keyring` crate has **no Android backend** (Android has no
@@ -44,12 +54,12 @@ use anyhow::{anyhow, Result};
 use rand::RngCore;
 use std::path::Path;
 use tracing::warn;
-// `info!` is only used by the desktop keyring path; the Android path has its
-// own `use tracing::info` inside the `android` submodule.
+// `info!` is only used by the desktop keyring/file paths; the Android path
+// has its own `use tracing::info` inside the `android` submodule.
 #[cfg(not(target_os = "android"))]
 use tracing::info;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const KEYRING_SERVICE: &str = "ME55-messenger";
 const DEK_LEN: usize = 32;
 
@@ -62,6 +72,10 @@ pub enum DekSource {
     /// KEK — durable across restart, same as [`DekSource::Keyring`] for the
     /// purpose of the store's fingerprint gate.
     AndroidKeystore,
+    /// Loaded from / freshly written to a 0600 plaintext key file in the
+    /// per-profile data dir (Linux and other unixes with no reboot-durable OS
+    /// secret store) — durable across restart, so the fingerprint gate applies.
+    PlainFile,
     /// Ephemeral fallback (keyring unreachable; only with `allow_ephemeral`).
     /// At-rest blobs written under this DEK are unrecoverable after restart, so
     /// the store skips the DEK-fingerprint gate for an explicitly-ephemeral run.
@@ -73,7 +87,10 @@ impl DekSource {
     /// and the Android Keystore are durable; only `Ephemeral` is not. The store
     /// enforces the DEK-fingerprint gate for any durable source.
     pub fn is_durable(self) -> bool {
-        matches!(self, DekSource::Keyring | DekSource::AndroidKeystore)
+        matches!(
+            self,
+            DekSource::Keyring | DekSource::AndroidKeystore | DekSource::PlainFile
+        )
     }
 }
 
@@ -100,8 +117,9 @@ pub struct DekHandle {
 /// beats silently falling back to plaintext-at-rest.
 ///
 /// `data_dir` is the per-profile app-private directory; it is the same
-/// directory the identity and SQLite store live in. Only the Android path
-/// reads/writes it (for the wrapped DEK blob); on desktop it is ignored.
+/// directory the identity and SQLite store live in. The Android path stores
+/// the Keystore-wrapped DEK blob there and the Linux path stores the plain
+/// key file there; on Windows/macOS it is ignored (OS keyring).
 pub fn load_or_create_dek(
     profile: &str,
     data_dir: &Path,
@@ -111,17 +129,21 @@ pub fn load_or_create_dek(
     {
         load_or_create_dek_android(profile, data_dir, allow_ephemeral)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        let _ = data_dir; // desktop uses the OS keyring, not a file blob
+        let _ = data_dir; // these desktops use the OS keyring, not a file blob
         load_or_create_dek_keyring(profile, allow_ephemeral)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+    {
+        load_or_create_dek_file(profile, data_dir, allow_ephemeral)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Desktop / CLI backend: OS-native keyring (unchanged behaviour).
+// Windows/macOS backend: OS-native keyring (unchanged behaviour).
 // ─────────────────────────────────────────────────────────────────────────
-#[cfg(not(target_os = "android"))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn load_or_create_dek_keyring(profile: &str, allow_ephemeral: bool) -> Result<DekHandle> {
     let entry = match keyring::Entry::new(KEYRING_SERVICE, profile) {
         Ok(e) => e,
@@ -158,6 +180,109 @@ fn load_or_create_dek_keyring(profile: &str, allow_ephemeral: bool) -> Result<De
         }
         Err(e) => ephemeral_or_fail(allow_ephemeral, format!("OS keyring read failed: {e}")),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Linux / other-unix backend: plaintext 0600 key file in the profile dir.
+//
+// See the module docs for why this exists instead of the `keyring` crate:
+// keyutils is per-boot, Secret Service needs a daemon Ubuntu Touch and
+// headless boxes don't run, and the featureless mock backend is the F14
+// trap. The protection boundary is the OS user account — same boundary
+// that already protects the identity key sitting in the same directory.
+// ─────────────────────────────────────────────────────────────────────────
+#[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+const DEK_FILE_NAME: &str = "dek.key";
+
+#[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+fn load_or_create_dek_file(
+    profile: &str,
+    data_dir: &Path,
+    allow_ephemeral: bool,
+) -> Result<DekHandle> {
+    let path = data_dir.join(DEK_FILE_NAME);
+
+    if path.exists() {
+        // A present-but-unreadable/corrupt key file is a HARD error, never
+        // ephemeral: silently rotating the DEK here is exactly the at-rest
+        // corruption F14 exists to prevent.
+        //
+        // ssh-style permission check: a backup/rsync/chmod that widened the
+        // mode would otherwise go unnoticed forever. Warn, don't fail — a
+        // restored profile shouldn't brick, but the operator must know.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mode = meta.permissions().mode();
+                if mode & 0o077 != 0 {
+                    warn!(
+                        "DEK file {path:?} is group/other-accessible (mode {:o}); \
+                         tighten it with chmod 600",
+                        mode & 0o777
+                    );
+                }
+            }
+        }
+        let hex_str = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow!("failed to read DEK file {path:?}: {e}"))?;
+        let bytes = hex::decode(hex_str.trim())
+            .map_err(|e| anyhow!("DEK file {path:?} is not valid hex: {e}"))?;
+        if bytes.len() != DEK_LEN {
+            return Err(anyhow!(
+                "DEK file {path:?} has wrong length {} (expected {DEK_LEN})",
+                bytes.len()
+            ));
+        }
+        let mut dek = [0u8; DEK_LEN];
+        dek.copy_from_slice(&bytes);
+        info!("Loaded DEK from key file for profile '{profile}'");
+        return Ok(DekHandle { dek, source: DekSource::PlainFile });
+    }
+
+    // First run: generate and persist. Write to a 0600 temp sibling first,
+    // then rename, so a crash mid-write can't leave a truncated key that a
+    // later run would reject (and the mode is set before any bytes land).
+    let dek = random_dek();
+    let write = || -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(data_dir)?;
+        let tmp = path.with_extension("key.tmp");
+        // Unlink any stale tmp (crash leftover — or a pre-planted symlink /
+        // wide-mode file), then O_EXCL-create so we never write key material
+        // through a pre-existing inode and 0600 is guaranteed to apply.
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let res: std::io::Result<()> = (|| {
+            f.write_all(hex::encode(dek).as_bytes())?;
+            f.sync_all()
+        })();
+        drop(f);
+        if let Err(e) = res.and_then(|()| std::fs::rename(&tmp, &path)) {
+            // Don't leave a tmp holding a full valid DEK behind on failure.
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    };
+    if let Err(e) = write() {
+        // Couldn't persist — same situation as an unreachable keyring:
+        // fail closed unless the operator explicitly allowed ephemeral.
+        return ephemeral_or_fail(
+            allow_ephemeral,
+            format!("failed to persist DEK file {path:?}: {e}"),
+        );
+    }
+    warn!(
+        "Generated new DEK for profile '{profile}' and stored it as a plaintext 0600 \
+         key file ({path:?}) — no OS secret store on this platform; at-rest encryption \
+         is only as strong as this file's filesystem protection."
+    );
+    Ok(DekHandle { dek, source: DekSource::PlainFile })
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -674,11 +799,42 @@ mod tests {
 
     #[test]
     fn keyring_and_keystore_are_durable_ephemeral_is_not() {
-        // The store keys its fingerprint gate off durability; a Keystore DEK
-        // must be treated exactly like a keyring DEK.
+        // The store keys its fingerprint gate off durability; Keystore and
+        // plain-file DEKs must be treated exactly like a keyring DEK.
         assert!(DekSource::Keyring.is_durable());
         assert!(DekSource::AndroidKeystore.is_durable());
+        assert!(DekSource::PlainFile.is_durable());
         assert!(!DekSource::Ephemeral.is_durable());
+    }
+
+    /// The plain-file backend must round-trip: first call creates + persists,
+    /// second call loads the identical DEK (this is the property whose absence
+    /// was the F14 mock-store corruption). Unix-only — the backend itself is.
+    #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn plain_file_dek_roundtrips_across_calls() {
+        let dir = std::env::temp_dir().join(format!("me55-dek-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let first = load_or_create_dek_file("t", &dir, false).expect("create");
+        assert_eq!(first.source, DekSource::PlainFile);
+        let second = load_or_create_dek_file("t", &dir, false).expect("reload");
+        assert_eq!(second.source, DekSource::PlainFile);
+        assert_eq!(first.dek, second.dek, "DEK must survive a second load");
+
+        // 0600: no group/other bits on the persisted key file.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join(DEK_FILE_NAME))
+            .expect("key file exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "key file must not be group/other readable");
+
+        // Corrupt file ⇒ hard error, never a silent rotate.
+        std::fs::write(dir.join(DEK_FILE_NAME), "not-hex").unwrap();
+        assert!(load_or_create_dek_file("t", &dir, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

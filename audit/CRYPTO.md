@@ -348,8 +348,11 @@ Displayed as 40 hex characters in 8 space-separated groups of 5: `1a2b3 c4d5e f6
 ### 10.1 Data-Encryption Key (DEK)
 
 - **Algorithm:** ChaCha20-Poly1305 with a random per-blob nonce.
-- **Key:** 32-byte random, generated on first run via `OsRng`. Stored in the OS keyring under `service="ME55-messenger"`, `account=<profile>`. Encoded as 64 hex chars for the keyring API.
-- **Fallback:** if the keyring is unreachable, an ephemeral DEK is used with a loud `warn!`. Documented as fail-loud (don't silently fall back to plaintext on disk).
+- **Key:** 32-byte random, generated on first run via `OsRng`. Storage is per-platform (M6, 2026-07-14):
+  - **Windows / macOS:** OS keyring under `service="ME55-messenger"`, `account=<profile>`, encoded as 64 hex chars.
+  - **Android:** AES-GCM-wrapped by a non-exportable Android Keystore KEK; wrapped blob at `<data_dir>/dek.kek`.
+  - **Linux / other unixes:** plaintext hex file `<data_dir>/dek.key`, mode 0600 (no reboot-durable OS secret store exists there; see INVARIANTS §12 for rationale and hardening details).
+- **Fallback (F14, fail-closed):** if the durable store is unreachable, startup **hard-fails** unless `--allow-ephemeral-dek` is passed, in which case an ephemeral DEK is used with a loud `warn!` and the store skips the DEK-fingerprint gate. A present-but-corrupt `dek.key`/keyring entry is always a hard error (never a silent rotate).
 - **File:** `src/crypto/keyring.rs`
 
 ### 10.2 At-rest blob format

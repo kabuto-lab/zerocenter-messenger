@@ -48,9 +48,11 @@ This document enumerates the adversary capabilities the implementation is meant 
 
 **Capability:** can read every byte under your `<data_dir>/`, including `messages.db` and `identity.json`. Cannot read OS keyring (separate boundary).
 
+> **Platform note (M6, 2026-07-14):** on Linux / other unixes (Ubuntu Touch, headless) there is no reboot-durable OS secret store, so the DEK is a 0600 file `<data_dir>/dek.key` — on those targets adversary **D collapses into E** (reading `data_dir` yields the DEK and therefore history). Windows/macOS (OS keyring) and Android (Keystore-wrapped blob) keep the separate-boundary claim below. See INVARIANTS §12/§13 for the acceptance rationale.
+
 | Claim | Status | Notes |
 |---|---|---|
-| Cannot decrypt past message history. | ✅ | `messages.ciphertext` is AEAD-encrypted under the DEK; DEK lives in OS keyring. |
+| Cannot decrypt past message history. | ✅ Win/mac/Android; ❌ Linux (= E) | `messages.ciphertext` is AEAD-encrypted under the DEK; DEK lives in OS keyring / Keystore; on Linux in a 0600 file inside `data_dir`. |
 | Cannot decrypt queued outgoing messages. | ✅ | Same — `outbox.ciphertext`. |
 | Cannot decrypt or forge from ratchet sessions. | ✅ | `ratchet_sessions.state_blob` AEAD-encrypted. |
 | Cannot use OTPKs to impersonate. | ✅ | OTPK private bytes AEAD-encrypted. |
@@ -135,7 +137,7 @@ Out of scope — different design space (plausible deniability, ephemeral device
 | A. Passive observer | ✅ | ✅ | ✅ | ✅ | ❌ (Phase 4) |
 | B. Active MITM | ✅ | ✅ | ✅ | ✅ | n/a |
 | C. Compromised peer | n/a (legitimate endpoint) | n/a | n/a | n/a | n/a |
-| D. Offline disk read | ✅ msg/state/otpk/group-chains | ⚠️ identity.json plaintext | ✅ | ✅ | n/a |
+| D. Offline disk read | ✅ msg/state/otpk/group-chains (⚠️ Linux: dek.key co-located → = E) | ⚠️ identity.json plaintext | ✅ | ✅ | n/a |
 | E. Online local user | ❌ DEK readable | ❌ | n/a | n/a | n/a |
 | F. Bad dependency | depends | depends | depends | depends | depends |
 | G. State DPI | ✅ content | ✅ | ✅ | ✅ | ✅ via `--obfs-key`; ⚠️ statistical / active probing partial |

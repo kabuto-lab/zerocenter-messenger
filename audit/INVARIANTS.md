@@ -172,13 +172,16 @@ i.e. length-prefixed `sender_pid || recipient_pid` concatenated with `dh || pn_b
 
 ---
 
-## §12. DEK is never written to disk in plaintext
+## §12. DEK protection is platform-scoped; plaintext-on-disk only where no OS secret store exists
 
-**Statement.** The 32-byte DEK lives in process memory and the OS keyring. It is never written to `<data_dir>/` or any other file under our control.
+**Statement.** The 32-byte DEK lives in process memory plus, per platform:
+- **Windows / macOS:** the OS keyring (Credential Manager / Keychain). Never written to `<data_dir>/` or any other file under our control.
+- **Android:** only as an AES-GCM blob wrapped by a non-exportable Android Keystore KEK (`<data_dir>/dek.kek`); the plaintext DEK never touches disk.
+- **Linux / other unixes (Ubuntu Touch, headless servers) — amended M6, 2026-07-14:** a plaintext hex file `<data_dir>/dek.key`, mode 0600, created via unlink-then-O_EXCL temp + rename. Rationale: these systems have no reboot-durable OS secret store (kernel keyutils is per-boot; Secret Service requires a daemon that headless boxes and Ubuntu Touch don't run; the featureless `keyring` crate silently uses an in-memory mock — the F14 corruption trap). The protection boundary is the OS user account — the **same boundary already accepted for the identity key in §13**, which sits in the same directory; a durable 0600 file strictly dominates the prior mock-store behaviour (DEK lost every restart).
 
-**Enforced at.** `src/crypto/keyring.rs::load_or_create_dek` — only writes to `keyring::Entry`. Returns the bytes to the caller (held in `MessageStore::dek` as `[u8; 32]`). No `std::fs::write` calls with DEK material.
+**Enforced at.** `src/crypto/keyring.rs::load_or_create_dek` per-target dispatch; `load_or_create_dek_file` (O_EXCL 0600 temp, corrupt-file = hard error even with `--allow-ephemeral-dek`, permissions re-checked with a warn on every load, tmp removed on failed write).
 
-**Suggested attack.** Grep all `std::fs::write` and `std::io::Write` paths for any call that touches DEK material. Should be none.
+**Suggested attack.** Windows/macOS/Android: grep `std::fs::write`/`std::io::Write` paths for DEK material — must be none outside the Android wrapped-blob path and the cfg-gated Linux file backend. Linux: pre-plant `dek.key.tmp` as a symlink/0644 file before first run — must be unlinked and O_EXCL-recreated; `chmod 644 dek.key` — next load must warn; corrupt the hex — open must hard-fail, never silently rotate.
 
 ---
 
