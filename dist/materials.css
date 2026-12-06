@@ -1,0 +1,335 @@
+/* Shared layout: raised porcelain Lumen and Telegram-dark Orbit. */
+:root {
+  --raised: inset 1px 1px 1px #ffffffed, inset -1px -1px 1px #a7b6d324,
+    3px 4px 8px #6c7b9b28, -3px -3px 7px #ffffffb3;
+  --pressed: inset 2px 3px 6px #8091b736, inset -2px -2px 4px #fff;
+}
+
+body { font-variant-ligatures: none; }
+.vk-icon { stroke: none; fill: currentColor; }
+.nav-item, .compact-control, .icon-button, .primary, .secondary, .send-button {
+  transition: box-shadow .14s ease, background-color .18s ease, color .18s ease, transform .14s ease;
+}
+.unread { font-weight: 650; line-height: 1; outline: 2px solid var(--side); }
+.compact-chats .unread { box-shadow: none; }
+.nav-item > .vk-icon { width: 24px; height: 24px; }
+.setting > .vk-icon:first-child {
+  width: 44px; height: 44px; padding: 11px; border-radius: 13px;
+}
+.sheet-header .icon-button { flex: none; }
+.field input { min-width: 0; }
+.connection-button { padding-left: 10px; padding-right: 10px; }
+.sheet-tabs { gap: 8px; }
+.sheet-tabs button { border-radius: 10px 10px 0 0; }
+
+/* Lumen — pale porcelain, with a lit top edge and a soft cast shadow. */
+body[data-world=lumen] .app {
+  background: linear-gradient(130deg, #fff, #f6f7fc 55%, #edf0f8);
+  box-shadow: inset 0 1px 1px #fff, 0 24px 60px -35px #34416b55;
+}
+body[data-world=lumen] .navigation,
+body[data-world=lumen] .inbox { background: #f0f2f8c7; }
+body[data-world=lumen] .conversation { background: transparent; }
+body[data-world=lumen] :is(.icon-button,.compact-control,.devices button,.filter,.connection-button,.sheet-tabs button,
+  .secondary,.nav-item,.setting > .vk-icon:first-child) {
+  background: linear-gradient(145deg, #fff, #edf0f8);
+  box-shadow: var(--raised);
+  color: var(--muted);
+}
+body[data-world=lumen] :is(.icon-button,.compact-control,.filter,.secondary,.nav-item):hover {
+  background: linear-gradient(145deg, #fff, #e5eaf7);
+  color: var(--ink);
+}
+body[data-world=lumen] :is(.nav-item.active,.compact-control.active,.filter.active,
+  .primary,.send-button) {
+  background: linear-gradient(145deg, #5067f0, #3049d9);
+  color: #fff;
+  box-shadow: inset 1px 1px 1px #e1e7ff66, inset -1px -1px 1px #1c31a657,
+    3px 5px 9px #334da333, -2px -2px 6px #ffffffb3;
+}
+body[data-world=lumen] .worlds { background: #e9edf5; box-shadow: var(--pressed); }
+body[data-world=lumen] :is(.primary,.send-button):hover:not(:disabled) {
+  background: linear-gradient(145deg, #4b62e6, #2c43c9); filter: none;
+}
+body[data-world=lumen] .worlds button[aria-pressed=true] {
+  background: linear-gradient(145deg, #fff, #edf0f8); box-shadow: var(--raised);
+}
+body[data-world=lumen] :is(.search-wrap,.compact-search,.composer) {
+  background: linear-gradient(155deg, #fff, #f6f8fd);
+  box-shadow: var(--raised);
+}
+body[data-world=lumen] :is(.search-wrap,.compact-search,.composer):focus-within {
+  box-shadow: var(--raised), 0 0 0 2px #334de899;
+}
+body[data-world=lumen] .chat-row.selected {
+  background: linear-gradient(130deg, #edf1ff, #e5eafa);
+  box-shadow: inset 1px 1px 0 #ffffffd9, 2px 4px 9px #7386ad18;
+}
+body[data-world=lumen] .avatar {
+  box-shadow: inset 1px 1px 1px #ffffffc9, inset -1px -2px 3px #35446b16,
+    3px 5px 8px #59688730, -2px -2px 5px #fff;
+}
+body[data-world=lumen] .bubble {
+  box-shadow: inset 1px 1px 1px #fff, 3px 5px 12px -3px #7482a122;
+}
+body[data-world=lumen] .mine .bubble {
+  background: linear-gradient(145deg, #455fe9, #3048d3);
+  box-shadow: inset 0 1px 1px #c1cdff59, 3px 5px 12px -3px #334da33b;
+}
+body[data-world=lumen] .unread {
+  box-shadow: inset 0 1px 0 #ffffff66, 1px 2px 4px #334de82e;
+}
+body[data-world=lumen] .field input { box-shadow: var(--pressed); }
+body[data-world=lumen] :is(.icon-button,.compact-control,.filter,.nav-item,.primary,
+  .secondary,.send-button,.devices button,.worlds button):active:not(:disabled) {
+  box-shadow: var(--pressed); transform: translateY(1px) scale(.97);
+}
+
+/* Orbit — Telegram-dark look: cool blue-gray panels, solid blue accent, flat depth. */
+body[data-world=orbit] {
+  color-scheme: dark;
+  --canvas: #0e1621;
+  --surface: #17212b;
+  --side: #17212b;
+  --ink: #f5f5f5;
+  --muted: #708499;
+  --line: #0f1a24;
+  --accent: #2aabee;
+  --accent-text: #ffffff;
+  --selected: #2b394a;
+  --incoming: #182533;
+  --outgoing: #2b5278;
+  --outgoing-ink: #ffffff;
+  --warn: #e0b252;
+  --warn-bg: #2a2618;
+  --error: #e35d6a;
+  --error-bg: #2c1a1e;
+  --good: #4fae4e;
+  --control: #242f3d;
+  --orbit-lift: none;
+  --orbit-press: inset 0 1px 2px #0006;
+  --depth: none;
+  --surface-depth: none;
+  background: var(--canvas);
+}
+body[data-world=orbit] .app {
+  background: var(--surface);
+  box-shadow: none;
+}
+.stage.phone { --light-radius: 420px; }
+body[data-world=orbit] :is(.studio-brand,.brand-mark) { color: #ffffff; }
+body[data-world=orbit] .navigation { background: #17212b; border-color: #0f1a24; }
+body[data-world=orbit] .inbox { background: #17212b; border-color: #0f1a24; }
+body[data-world=orbit] .conversation { background: #0e1621; }
+body[data-world=orbit] .chat-header {
+  background: #17212b;
+  border-color: #0f1a24;
+  box-shadow: none;
+}
+body[data-world=orbit] .worlds { background: #242f3d; box-shadow: none; }
+body[data-world=orbit] :is(.worlds button[aria-pressed=true],.devices button[aria-pressed=true]) {
+  background: #2b394a; color: var(--ink); box-shadow: none;
+}
+body[data-world=orbit] :is(.icon-button,.compact-control,.filter,.devices button,
+  .secondary,.setting > .vk-icon:first-child,.landing-content .orb-mark) {
+  background: #242f3d;
+  box-shadow: none;
+  color: #8b9aab;
+  transition: background-color .16s ease, color .16s ease, transform .14s var(--ease);
+}
+body[data-world=orbit] :is(.icon-button,.compact-control,.filter,.secondary):hover:not(:disabled) {
+  background: #2b394a; color: #f5f5f5;
+  box-shadow: none;
+}
+body[data-world=orbit] :is(.compact-control.active,.filter.active) {
+  background: #2aabee;
+  color: #ffffff;
+  box-shadow: none;
+}
+body[data-world=orbit] .nav-item {
+  background: transparent; box-shadow: none; color: #708499;
+  transition: color .16s ease, background-color .16s ease, transform .14s var(--ease);
+}
+body[data-world=orbit] .nav-item:hover { background: #242f3d; color: #dfe6ed; }
+body[data-world=orbit] .nav-item.active {
+  background: #242f3d;
+  color: #2aabee;
+  box-shadow: none;
+}
+body[data-world=orbit] .nav-item.active span { color: #2aabee; }
+body[data-world=orbit] :is(.search-wrap,.compact-search,.composer) {
+  background: #242f3d;
+  box-shadow: none;
+}
+body[data-world=orbit] :is(.search-wrap,.compact-search,.composer):focus-within {
+  box-shadow: 0 0 0 1px #2aabee99;
+}
+body[data-world=orbit] .chat-row {
+  border-radius: 10px;
+  transition: background-color .14s ease, transform .14s var(--ease);
+}
+body[data-world=orbit] .chat-row:hover { background: #1e2a36; }
+body[data-world=orbit] .chat-row.selected {
+  background: #2b394a;
+  box-shadow: none;
+}
+body[data-world=orbit] .row-top strong { color: #ffffff; font-weight: 600; }
+body[data-world=orbit] .row-bottom p { color: #8b9aab; }
+body[data-world=orbit] .avatar {
+  border-radius: 50%;
+  background: #3d6a94;
+  color: #ffffff;
+  box-shadow: none;
+  font-weight: 600;
+  letter-spacing: -.02em;
+}
+body[data-world=orbit] .chat-row .avatar { width: 48px; height: 48px; }
+body[data-world=orbit] .avatar.a { background: #5288c1; color: #fff; }
+body[data-world=orbit] .avatar.b { background: #4fae4e; color: #fff; }
+body[data-world=orbit] .avatar.c { background: #cc6b3e; color: #fff; }
+body[data-world=orbit] .avatar.d { background: #8e6bc9; color: #fff; }
+body[data-world=orbit] .avatar.e { background: #3c9a9a; color: #fff; }
+body[data-world=orbit] .avatar.group { background: #3d6a94; color: #fff; }
+body[data-world=orbit] .unread {
+  left: -7px; top: 3px;
+  min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 999px;
+  background: #2aabee; color: #ffffff;
+  box-shadow: none;
+  outline: 2px solid #17212b;
+  font-size: 10px; font-weight: 600;
+}
+body[data-world=orbit] .bubble {
+  background: #182533;
+  box-shadow: none;
+}
+body[data-world=orbit] .mine .bubble {
+  background: #2b5278;
+  color: var(--outgoing-ink);
+  box-shadow: none;
+}
+body[data-world=orbit] :is(.send-button,.primary) {
+  background: #2aabee;
+  color: #ffffff;
+  box-shadow: none;
+}
+body[data-world=orbit] :is(.send-button,.primary):hover:not(:disabled) {
+  background: #3bb4f3; filter: none;
+}
+body[data-world=orbit] .connection-button {
+  padding-left: 4px; padding-right: 4px; background: transparent; box-shadow: none;
+  color: #708499;
+}
+body[data-world=orbit] .connection-button:hover { background: #242f3d; }
+body[data-world=orbit] .connection-button .status-dot { width: 5px; height: 5px; }
+body[data-world=orbit] .connection-button > .vk-icon { opacity: .75; width: 14px; height: 14px; }
+body[data-world=orbit] .sheet-tabs button {
+  background: transparent; box-shadow: none; color: var(--muted);
+}
+body[data-world=orbit] .sheet-tabs button.active { background: #242f3d; color: var(--ink); }
+body[data-world=orbit] .field input { background: #242f3d; border-color: #1c2733; box-shadow: none; color: var(--ink); }
+body[data-world=orbit] .id-code { background: #0e1621; box-shadow: none; }
+body[data-world=orbit] dialog {
+  background: #17212b;
+  box-shadow: 0 18px 48px #000a;
+}
+body[data-world=orbit] dialog::backdrop { background: #0a1018cc; }
+body[data-world=orbit] .qr-plate { box-shadow: 0 2px 10px #0005; }
+body[data-world=orbit] .swatch.orbit { background: #2aabee; }
+body[data-world=orbit] .theme-segment { background: #0e1621; }
+body[data-world=orbit] .theme-choice {
+  background: transparent; box-shadow: none; color: #8b9aab;
+}
+body[data-world=orbit] .theme-choice[aria-pressed=true] {
+  outline: none; background: #242f3d; color: #ffffff; box-shadow: none;
+}
+body[data-world=orbit] .theme-choice .swatch.lumen {
+  background: #eef0f5; box-shadow: inset 0 0 0 1px #ffffff33;
+}
+body[data-world=orbit] .theme-file > summary { color: #8b9aab; }
+body[data-world=orbit] .theme-file-link { color: #2aabee; }
+body[data-world=orbit] .setting > .vk-icon:first-child {
+  background: #242f3d; color: #dfe6ed; box-shadow: none; opacity: 1;
+}
+body[data-world=orbit] .setting-toggle .toggle { background: #2b394a; }
+body[data-world=orbit] .setting-toggle .toggle::after { background: #f5f5f5; }
+body[data-world=orbit] .setting-toggle[aria-pressed=true] .toggle { background: #2aabee; }
+body[data-world=lumen] .theme-segment { background: #e9edf5; box-shadow: var(--pressed); }
+body[data-world=lumen] .theme-choice[aria-pressed=true] {
+  background: linear-gradient(145deg, #fff, #edf0f8); box-shadow: var(--raised);
+}
+body[data-world=orbit] :is(.icon-button,.compact-control,.filter,.primary,
+  .secondary,.send-button,.devices button,.worlds button):active:not(:disabled) {
+  box-shadow: var(--orbit-press); transform: translateY(1px) scale(.985);
+}
+body[data-world=orbit] .nav-item:active:not(:disabled) { transform: scale(.985); }
+body[data-world=orbit] .chat-row:active:not(:disabled) { background: #243140; transform: scale(.997); }
+
+@container (max-width:760px) {
+  .navigation { gap: 7px; padding-left: 11px; padding-right: 11px; }
+  .nav-item { padding-left: 4px; padding-right: 4px; }
+  .nav-item span { font-size: 10px; }
+  .compact-chats .compact-name { font-size: 11px; }
+  .compact-chats .row-avatar .avatar { border-radius: 13px; }
+  .header-person small { font-size: 10px; }
+  body[data-world=lumen] .navigation { background: #f0f2f8; border-top-color: #e6eaf4; }
+
+  body[data-world=orbit] .compact-toolbar {
+    margin: 0; padding: 10px 14px 8px; min-height: 66px;
+    background: #17212b;
+    box-shadow: 0 1px 0 #0f1a24;
+  }
+  body[data-world=orbit] .compact-tools { gap: 5px; }
+  body[data-world=orbit] .compact-tools h1 {
+    font-size: 26px; font-weight: 600; letter-spacing: -.04em; color: #ffffff;
+  }
+  body[data-world=orbit] .compact-control { border-radius: 12px; color: #8b9aab; }
+  body[data-world=orbit] .compact-control svg { width: 21px; height: 21px; }
+  body[data-world=orbit] .compact-control.all-control { font-size: 12px; font-weight: 550; }
+  body[data-world=orbit] .compact-control.active { color: #ffffff; }
+  body[data-world=orbit] .compact-search { inset: 10px 14px 8px; }
+  body[data-world=orbit] .compact-search .compact-control { background: transparent; box-shadow: none; }
+  body[data-world=orbit] .compact-chats .chat-list { padding: 5px 10px 6px; }
+  body[data-world=orbit] .compact-chats .chat-row {
+    padding: 10px 10px; margin: 1px 0; gap: 14px; min-height: 104px;
+  }
+  body[data-world=orbit] .compact-chats .chat-row:not(:last-child)::after {
+    content: ''; position: absolute; left: 84px; right: 10px; bottom: -1px;
+    height: 1px; background: #0f1a24; pointer-events: none;
+  }
+  body[data-world=orbit] .compact-chats .row-identity { gap: 4px; }
+  body[data-world=orbit] .compact-chats .compact-name {
+    color: #ffffff; font-size: 11.5px; line-height: 15px; font-weight: 600; letter-spacing: -.02em;
+  }
+  body[data-world=orbit] .compact-chats .row-avatar .avatar {
+    border-radius: 50%; width: 48px; height: 48px; font-size: 15px;
+  }
+  body[data-world=orbit] .compact-chats .compact-time {
+    color: #708499; font-size: 10.5px; line-height: 13px; letter-spacing: -.02em;
+  }
+  body[data-world=orbit] .compact-chats .row-bottom p {
+    color: #8b9aab; font-size: 15px; font-weight: 400; line-height: 1.52; letter-spacing: -.015em;
+  }
+  body[data-world=orbit] .compact-chats .chat-row:has(.unread) .row-bottom p { color: #dfe6ed; }
+  body[data-world=orbit] .compact-chats .unread { left: -7px; top: 3px; }
+  body[data-world=orbit] .compact-chats .inbox-foot { margin: 0 22px 4px; }
+  body[data-world=orbit] .compact-chats .connection-button { min-height: 32px; font-size: 10.5px; }
+  body[data-world=orbit] .navigation {
+    gap: 6px; min-height: 74px;
+    padding: 8px 12px max(10px,env(safe-area-inset-bottom));
+    background: #17212b;
+    border-top: 1px solid #0f1a24;
+    box-shadow: none;
+  }
+  body[data-world=orbit] .nav-item { min-height: 54px; gap: 5px; border-radius: 12px; }
+  body[data-world=orbit] .nav-item > .vk-icon { width: 23px; height: 23px; }
+  body[data-world=orbit] .nav-item span { font-size: 10.5px; line-height: 14px; font-weight: 450; }
+  body[data-world=orbit] .nav-item.active span { font-weight: 550; }
+  @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
+    body[data-world=orbit] :is(.compact-toolbar,.navigation) {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
+}
+@media(max-width:760px) { .stage { --light-radius: 420px; } }

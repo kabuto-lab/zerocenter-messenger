@@ -1,0 +1,104 @@
+# ME55 — анализ архитектуры + пакет промптов: HTTPS-маскировка транспорта
+
+Ты — инженерный агент. Рабочий корень: `E:\__Qwen1\ME55`.
+Язык ответов: русский. Код/идентификаторы — как в репозитории.
+
+## Запреты
+- Не ломай E2E/крипто-инварианты ради обфускации.
+- Не обещай «невидимость для спецслужб»; цель — DPI/цензура уровня «режут не-HTTPS протоколы».
+- Не git reset/clean; не коммить без явной просьбы.
+- Не открывай браузеры без нужды.
+- Offensive/exploit против чужих систем — нельзя. Только защитный/легитимный транспорт своего продукта.
+
+## Контекст продукта (кратко)
+ME55 — личный P2P-мессенджер (Rust + libp2p + SQLite + Tauri 2 Windows/Android).
+Сообщения E2E (ratchet / hybrid start). Relay видит шифротекст.
+Сейчас есть ScrambleStream (`--obfs-key`): трафик «случайный», **не** похож на HTTPS.
+Уже есть signed HTTPS **bootstrap manifest** — это discovery, не маскировка сессии.
+Threat model: `audit/THREAT_MODEL.md` §G (State DPI). Obfs roadmap исторически: Phase 4b/4c Scramble; полный Obfs4 / HTTPS camouflage — **не завершены**.
+
+---
+
+# ЧАСТЬ A — полный анализ (сделай первым, до промптов)
+
+Прочитай и зафиксируй факты по коду (не по маркетингу):
+
+### Обязательные источники
+- `PRODUCT.md`, `DESIGN.md` (если есть)
+- `audit/CRYPTO.md`, `audit/THREAT_MODEL.md`, `audit/INVARIANTS.md`, `audit/SELF_AUDIT.md`, `audit/README.md`
+- `plans/ROADMAP.md`, `plans/HANDOFF_CONTINUE_TO_RELEASE.md`, `plans/COMPLETION_STATUS.md`
+- `src/core/node.rs`, `src/core/config.rs`, `src/cli.rs`
+- `src/network/**` (scramble, bootstrap, behaviour/relay, transport wiring)
+- `src/crypto/**` (только границы: что нельзя смешивать с transport obfs)
+- Android/desktop entry: `src/mobile.rs`, `me55agui` / Tauri entry, `gen/android/**` по необходимости
+- ops: `ops/bootstrap/**`, relay deployment notes
+
+### Выход Части A (один артефакт)
+Создай файл:
+`plans/HTTPS_CAMOUFLAGE_ARCHITECTURE_BRIEF.md`
+
+Структура brief:
+1. **Карта системы** — слои: UI → IPC/commands → NodeCoordinator → libp2p swarm → transports → crypto/session → storage.
+2. **Текущий wire path** — dial/listen, Noise/Yamux, relay/DCUtR, mailbox/keeper, где Scramble включается и где **не** включается (relayed circuit!).
+3. **Что уже есть vs пробелы для DPI** — таблица: угроза → текущая защита → дыра.
+4. **Целевая модель HTTPS-маскировки** (рекомендация):
+   - снаружи: TLS 1.3 (желательно browser-like fingerprint / uTLS-класс) на :443
+   - внутри: WebSocket или HTTP/2, затем существующий secure session (Noise или эквивалент) + ME55 protocol
+   - роли: client, bridge/ingress, совместимость с текущими relay/bootstrap
+5. **Несовместимости и риски** — breaking changes, dual-stack переход, Android battery/FGS, shared `obfs_key` vs public HTTPS front.
+6. **Критерии готовности «от и до»** — измеримые acceptances (lab DPI-ish checks, interop PC↔Android, fallback без маскировки).
+
+Не пиши код в Части A. Только анализ + целевая архитектура + список открытых решений.
+
+---
+
+# ЧАСТЬ B — пакет промптов для завершения HTTPS-маскировки
+
+После brief напиши файл:
+`plans/HTTPS_CAMOUFLAGE_COMPLETION_PROMPTS.md`
+
+Нужно **несколько самодостаточных промптов** (каждый = один агентный заход).  
+Каждый промпт обязан содержать: цель, входные файлы, non-goals, deliverables, acceptance tests, порядок относительно других.
+
+Минимальный набор промптов (можно дробить мельче, но не объединяй в один «сделай всё»):
+
+### P-HC1 — Design freeze
+Зафиксировать wire-контракт HTTPS camouflage (ALPN, path, framing, auth к bridge, dual-stack с legacy TCP+Scramble). Обновить/добавить design note. Без большой реализации.
+
+### P-HC2 — TLS front + WebSocket/H2 carrier (library/spike)
+Минимальный рабочий spike: два процесса через TLS:443 выглядят как обычный HTTPS-клиент к своему origin; внутри — байтовый duplex для следующего слоя. Доказать tcpdump/Wireshark-уровнево «ClientHello / Application Data», не libp2p banner.
+
+### P-HC3 — Встроить carrier в libp2p transport stack
+Заменить/добавить transport рядом с текущим TCP(+Scramble): SwarmBuilder wiring, feature flags, config CLI (`--transport https-ws` и т.п.). Сохранить fail-closed при кривой конфигурации.
+
+### P-HC4 — Bridge / ingress service
+Сервис на VPS: принимает «браузерный» TLS, мультиплексирует к внутреннему ME55 peer/relay. Документ ops + systemd unit sketch. Не светить приватные ключи.
+
+### P-HC5 — Bootstrap / discovery integration
+Как клиент узнаёт HTTPS fronts (manifest fields, pin, expiry). Совместимость с текущим signed HTTPS manifest. Без ослабления подписи/pin.
+
+### P-HC6 — Fingerprint hardening
+Browser-like TLS (uTLS или обоснованная альтернатива), ALPN/H2/WS поведение, padding/jitter политика **поверх** TLS (не вместо). Обновить THREAT_MODEL честно: что закрыто / что нет.
+
+### P-HC7 — Interop + migration
+PC↔PC, PC↔Android, old-node↔new-node policy (refuse / negotiate). Тесты и evidence-логи в `target/` или `ops/evidence/`.
+
+### P-HC8 — Audit pass
+Отдельный read-only проход: CRYPTO/INVARIANTS не нарушены; transport obfs ≠ E2E; нет ложных claims в UI/PRODUCT; SELF_AUDIT пункты.
+
+### P-HC9 (опционально) — Red-team refute
+Один промпт: «опровергни claim „трафик неотличим от Chrome→Cloudflare“» с конкретными проверками; подтверди только то, что выдержит атаку.
+
+В конце `HTTPS_CAMOUFLAGE_COMPLETION_PROMPTS.md` добавь:
+- рекомендуемый порядок запуска (DAG)
+- оценку размера каждого промпта (S/M/L)
+- что можно параллелить
+- явный Definition of Done для всей программы HTTPS-маскировки
+
+---
+
+# Формат финального ответа пользователю
+1. Путь к architecture brief  
+2. Путь к пакету промптов  
+3. 5–8 bullets: главные архитектурные выводы  
+4. Рекомендация: с какого промпта стартовать первым и почему

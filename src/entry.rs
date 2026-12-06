@@ -13,10 +13,11 @@ use anyhow::Result;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tracing::{info, error};
-use crate::core::{Config, GuiEvent, Identity, P2PNode, NodeCommand};
+use crate::core::{Config, GuiEvent, Identity, P2PNode, NodeCommand, ProfileLock};
 use crate::cli::Cli;
 use crate::crypto::keyring as me55_keyring;
 use libp2p::{PeerId, Multiaddr};
+use crate::core::transport_settings::TransportSettings;
 
 /// Full body of the `main()` for both ME55 and ME55AGUI binaries.
 ///
@@ -28,8 +29,13 @@ pub async fn run() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    // Parse CLI arguments
-    let cli = Cli::parse();
+    // Parse CLI arguments. A double-click on ME55AGUI.exe supplies no
+    // `--profile`, and clap would then open "default" — a legacy folder
+    // whose at-rest DEK often does not match the working "main" profile.
+    let mut cli = Cli::parse();
+    if agui_launched_without_profile() {
+        cli.profile = "main".to_string();
+    }
 
     // GUI is the default surface; `--cli` forces the headless REPL,
     // `--daemon` skips both REPL and GUI (the swarm runs in a spawned
@@ -40,13 +46,15 @@ pub async fn run() -> Result<()> {
 
     // Get profile directory
     let profile_dir = get_profile_dir(&cli.profile)?;
+    let profile_lock = ProfileLock::acquire(&profile_dir)?;
+    let profile_dir = profile_lock.directory().to_path_buf();
 
     info!("Starting ME55 Messenger");
     info!("Profile: {}", cli.profile);
     info!("Data directory: {:?}", profile_dir);
 
     // Load or create identity
-    let identity = Identity::load_or_create(&profile_dir)?;
+    let identity = Identity::load_or_create(&profile_lock)?;
     let peer_id = identity.peer_id();
 
     // Look up (or generate) the at-rest data-encryption key in the OS keyring.
@@ -105,8 +113,14 @@ pub async fn run() -> Result<()> {
         }
     }
 
+    let explicit_transport = cli.transport.as_deref().map(|value| {
+        crate::network::TransportPolicy::parse(value)
+            .ok_or_else(|| anyhow::anyhow!("invalid --transport; use legacy|https-only"))
+    }).transpose()?;
+    let transport_policy = explicit_transport.unwrap_or_default();
+
     // Create configuration
-    let config = Config {
+    let mut config = Config {
         profile: cli.profile.clone(),
         data_dir: profile_dir,
         listen_port: cli.port,
@@ -114,16 +128,52 @@ pub async fn run() -> Result<()> {
         obfs_key,
         obfs_jitter_ms: cli.obfs_jitter_ms,
         relay_addrs: cli.relay.clone(),
+        relay_only: false,
         enable_relay_server: cli.relay_server,
+        enable_mailbox_keeper: cli.mailbox_keeper,
+        mailbox_keepers: cli.mailbox_peer.clone(),
         use_default_bootstraps: !cli.no_default_bootstrap,
         deniable_dm: cli.deniable_dm,
         disable_mdns: cli.no_mdns,
-        pq_mandatory: cli.pq_mandatory,
+        pq_mandatory: !cli.allow_classical,
         enforce_min_version: cli.enforce_min_version,
+        transport_policy,
+        https_lab_ports: {
+            if cli.https_lab_ports && !cfg!(feature = "https-lab") {
+                anyhow::bail!(
+                    "--https-lab-ports requires a build with --features https-lab (HC12-01)"
+                );
+            }
+            cli.https_lab_ports && cfg!(feature = "https-lab")
+        },
+        https_lab_trust_ders: Vec::new(),
+        https_lab_server_cert_key: None,
+        https_ingress_listen: cli.https_ingress_listen.clone(),
+        https_external_addrs: cli.https_external_addrs.clone(),
     };
 
+    #[cfg(feature = "gui")]
+    let base_config = config.clone();
+    // The owned GUI must remain available to report/fix a failed settings load.
+    // Its worker validates before starting any node. Headless paths validate here.
+    if !(cfg!(feature = "gui") && use_gui && cli.webbridge.is_none()) {
+        TransportSettings::for_start(&config.data_dir, explicit_transport)?
+            .apply_to_config(&mut config)?;
+    }
+
+    #[cfg(feature = "gui")]
+    if use_gui && cli.webbridge.is_none() {
+        // Every GUI generation uses the same coordinator/profile/DEK. The
+        // initial ownership check precedes opening a window; release it before
+        // the coordinator acquires the profile for its first worker.
+        drop(identity);
+        drop(profile_lock);
+        let locked_reason = transport_cli_lock_reason(&cli);
+        return run_owned_gui(base_config, explicit_transport, dek_handle, locked_reason).await;
+    }
+
     // Initialize P2P node
-    let mut node = P2PNode::new(config, identity, dek, dek_handle.source).await?;
+    let mut node = P2PNode::new(config, identity, dek, dek_handle.source, profile_lock).await?;
 
     // GUI push-refresh channel — wired when a GUI surface runs: the Tauri
     // webview OR the WebSocket bridge (both consume node-side GuiEvents to
@@ -325,19 +375,18 @@ pub async fn run() -> Result<()> {
 
     // Start the node in background with command receiver
     let node_handle = tokio::spawn(async move {
-        if let Err(e) = P2PNode::run_with_commands(node, cmd_rx).await {
+        let result = P2PNode::run_with_commands(node, cmd_rx).await;
+        if let Err(e) = &result {
             error!("Node error: {}", e);
         }
+        result
     });
 
     if cli.daemon {
         info!("Daemon mode — node running headless. Send SIGINT (Ctrl+C) or SIGTERM to stop.");
-        // Block forever; the swarm runs inside `node_handle`. We could
-        // wait for Ctrl+C explicitly via `tokio::signal::ctrl_c` but
-        // for a background launcher (no TTY) the process is normally
-        // killed externally, and a plain pending future achieves the
-        // same shutdown latency.
-        futures::future::pending::<()>().await;
+        // Propagate swarm failure so systemd Restart=on-failure can recover.
+        // An unexpectedly successful task exit is also a dead daemon.
+        return supervise_daemon(node_handle).await;
     } else if let Some(port) = cli.webbridge {
         // Explicit --webbridge takes precedence over the default GUI: run the
         // WebSocket bridge headless (the click-package WebView is the client).
@@ -353,9 +402,89 @@ pub async fn run() -> Result<()> {
     }
 
     node_handle.abort();
+    let _ = node_handle.await;
 
     info!("Shutdown complete");
 
+    Ok(())
+}
+
+async fn supervise_daemon(task: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+    task.await
+        .map_err(|e| anyhow::anyhow!("daemon node task failed: {e}"))??;
+    anyhow::bail!("daemon node exited unexpectedly")
+}
+
+#[cfg(feature = "gui")]
+fn transport_cli_lock_reason(cli: &Cli) -> Option<String> {
+    (cli.transport.is_some() || !cli.bootstrap.is_empty() || !cli.relay.is_empty()
+        || !cli.mailbox_peer.is_empty() || cli.obfs_key.is_some()
+        || cli.https_lab_ports || cli.https_ingress_listen.is_some()
+        || !cli.https_external_addrs.is_empty() || cli.relay_server
+        || cli.mailbox_keeper || cli.no_default_bootstrap)
+        .then(|| "Настройки соединения заданы параметрами запуска. Перезапустите приложение без этих параметров, чтобы изменить их здесь.".to_owned())
+}
+
+#[cfg(feature = "gui")]
+async fn run_owned_gui(
+    base_config: Config,
+    explicit_transport: Option<crate::network::TransportPolicy>,
+    dek_handle: me55_keyring::DekHandle,
+    locked_reason: Option<String>,
+) -> Result<()> {
+    use crate::core::{NodeCoordinator, RuntimePhase, WorkerFactory};
+    use crate::core::transport_settings::TransportControl;
+    use std::sync::Arc;
+    use std::time::Duration;
+    let directory = base_config.data_dir.clone();
+    // Retain the already acquired key for this process, including an explicitly
+    // ephemeral run. Policy replacement must never generate a different DEK.
+    let dek = Arc::new(zeroize::Zeroizing::new(dek_handle.dek));
+    let dek_source = dek_handle.source;
+    let factory: WorkerFactory = Arc::new(move |commands, events, ready| {
+        let mut config = base_config.clone();
+        let dek = dek.clone();
+        Box::pin(async move {
+            let lock = ProfileLock::acquire(&config.data_dir)?;
+            config.data_dir = lock.directory().to_path_buf();
+            let settings = TransportSettings::for_start(&config.data_dir, explicit_transport)?;
+            settings.apply_to_config(&mut config)?;
+            let identity = Identity::load_or_create(&lock)?;
+            let mut node = P2PNode::new(config, identity, **dek, dek_source, lock).await?;
+            node.set_gui_event_sender(events);
+            node.start().await?;
+            let _ = ready.send(());
+            let result = P2PNode::run_with_commands(node, commands).await;
+            if let Err(error) = &result { error!("GUI node failed: {error:#}"); }
+            result
+        })
+    });
+    let coordinator = NodeCoordinator::new(
+        &tokio::runtime::Handle::current(), factory, Arc::new(|_, _| {}),
+    );
+    let control = TransportControl::new(move || Ok(directory.clone()), coordinator.clone(), locked_reason);
+    let (event_tx, event_rx) = mpsc::channel(64);
+    let mut events = coordinator.subscribe();
+    let forwarder = tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(event) => if event_tx.send(event).await.is_err() { break; },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    tracing::warn!("GUI event bridge lagged; revision polling will resync");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    coordinator.acquire(1)?;
+    let result = crate::gui::run_with_transport(coordinator.commands.clone(), event_rx, control).await;
+    coordinator.release(1);
+    let stopped = coordinator.wait_phase(RuntimePhase::Stopped, Duration::from_secs(10)).await;
+    forwarder.abort();
+    let _ = forwarder.await;
+    result?;
+    stopped?;
+    info!("Shutdown complete");
     Ok(())
 }
 
@@ -414,6 +543,40 @@ fn parse_group_id_hex(s: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// True when this process is `ME55AGUI` and the user did not pass
+/// `--profile` / `-p`. The console binary keeps clap's "default".
+fn agui_launched_without_profile() -> bool {
+    let is_agui = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().eq_ignore_ascii_case("ME55AGUI"))
+        })
+        .unwrap_or(false);
+    is_agui && !args_set_profile(std::env::args().skip(1))
+}
+
+fn args_set_profile<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--profile" || arg == "-p" || arg.starts_with("--profile=") {
+            return true;
+        }
+        // Attached short form (`-pmain`). `-P` is the listen port.
+        if arg.len() > 2 && arg.starts_with("-p") && !arg.starts_with("-P") {
+            return true;
+        }
+    }
+    false
+}
+
 fn get_profile_dir(profile: &str) -> Result<PathBuf> {
     let base_dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -421,4 +584,34 @@ fn get_profile_dir(profile: &str) -> Result<PathBuf> {
     let profile_dir = base_dir.join(profile);
     std::fs::create_dir_all(&profile_dir)?;
     Ok(profile_dir)
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::{args_set_profile, supervise_daemon};
+
+    #[test]
+    fn missing_profile_flag_is_not_explicit() {
+        assert!(!args_set_profile(["--relay", "/ip4/127.0.0.1/tcp/4001"]));
+        assert!(!args_set_profile(std::iter::empty::<&str>()));
+        assert!(args_set_profile(["--profile", "alice"]));
+        assert!(args_set_profile(["--profile=main"]));
+        assert!(args_set_profile(["-p", "main"]));
+        assert!(args_set_profile(["-pmain"]));
+        assert!(!args_set_profile(["-P", "4001"]));
+    }
+
+    #[tokio::test]
+    async fn daemon_never_reports_success_after_swarm_stops() {
+        for cause in 0..3 {
+            let task = tokio::spawn(async move {
+                match cause {
+                    0 => Ok(()),
+                    1 => Err(anyhow::anyhow!("injected node failure")),
+                    _ => panic!("injected node panic"),
+                }
+            });
+            assert!(supervise_daemon(task).await.is_err());
+        }
+    }
 }

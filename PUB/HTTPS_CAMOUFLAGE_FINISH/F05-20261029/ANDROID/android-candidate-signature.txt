@@ -1,0 +1,17 @@
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): false
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=ME55 Throwaway, O=ME55, C=US
+Signer #1 certificate SHA-256 digest: 64cb683bc34d79f82ce59d60afbb9d01c06cafacec964e6c3478282a581b788e
+Signer #1 certificate SHA-1 digest: 4b464b53a83c0297af18ee2375ae052bafde81ee
+Signer #1 certificate MD5 digest: 061b5ac7cc75637f0c8c4a67f60686ce
+Signer #1 key algorithm: RSA
+Signer #1 key size (bits): 2048
+Signer #1 public key SHA-256 digest: 8e1edb3cafff541c2b1d11525a3bed590a05a60e5837fd0ef46fc9973e5b8dd4
+Signer #1 public key SHA-1 digest: 7b060f643801a598e9ec4a9bd04754db7c629b87
+Signer #1 public key MD5 digest: 9dcdc1f02334ce0e93de29bfba36f1cc

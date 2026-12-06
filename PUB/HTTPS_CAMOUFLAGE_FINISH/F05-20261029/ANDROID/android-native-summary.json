@@ -1,0 +1,21 @@
+{
+  "status": "LOCAL_VERIFIED + NATIVE_PARTIAL",
+  "device_kind": "emulator",
+  "android": "14/API34",
+  "abi_executed": "x86_64",
+  "apk_sha256": "b830f00a90025aa3a42f1c481735ed7f00e17055381155fb02315412a30a1a71",
+  "signature_continuity": true,
+  "identity_preserved": true,
+  "selected_policy": "https_only",
+  "effective_policy": "https_only",
+  "actual_route": "degraded endpoint_missing",
+  "budget_release_after_onStop_seconds": 600.01,
+  "normal_resume": "PASS same process, new worker",
+  "explicit_finish_fresh_activity": "FAIL EXIT_SELF0; F05-ANDROID-LIFECYCLE-01",
+  "configuration_recreation": "NOT_RUN",
+  "native_onTimeout_injection": "NOT_RUN; host tests PASS11",
+  "native_baseline_comparison": "NOT_RUN",
+  "positive_public_wss": "NOT_RUN pending ingress",
+  "raw_device_evidence": "PRIVATE_LOCAL; excluded from PUB",
+  "post_build_ui_fix": "not in this APK; final rebuild required"
+}

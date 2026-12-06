@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 use ME55_messenger::crypto::keyring::DekSource;
-use ME55_messenger::{Config, Identity, NodeCommand, P2PNode};
+use ME55_messenger::{Config, Identity, NodeCommand, P2PNode, ProfileLock};
 
 /// A running node plus the handle the test drives it with. The `TempDir`
 /// is held so its directory (the SQLite store) outlives the node.
@@ -41,12 +41,276 @@ struct TestNode {
     peer_id: PeerId,
     cmd_tx: mpsc::Sender<NodeCommand>,
     _dir: tempfile::TempDir,
+    config: Config,
+    identity: Identity,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestNode {
+    async fn rotate_and_restart(&mut self) {
+        self.stop().await;
+        {
+            let profile = ProfileLock::acquire(&self.config.data_dir).unwrap();
+            // Tests hold the same identity that was handed to the stopped node.
+            self.identity.save(&profile).unwrap();
+            for _ in 0..3 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64;
+                self.identity.rotate_and_save_at(&profile, now).unwrap();
+            }
+            self.identity = Identity::load_or_create(&profile).unwrap();
+        }
+        self.restart().await;
+    }
+    async fn stop(&mut self) {
+        let previous = std::mem::replace(&mut self.task, tokio::spawn(async {}));
+        previous.abort();
+        let _ = previous.await;
+    }
+
+    async fn restart(&mut self) {
+        self.stop().await;
+        let profile_lock = ProfileLock::acquire(&self.config.data_dir).unwrap();
+        let mut node = P2PNode::new(
+            self.config.clone(),
+            self.identity.clone(),
+            [0; 32],
+            DekSource::Ephemeral,
+            profile_lock,
+        )
+        .await
+        .unwrap();
+        node.start().await.unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        self.cmd_tx = tx;
+        self.task = tokio::spawn(async move {
+            let _ = node.run_with_commands(rx).await;
+        });
+    }
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn test_db(node: &TestNode) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(node._dir.path().join("messages.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    db
+}
+
+async fn await_outbox_count(node: &TestNode, expected: i64) {
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let count: i64 = test_db(node)
+                .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))
+                .unwrap();
+            if count == expected {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("outbox did not reach expected count");
+}
+
+#[tokio::test]
+async fn gui_send_reply_follows_commit_and_surfaces_storage_failure() {
+    let mut alice = spawn_node("gui-commit").await;
+    let peer = Identity::generate().peer_id();
+    test_db(&alice).execute_batch(
+        "CREATE TRIGGER reject_gui_send BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected GUI write failure'); END;"
+    ).unwrap();
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::SendStored(peer, "keep the draft".into(), tx))
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_secs(5), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        test_db(&alice)
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    test_db(&alice)
+        .execute_batch("DROP TRIGGER reject_gui_send")
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::SendStored(
+            peer,
+            "saved before reply".into(),
+            tx,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        test_db(&alice)
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        test_db(&alice)
+            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::QueryMessagePage(peer, None, tx))
+        .await
+        .unwrap();
+    let page = rx.await.unwrap().unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(page[0].id > 0);
+    assert_eq!(page[0].content, "saved before reply");
+    let history_id = page[0].id;
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::QueryDeliveryStatus(history_id, tx))
+        .await
+        .unwrap();
+    let delivery = rx.await.unwrap().unwrap().unwrap();
+    assert_eq!(delivery.history_id, Some(history_id));
+    assert_ne!(
+        delivery.state,
+        ME55_messenger::storage::DeliveryState::Acknowledged
+    );
+    alice.restart().await;
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::QueryDeliveryStatus(history_id, tx))
+        .await
+        .unwrap();
+    let restored = rx.await.unwrap().unwrap().unwrap();
+    assert_eq!(restored.outbox_id, delivery.outbox_id);
+    assert_eq!(restored.expires_at, delivery.expires_at);
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::QueryStatus(tx))
+        .await
+        .unwrap();
+    assert_eq!(rx.await.unwrap().connected_peers, 0);
+}
+
+#[tokio::test]
+async fn gui_group_membership_reply_follows_commit_and_surfaces_storage_failure() {
+    let alice = spawn_node("gui-group-commit").await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate("local commit".into(), vec![]))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    let newcomer = Identity::generate().peer_id();
+    test_db(&alice).execute_batch("CREATE TRIGGER reject_group_change BEFORE UPDATE ON groups BEGIN SELECT RAISE(ABORT, 'injected membership write failure'); END;").unwrap();
+    let (reply, response) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupMembershipStored {
+            group_id: group,
+            peer_id: newcomer,
+            adding: true,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        test_db(&alice)
+            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        test_db(&alice)
+            .query_row("SELECT epoch FROM groups", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    test_db(&alice)
+        .execute_batch("DROP TRIGGER reject_group_change")
+        .unwrap();
+    let (reply, response) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupMembershipStored {
+            group_id: group,
+            peer_id: newcomer,
+            adding: true,
+            reply,
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        test_db(&alice)
+            .query_row("SELECT epoch FROM groups", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        test_db(&alice)
+            .query_row(
+                "SELECT COUNT(*) FROM group_members WHERE peer_id = ?1",
+                [newcomer.to_bytes()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        test_db(&alice)
+            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1,
+        "local success must not claim offline recipient commit"
+    );
 }
 
 /// Build an isolated node on an ephemeral localhost TCP port, spawn its
 /// event loop, and return a handle. No mDNS, no bootstrap, no relay — the
 /// nodes only meet via an explicit `Connect`.
 async fn spawn_node(profile: &str) -> TestNode {
+    if std::env::var_os("ME55_TEST_TRACE").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("ME55_messenger=debug")
+            .with_test_writer()
+            .try_init();
+    }
     let dir = tempfile::tempdir().expect("tempdir");
 
     let mut config = Config::with_profile(profile)
@@ -64,13 +328,20 @@ async fn spawn_node(profile: &str) -> TestNode {
     // Throwaway in-test DEK. `Ephemeral` skips the at-rest fingerprint
     // gate and never touches the OS keyring.
     let dek = [0u8; 32];
-    let mut node = P2PNode::new(config, identity, dek, DekSource::Ephemeral)
-        .await
-        .expect("node::new");
+    let profile_lock = ProfileLock::acquire(&config.data_dir).unwrap();
+    let mut node = P2PNode::new(
+        config.clone(),
+        identity.clone(),
+        dek,
+        DekSource::Ephemeral,
+        profile_lock,
+    )
+    .await
+    .expect("node::new");
     node.start().await.expect("node::start");
 
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         // The loop owns the node for the rest of the test; it ends when
         // every `cmd_tx` clone is dropped (channel closed).
         let _ = node.run_with_commands(cmd_rx).await;
@@ -80,6 +351,9 @@ async fn spawn_node(profile: &str) -> TestNode {
         peer_id,
         cmd_tx,
         _dir: dir,
+        config,
+        identity,
+        task,
     }
 }
 
@@ -151,6 +425,613 @@ async fn connect(dialer: &TestNode, target: &TestNode) {
     wait_connected(dialer, target.peer_id).await;
 }
 
+async fn first_group(node: &TestNode) -> ME55_messenger::protocol::GroupId {
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let (tx, rx) = oneshot::channel();
+            node.cmd_tx
+                .send(NodeCommand::QueryGroups(tx))
+                .await
+                .unwrap();
+            if let Some(group) = rx.await.unwrap().into_iter().next() {
+                return hex::decode(group.group_id).unwrap().try_into().unwrap();
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("group was not installed")
+}
+
+async fn group_texts(node: &TestNode, group: ME55_messenger::protocol::GroupId) -> Vec<String> {
+    let (tx, rx) = oneshot::channel();
+    node.cmd_tx
+        .send(NodeCommand::QueryGroupMessages(group, tx))
+        .await
+        .unwrap();
+    rx.await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.content)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn group_recovery_bypasses_deferred_bootstrap_and_resumes_after_both_restart() {
+    let mut alice = spawn_node("recovery-founder").await;
+    let mut bob = spawn_node("recovery-recipient").await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "Пропущенное приглашение".into(),
+            vec![bob.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    // Fault fixture: the founder has authorized Bob, but Bob never gets its
+    // creation event. The subsequent SKD owns the sole X3DH hello.
+    test_db(&alice)
+        .execute(
+            "DELETE FROM outbox WHERE id=(SELECT MIN(id) FROM outbox)",
+            [],
+        )
+        .unwrap();
+    test_db(&bob).execute_batch("CREATE TRIGGER hold_roster BEFORE INSERT ON groups BEGIN SELECT RAISE(ABORT,'hold recovery roster'); END;").unwrap();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(
+            group,
+            "after missing invitation".into(),
+        ))
+        .await
+        .unwrap();
+    connect(&alice, &bob).await;
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let buffered: i64 = test_db(&bob)
+                .query_row("SELECT COUNT(*) FROM group_dependencies", [], |r| r.get(0))
+                .unwrap();
+            let waiting: bool = test_db(&alice)
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dm_deliveries WHERE state='waiting_dependency')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if buffered > 0 && waiting {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("dependency was not durably deferred");
+    assert!(group_texts(&bob, group).await.is_empty());
+    alice.stop().await;
+    bob.stop().await;
+    let wire_before: Vec<(i64, Vec<u8>)> = test_db(&alice)
+        .prepare("SELECT id,ciphertext FROM outbox WHERE is_wire_bytes=1 ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(!wire_before.is_empty());
+    test_db(&bob)
+        .execute_batch("DROP TRIGGER hold_roster")
+        .unwrap();
+    bob.restart().await;
+    alice.restart().await;
+    let wire_after: Vec<(i64, Vec<u8>)> = test_db(&alice)
+        .prepare("SELECT id,ciphertext FROM outbox WHERE is_wire_bytes=1 ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(wire_before, wire_after);
+    connect(&alice, &bob).await;
+    await_group_text(&bob, group, "after missing invitation").await;
+    await_outbox_count(&alice, 0).await;
+    assert_eq!(group_texts(&bob, group).await, ["after missing invitation"]);
+    assert_eq!(
+        test_db(&bob)
+            .query_row(
+                "SELECT COUNT(*) FROM group_dependencies WHERE terminal IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn group_recovery_follows_signed_founder_hint_without_installing_foreign_snapshot() {
+    let alice = spawn_node("recovery-route-founder").await;
+    let bob = spawn_node("recovery-route-member").await;
+    let carol = spawn_node("recovery-route-recipient").await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "Маршрут основателя".into(),
+            vec![bob.peer_id, carol.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    // Identify Carol's one queued invitation through the existing group
+    // fanout; peer IDs in outbox are HMAC tags, not plaintext.
+    let store = ME55_messenger::storage::MessageStore::open(alice._dir.path(), [0; 32]).unwrap();
+    let invitation = store.outbox_get_for(&carol.peer_id.to_bytes()).unwrap()[0].0;
+    drop(store);
+    test_db(&alice)
+        .execute("DELETE FROM outbox WHERE id=?1", [invitation])
+        .unwrap();
+    connect(&alice, &bob).await;
+    first_group(&bob).await;
+    connect(&carol, &alice).await;
+    connect(&bob, &carol).await;
+    bob.cmd_tx
+        .send(NodeCommand::GroupSend(group, "recover via founder".into()))
+        .await
+        .unwrap();
+    await_group_text(&carol, group, "recover via founder").await;
+    assert_eq!(first_group(&carol).await, group);
+    let founder: Vec<u8> = test_db(&carol)
+        .query_row(
+            "SELECT founder_pid FROM groups WHERE group_id=?1",
+            [&group[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(founder, alice.peer_id.to_bytes());
+    assert_eq!(group_texts(&carol, group).await, ["recover via founder"]);
+    await_outbox_count(&bob, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn group_recovery_converges_epoch_two_before_one_with_fresh_key_distribution() {
+    let alice = spawn_node("recovery-gap-founder").await;
+    let mut bob = spawn_node("recovery-gap-recipient").await;
+    let carol = spawn_node("recovery-gap-rejoin").await;
+    connect(&alice, &bob).await;
+    connect(&alice, &carol).await;
+    connect(&bob, &carol).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "Две эпохи".into(),
+            vec![bob.peer_id, carol.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(group, "before epoch gap".into()))
+        .await
+        .unwrap();
+    await_group_text(&bob, group, "before epoch gap").await;
+    await_group_text(&carol, group, "before epoch gap").await;
+    await_outbox_count(&alice, 0).await;
+    bob.stop().await;
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupMembershipStored {
+            group_id: group,
+            peer_id: carol.peer_id,
+            adding: false,
+            reply: tx,
+        })
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    let store = ME55_messenger::storage::MessageStore::open(alice._dir.path(), [0; 32]).unwrap();
+    let bob_jobs = store.outbox_get_for(&bob.peer_id.to_bytes()).unwrap();
+    drop(store);
+    let db = test_db(&alice);
+    let mut lost = 0;
+    for (id, _, _) in bob_jobs {
+        let skd: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_key_jobs WHERE outbox_id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if !skd {
+            db.execute("DELETE FROM outbox WHERE id=?1", [id]).unwrap();
+            lost += 1;
+        }
+    }
+    assert_eq!(
+        lost, 1,
+        "fixture must omit only epoch-1 delta, preserving its original SKD"
+    );
+    let (tx, rx) = oneshot::channel();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupMembershipStored {
+            group_id: group,
+            peer_id: carol.peer_id,
+            adding: true,
+            reply: tx,
+        })
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(group, "after epoch gap".into()))
+        .await
+        .unwrap();
+    bob.restart().await;
+    connect(&alice, &bob).await;
+    connect(&carol, &bob).await;
+    await_group_text(&bob, group, "after epoch gap").await;
+    assert_eq!(
+        test_db(&bob)
+            .query_row(
+                "SELECT epoch FROM groups WHERE group_id=?1",
+                [&group[..]],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        test_db(&bob)
+            .query_row(
+                "SELECT COUNT(*) FROM group_members WHERE group_id=?1",
+                [&group[..]],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        group_texts(&bob, group).await,
+        ["before epoch gap", "after epoch gap"]
+    );
+    await_outbox_count(&alice, 0).await;
+}
+
+async fn await_group_text(node: &TestNode, group: ME55_messenger::protocol::GroupId, text: &str) {
+    timeout(Duration::from_secs(40), async {
+        loop {
+            if group_texts(node, group)
+                .await
+                .iter()
+                .any(|body| body == text)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("group text was not committed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cold_member_joins_existing_group_with_signed_snapshot_without_history_leak() {
+    let alice = spawn_node("snapshot-founder").await;
+    let bob = spawn_node("snapshot-existing-b").await;
+    let carol = spawn_node("snapshot-new-c").await;
+    connect(&alice, &bob).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "existing crew".into(),
+            vec![bob.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(group, "before Carol joined".into()))
+        .await
+        .unwrap();
+    await_group_text(&bob, group, "before Carol joined").await;
+    await_outbox_count(&alice, 0).await;
+    connect(&alice, &carol).await;
+    connect(&bob, &carol).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupAdd(group, carol.peer_id))
+        .await
+        .unwrap();
+    assert_eq!(first_group(&carol).await, group);
+    let (tx, rx) = oneshot::channel();
+    carol
+        .cmd_tx
+        .send(NodeCommand::QueryGroups(tx))
+        .await
+        .unwrap();
+    let row = rx.await.unwrap().pop().unwrap();
+    assert_eq!(row.name, "existing crew");
+    assert_eq!(row.founder, alice.peer_id.to_string());
+    assert_eq!(row.member_count, 3);
+    assert_eq!(row.epoch, 1);
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(group, "after Carol joined".into()))
+        .await
+        .unwrap();
+    await_group_text(&carol, group, "after Carol joined").await;
+    carol
+        .cmd_tx
+        .send(NodeCommand::GroupSend(group, "new member reply".into()))
+        .await
+        .unwrap();
+    await_group_text(&alice, group, "new member reply").await;
+    await_group_text(&bob, group, "new member reply").await;
+    await_outbox_count(&alice, 0).await;
+    await_outbox_count(&carol, 0).await;
+    assert_eq!(
+        group_texts(&carol, group).await,
+        ["after Carol joined", "new member reply"]
+    );
+    assert_eq!(
+        test_db(&carol)
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn offline_onboarding_snapshot_survives_founder_and_recipient_restart() {
+    let mut alice = spawn_node("snapshot-offline-founder").await;
+    let bob = spawn_node("snapshot-offline-existing").await;
+    let mut carol = spawn_node("snapshot-offline-new").await;
+    connect(&alice, &bob).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "durable invitation".into(),
+            vec![bob.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(group, "old private history".into()))
+        .await
+        .unwrap();
+    await_group_text(&bob, group, "old private history").await;
+    await_outbox_count(&alice, 0).await;
+    carol.stop().await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupAdd(group, carol.peer_id))
+        .await
+        .unwrap();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(
+            group,
+            "queued for new member".into(),
+        ))
+        .await
+        .unwrap();
+    await_group_text(&bob, group, "queued for new member").await;
+    assert!(
+        test_db(&alice)
+            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            > 0
+    );
+    alice.restart().await;
+    carol.restart().await;
+    connect(&alice, &bob).await;
+    connect(&alice, &carol).await;
+    connect(&bob, &carol).await;
+    await_group_text(&carol, group, "queued for new member").await;
+    carol
+        .cmd_tx
+        .send(NodeCommand::GroupSend(
+            group,
+            "reply after offline onboarding".into(),
+        ))
+        .await
+        .unwrap();
+    await_group_text(&alice, group, "reply after offline onboarding").await;
+    await_group_text(&bob, group, "reply after offline onboarding").await;
+    await_outbox_count(&alice, 0).await;
+    await_outbox_count(&carol, 0).await;
+    assert_eq!(group_texts(&carol, group).await.len(), 2);
+    assert!(!group_texts(&carol, group)
+        .await
+        .iter()
+        .any(|text| text == "old private history"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn three_cold_nodes_exchange_group_messages_without_warmup_dm() {
+    let alice = spawn_node("cold-founder").await;
+    let bob = spawn_node("cold-member-b").await;
+    let carol = spawn_node("cold-member-c").await;
+    connect(&alice, &bob).await;
+    connect(&alice, &carol).await;
+    connect(&bob, &carol).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "cold crew".into(),
+            vec![bob.peer_id, carol.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(
+            group,
+            "cold first group message".into(),
+        ))
+        .await
+        .unwrap();
+    await_group_text(&bob, group, "cold first group message").await;
+    await_group_text(&carol, group, "cold first group message").await;
+    bob.cmd_tx
+        .send(NodeCommand::GroupSend(group, "cold group reply".into()))
+        .await
+        .unwrap();
+    await_group_text(&alice, group, "cold group reply").await;
+    await_group_text(&carol, group, "cold group reply").await;
+    await_outbox_count(&alice, 0).await;
+    await_outbox_count(&bob, 0).await;
+    for node in [&alice, &bob, &carol] {
+        assert_eq!(group_texts(node, group).await.len(), 2);
+        assert_eq!(
+            test_db(node)
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "control content leaked into personal history"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn group_fault_offline_member_and_restarts_preserve_wire_and_single_history() {
+    let mut alice = spawn_node("group-fault-founder").await;
+    let mut bob = spawn_node("group-fault-b").await;
+    let mut carol = spawn_node("group-fault-offline").await;
+    carol.stop().await;
+    connect(&alice, &bob).await;
+    test_db(&bob).execute_batch("CREATE TRIGGER fail_group_history BEFORE INSERT ON group_messages BEGIN SELECT RAISE(ABORT, 'injected group receive failure'); END;").unwrap();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "durable crew".into(),
+            vec![bob.peer_id, carol.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&alice).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(
+            group,
+            "one durable group text".into(),
+        ))
+        .await
+        .unwrap();
+    first_group(&bob).await;
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let count: i64 = test_db(&alice)
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE kind = 2 AND is_wire_bytes = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if count > 0 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let rejected: bool = test_db(&alice).query_row(
+                "SELECT EXISTS(SELECT 1 FROM dm_deliveries d JOIN outbox o ON o.id = d.outbox_id WHERE o.kind = 2 AND d.error_code = 'recipient_rejected')", [], |r| r.get(0),
+            ).unwrap();
+            if rejected { break; }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("receiver failure did not retain the group send");
+    assert!(group_texts(&bob, group).await.is_empty());
+    let before: Vec<(i64, Vec<u8>)> = test_db(&alice)
+        .prepare("SELECT id, ciphertext FROM outbox WHERE is_wire_bytes = 1 ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    alice.restart().await;
+    let after: Vec<(i64, Vec<u8>)> = test_db(&alice)
+        .prepare("SELECT id, ciphertext FROM outbox WHERE is_wire_bytes = 1 ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(before, after, "restart replaced immutable queued wire");
+    test_db(&bob)
+        .execute_batch("DROP TRIGGER fail_group_history;")
+        .unwrap();
+    bob.restart().await;
+    carol.restart().await;
+    connect(&alice, &bob).await;
+    connect(&alice, &carol).await;
+    await_group_text(&bob, group, "one durable group text").await;
+    await_group_text(&carol, group, "one durable group text").await;
+    await_outbox_count(&alice, 0).await;
+    assert_eq!(group_texts(&bob, group).await, ["one durable group text"]);
+    assert_eq!(group_texts(&carol, group).await, ["one durable group text"]);
+    assert_eq!(group_texts(&alice, group).await, ["one durable group text"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_lost_ack_retries_after_both_nodes_restart_without_duplicate() {
+    let mut alice = spawn_node("group-ack-founder").await;
+    let mut bob = spawn_node("group-ack-member").await;
+    connect(&alice, &bob).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupCreate(
+            "ack crew".into(),
+            vec![bob.peer_id],
+        ))
+        .await
+        .unwrap();
+    let group = first_group(&bob).await;
+    await_outbox_count(&alice, 0).await;
+    test_db(&alice).execute_batch("CREATE TRIGGER retain_group_ack BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT, 'injected ACK persistence failure'); END;").unwrap();
+    alice
+        .cmd_tx
+        .send(NodeCommand::GroupSend(group, "one group display".into()))
+        .await
+        .unwrap();
+    await_group_text(&bob, group, "one group display").await;
+    await_outbox_count(&alice, 2).await;
+    let wires: Vec<(i64, Vec<u8>)> = test_db(&alice)
+        .prepare("SELECT id, ciphertext FROM outbox ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    alice.restart().await;
+    bob.restart().await;
+    let restored: Vec<(i64, Vec<u8>)> = test_db(&alice)
+        .prepare("SELECT id, ciphertext FROM outbox ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(wires, restored);
+    test_db(&alice)
+        .execute_batch("DROP TRIGGER retain_group_ack;")
+        .unwrap();
+    connect(&alice, &bob).await;
+    await_outbox_count(&alice, 0).await;
+    assert_eq!(group_texts(&alice, group).await, ["one group display"]);
+    assert_eq!(group_texts(&bob, group).await, ["one group display"]);
+}
+
 /// Fetch the plaintext DM history `reader` holds with `other`.
 async fn messages_with(reader: &TestNode, other: PeerId) -> Vec<String> {
     let (tx, rx) = oneshot::channel();
@@ -188,6 +1069,456 @@ async fn await_dm(reader: &TestNode, other: PeerId, needle: &str) {
         needle,
         other
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn session_repair_after_blob_loss_keeps_old_wire_uncertain_and_resumes_both_roles() {
+    for lose_lower in [false, true] {
+        let mut a = spawn_node("repair-a").await;
+        let mut b = spawn_node("repair-b").await;
+        connect(&a, &b).await;
+        a.cmd_tx
+            .send(NodeCommand::Send(b.peer_id, "before loss".into()))
+            .await
+            .unwrap();
+        await_dm(&b, a.peer_id, "before loss").await;
+        b.cmd_tx
+            .send(NodeCommand::Send(a.peer_id, "before loss reply".into()))
+            .await
+            .unwrap();
+        await_dm(&a, b.peer_id, "before loss reply").await;
+        await_outbox_count(&a, 0).await;
+        await_outbox_count(&b, 0).await;
+        let a_lower = a.peer_id.to_bytes() < b.peer_id.to_bytes();
+        let (lost, healthy) = if a_lower == lose_lower {
+            (&mut a, &mut b)
+        } else {
+            (&mut b, &mut a)
+        };
+        lost.stop().await;
+        healthy.restart().await;
+        healthy
+            .cmd_tx
+            .send(NodeCommand::Send(
+                lost.peer_id,
+                "old prepared uncertain".into(),
+            ))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if test_db(healthy)
+                    .query_row(
+                        "SELECT COUNT(*) FROM outbox WHERE is_wire_bytes=1",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                    == 1
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let before: (i64, Vec<u8>, i64, i64) = test_db(healthy)
+            .query_row("SELECT id,ciphertext,created_at,ttl FROM outbox", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        test_db(lost)
+            .execute("DELETE FROM ratchet_sessions", [])
+            .unwrap();
+        lost.restart().await;
+        connect(lost, healthy).await;
+        lost.cmd_tx
+            .send(NodeCommand::Send(
+                healthy.peer_id,
+                "after loss repaired".into(),
+            ))
+            .await
+            .unwrap();
+        await_dm(healthy, lost.peer_id, "after loss repaired").await;
+        healthy
+            .cmd_tx
+            .send(NodeCommand::Send(
+                lost.peer_id,
+                "after repair response".into(),
+            ))
+            .await
+            .unwrap();
+        await_dm(lost, healthy.peer_id, "after repair response").await;
+        let after:(Vec<u8>,i64,i64,String)=test_db(healthy).query_row("SELECT o.ciphertext,o.created_at,o.ttl,d.error_code FROM outbox o JOIN dm_deliveries d ON d.outbox_id=o.id WHERE o.id=?1",[before.0],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(after.0, before.1);
+        assert_eq!(after.1, before.2);
+        assert_eq!(after.2, before.3);
+        assert_eq!(after.3, "session_replaced_requires_resend");
+        assert!(!messages_with(lost, healthy.peer_id)
+            .await
+            .iter()
+            .any(|m| m == "old prepared uncertain"));
+        assert_eq!(
+            test_db(lost)
+                .query_row("SELECT COUNT(*) FROM session_repair_pending", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            test_db(healthy)
+                .query_row("SELECT COUNT(*) FROM session_repair_pending", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_first_messages_arrive_after_connect_without_another_send() {
+    let alice = spawn_node("e2e_queued_alice").await;
+    let bob = spawn_node("e2e_queued_bob").await;
+
+    for text in ["queued first", "queued second"] {
+        alice
+            .cmd_tx
+            .send(NodeCommand::Send(bob.peer_id, text.into()))
+            .await
+            .unwrap();
+    }
+    // The query is a command-channel barrier: both sends ran while disconnected.
+    assert_eq!(
+        messages_with(&alice, bob.peer_id).await,
+        ["queued first", "queued second"]
+    );
+    connect(&alice, &bob).await;
+    await_dm(&bob, alice.peer_id, "queued first").await;
+    await_dm(&bob, alice.peer_id, "queued second").await;
+    assert_eq!(
+        messages_with(&alice, bob.peer_id).await.len(),
+        2,
+        "drain duplicated local history"
+    );
+    assert_eq!(
+        messages_with(&bob, alice.peer_id).await.len(),
+        2,
+        "duplicate receive"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_first_message_survives_sender_restart() {
+    let mut alice = spawn_node("e2e_restart_alice").await;
+    let bob = spawn_node("e2e_restart_bob").await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::Send(bob.peer_id, "survives restart".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        messages_with(&alice, bob.peer_id).await,
+        ["survives restart"]
+    );
+    alice.restart().await;
+    connect(&alice, &bob).await;
+    await_dm(&bob, alice.peer_id, "survives restart").await;
+    assert_eq!(messages_with(&alice, bob.peer_id).await.len(), 1);
+    await_outbox_count(&alice, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_first_without_otpk_survives_both_prekey_rings_rotating_and_restarting() {
+    let mut alice = spawn_node("p07_delayed_alice").await;
+    let mut bob = spawn_node("p07_delayed_bob").await;
+    // Empty pool is an explicit valid response, including a signed PQ leg.
+    test_db(&bob).execute("DELETE FROM my_otpks", []).unwrap();
+    connect(&alice, &bob).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::FetchPrekey(bob.peer_id))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let count: i64 = test_db(&alice)
+                .query_row("SELECT count(*) FROM prekey_bundle_cache", [], |r| r.get(0))
+                .unwrap();
+            if count == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    bob.stop().await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::Send(
+            bob.peer_id,
+            "first after prekey rotation".into(),
+        ))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let count: i64 = test_db(&alice)
+                .query_row(
+                    "SELECT count(*) FROM outbox WHERE is_wire_bytes=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if count == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let original: (Vec<u8>, i64, i64) = test_db(&alice)
+        .query_row("SELECT ciphertext,created_at,ttl FROM outbox", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    alice.rotate_and_restart().await;
+    bob.rotate_and_restart().await;
+    let after: (Vec<u8>, i64, i64) = test_db(&alice)
+        .query_row("SELECT ciphertext,created_at,ttl FROM outbox", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(
+        after, original,
+        "rotation or restart changed prepared bytes/TTL"
+    );
+    connect(&alice, &bob).await;
+    await_dm(&bob, alice.peer_id, "first after prekey rotation").await;
+    await_outbox_count(&alice, 0).await;
+    bob.cmd_tx
+        .send(NodeCommand::Send(
+            alice.peer_id,
+            "retained prekey reply".into(),
+        ))
+        .await
+        .unwrap();
+    await_dm(&alice, bob.peer_id, "retained prekey reply").await;
+    assert_eq!(messages_with(&bob, alice.peer_id).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mandatory_cutover_upgrades_known_classical_over_tcp_without_rewriting_old_wire() {
+    use ME55_messenger::{
+        crypto::ratchet::{EstablishmentSuite as Suite, RatchetState},
+        network::PrekeyResponse,
+        storage::MessageStore,
+    };
+    for coordinator in [false, true] {
+        let mut alice = spawn_node("p08_cutover_alice").await;
+        let mut bob = spawn_node("p08_cutover_bob").await;
+        if (alice.peer_id.to_bytes() < bob.peer_id.to_bytes()) != coordinator {
+            std::mem::swap(&mut alice, &mut bob);
+        }
+        alice.config.pq_mandatory = false;
+        bob.config.pq_mandatory = false;
+        alice.restart().await;
+        bob.restart().await;
+        let mut classic = PrekeyResponse {
+            prekey: None,
+            x25519_public: *bob.identity.x25519_public().as_bytes(),
+            signature: bob.identity.x25519_signature().to_bytes(),
+            otpk: None,
+            pq_prekey: None,
+            suites: ME55_messenger::core::identity::SUITE_CLASSICAL,
+            capability_sig: None,
+        };
+        bob.identity.attest_prekey_bundle(&mut classic).unwrap();
+        MessageStore::open(alice._dir.path(), [0; 32])
+            .unwrap()
+            .save_verified_prekey_bundle(&bob.peer_id.to_bytes(), &classic)
+            .unwrap();
+        test_db(&alice).execute_batch("CREATE TRIGGER retain_old BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT,'lost ACK persistence');END;").unwrap();
+        connect(&alice, &bob).await;
+        alice
+            .cmd_tx
+            .send(NodeCommand::Send(
+                bob.peer_id,
+                "classical before cutover".into(),
+            ))
+            .await
+            .unwrap();
+        await_dm(&bob, alice.peer_id, "classical before cutover").await;
+        await_outbox_count(&alice, 1).await;
+        let original: (Vec<u8>, i64, i64) = test_db(&alice)
+            .query_row("SELECT ciphertext,created_at,ttl FROM outbox", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        for (node, peer) in [(&alice, bob.peer_id), (&bob, alice.peer_id)] {
+            let bytes = MessageStore::open(node._dir.path(), [0; 32])
+                .unwrap()
+                .load_session(&peer.to_bytes())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                RatchetState::from_json(std::str::from_utf8(&bytes).unwrap())
+                    .unwrap()
+                    .establishment_suite(),
+                Suite::ClassicalX25519
+            );
+        }
+        alice.stop().await;
+        bob.stop().await;
+        test_db(&alice)
+            .execute_batch("DROP TRIGGER retain_old")
+            .unwrap();
+        alice.config.pq_mandatory = true;
+        alice.restart().await;
+        bob.restart().await;
+        alice
+            .cmd_tx
+            .send(NodeCommand::Send(
+                bob.peer_id,
+                "hybrid after policy cutover".into(),
+            ))
+            .await
+            .unwrap();
+        connect(&alice, &bob).await;
+        await_dm(&bob, alice.peer_id, "hybrid after policy cutover").await;
+        await_outbox_count(&alice, 1).await;
+        let remaining: (Vec<u8>, i64, i64) = test_db(&alice)
+            .query_row("SELECT ciphertext,created_at,ttl FROM outbox", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(remaining, original);
+        let status: String = test_db(&alice)
+            .query_row(
+                "SELECT error_code FROM dm_deliveries WHERE outbox_id IN (SELECT id FROM outbox)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(status.ends_with("requires_resend"));
+        for (node, peer) in [(&alice, bob.peer_id), (&bob, alice.peer_id)] {
+            let bytes = MessageStore::open(node._dir.path(), [0; 32])
+                .unwrap()
+                .load_session(&peer.to_bytes())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                RatchetState::from_json(std::str::from_utf8(&bytes).unwrap())
+                    .unwrap()
+                    .establishment_suite(),
+                Suite::HybridX25519MlKem768
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn committed_message_retries_after_both_nodes_restart_without_duplicate() {
+    let mut alice = spawn_node("e2e_ack_alice").await;
+    let mut bob = spawn_node("e2e_ack_bob").await;
+    // Simulate sender failure to durably record the ACK. No production hook:
+    // SQLite itself rejects deletion, so the real retry/response path runs.
+    test_db(&alice).execute_batch("CREATE TRIGGER retain_until_restart BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT, 'injected ACK persistence failure'); END;").unwrap();
+    connect(&alice, &bob).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::Send(bob.peer_id, "one durable message".into()))
+        .await
+        .unwrap();
+    await_dm(&bob, alice.peer_id, "one durable message").await;
+    await_outbox_count(&alice, 1).await;
+    let original_wire: Vec<u8> = test_db(&alice)
+        .query_row(
+            "SELECT ciphertext FROM outbox WHERE is_wire_bytes = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let receipts: i64 = test_db(&bob)
+        .query_row("SELECT COUNT(*) FROM dm_receipts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(receipts, 1);
+    bob.rotate_and_restart().await;
+    alice.rotate_and_restart().await;
+    let persisted_wire: Vec<u8> = test_db(&alice)
+        .query_row(
+            "SELECT ciphertext FROM outbox WHERE is_wire_bytes = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        original_wire, persisted_wire,
+        "restart re-encrypted the message"
+    );
+    test_db(&alice)
+        .execute_batch("DROP TRIGGER retain_until_restart;")
+        .unwrap();
+    connect(&alice, &bob).await;
+    await_outbox_count(&alice, 0).await;
+    assert_eq!(
+        messages_with(&bob, alice.peer_id).await,
+        ["one durable message"]
+    );
+    assert_eq!(
+        messages_with(&alice, bob.peer_id).await,
+        ["one durable message"]
+    );
+    bob.cmd_tx
+        .send(NodeCommand::Send(
+            alice.peer_id,
+            "reply after recovery".into(),
+        ))
+        .await
+        .unwrap();
+    await_dm(&alice, bob.peer_id, "reply after recovery").await;
+    await_outbox_count(&bob, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_write_failure_keeps_send_pending_until_storage_recovers() {
+    let alice = spawn_node("e2e_failure_alice").await;
+    let bob = spawn_node("e2e_failure_bob").await;
+    // The receiver must finish its transaction before it can ACK. SQLite
+    // rejects history writes across a complete retry interval.
+    connect(&alice, &bob).await;
+    alice
+        .cmd_tx
+        .send(NodeCommand::Send(bob.peer_id, "bootstrap".into()))
+        .await
+        .unwrap();
+    await_dm(&bob, alice.peer_id, "bootstrap").await;
+    await_outbox_count(&alice, 0).await;
+    test_db(&bob).execute_batch("CREATE TRIGGER fail_history BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'injected receive failure'); END;").unwrap();
+    alice
+        .cmd_tx
+        .send(NodeCommand::Send(
+            bob.peer_id,
+            "retry after disk failure".into(),
+        ))
+        .await
+        .unwrap();
+    // A full retry period must not retire the row or advance the receiver.
+    sleep(Duration::from_secs(6)).await;
+    await_outbox_count(&alice, 1).await;
+    assert_eq!(messages_with(&bob, alice.peer_id).await, ["bootstrap"]);
+    let receipts: i64 = test_db(&bob)
+        .query_row("SELECT COUNT(*) FROM dm_receipts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(receipts, 1);
+    test_db(&bob)
+        .execute_batch("DROP TRIGGER fail_history;")
+        .unwrap();
+    await_dm(&bob, alice.peer_id, "retry after disk failure").await;
+    await_outbox_count(&alice, 0).await;
+    assert_eq!(messages_with(&bob, alice.peer_id).await.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -245,7 +1576,10 @@ async fn dm_bidirectional_and_second_message() {
 
     // Both of Alice's messages must coexist in Bob's history with her.
     let bob_view = messages_with(&bob, alice.peer_id).await;
-    assert!(bob_view.iter().any(|c| c == "ping"), "missing bootstrap msg");
+    assert!(
+        bob_view.iter().any(|c| c == "ping"),
+        "missing bootstrap msg"
+    );
     assert!(bob_view.iter().any(|c| c == "ping2"), "missing 2nd msg");
 }
 
@@ -262,7 +1596,6 @@ async fn simultaneous_init_converges() {
     // ordering where one side becomes a clean responder): a tracing layer
     // trips a flag when the resolver logs. Asserted at the end.
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use tracing::field::{Field, Visit};
     use tracing_subscriber::layer::{Context, SubscriberExt};
     use tracing_subscriber::util::SubscriberInitExt;

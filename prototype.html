@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ME55 — UI прототип (modern desktop) + текущий mobile</title>
+<style>
+    :root{
+        /* ME55 iOS-dark base */
+        --blue:#0a84ff; --blue-2:#3a9bff; --green:#30d158; --red:#ff453a;
+        --indigo:#5e5ce6; --orange:#ff9f0a;
+        --label:#f4f5f7; --label-2:rgba(235,235,245,.62); --label-3:rgba(235,235,245,.32);
+        /* modern glass tokens */
+        --teal:#2fe6c4;
+        --glass:rgba(28,32,38,.55);
+        --glass-2:rgba(40,46,54,.5);
+        --glass-line:rgba(255,255,255,.08);
+        --glass-hi:rgba(255,255,255,.14);
+        --blur:saturate(160%) blur(26px);
+        --shadow:0 24px 70px rgba(0,0,0,.55);
+        --glow-teal:0 0 0 1px rgba(47,230,196,.35), 0 0 24px rgba(47,230,196,.25);
+        --glow-blue:0 0 22px rgba(10,132,255,.45);
+    }
+    *{margin:0;padding:0;box-sizing:border-box}
+    html,body{min-height:100%}
+    body{
+        font-family:-apple-system,"SF Pro Text","SF Pro Display",system-ui,"Segoe UI",Roboto,sans-serif;
+        color:var(--label); -webkit-font-smoothing:antialiased;
+        padding:30px clamp(16px,3vw,52px) 64px;
+        position:relative; overflow-x:hidden;
+        background:#04060a;
+    }
+    /* ambient scene glow (like the reference) */
+    body::before{
+        content:"";position:fixed;inset:0;z-index:-2;
+        background:
+          radial-gradient(900px 620px at 12% -8%, rgba(47,230,196,.16), transparent 60%),
+          radial-gradient(1000px 700px at 88% 8%, rgba(10,132,255,.18), transparent 62%),
+          radial-gradient(1200px 900px at 60% 120%, rgba(94,92,230,.18), transparent 60%),
+          linear-gradient(180deg,#060a10,#030407 60%,#020205);
+    }
+    /* faint grid texture */
+    body::after{
+        content:"";position:fixed;inset:0;z-index:-1;opacity:.5;
+        background-image:linear-gradient(rgba(255,255,255,.025) 1px,transparent 1px),
+                         linear-gradient(90deg,rgba(255,255,255,.025) 1px,transparent 1px);
+        background-size:46px 46px; mask-image:radial-gradient(circle at 50% 30%,#000,transparent 85%);
+    }
+
+    .page-head{max-width:1660px;margin:0 auto 24px;display:flex;align-items:flex-end;
+        justify-content:space-between;gap:20px;flex-wrap:wrap}
+    .page-head h1{font-size:1.55rem;font-weight:700;letter-spacing:-.02em}
+    .page-head h1 small{display:block;font-size:.82rem;font-weight:500;color:var(--label-2);
+        margin-top:6px;letter-spacing:0}
+    .legend{display:flex;gap:16px;font-size:.78rem;color:var(--label-2);flex-wrap:wrap}
+    .legend span{display:inline-flex;align-items:center;gap:7px;
+        background:var(--glass);border:1px solid var(--glass-line);padding:6px 12px;border-radius:20px;
+        backdrop-filter:var(--blur)}
+    .dot{width:9px;height:9px;border-radius:50%}
+    .dot.proto{background:var(--teal);box-shadow:0 0 10px var(--teal)}
+    .dot.live{background:var(--green);box-shadow:0 0 10px var(--green)}
+
+    .split{max-width:1660px;margin:0 auto;display:grid;
+        grid-template-columns:2fr 1fr;gap:28px;align-items:start}
+    @media (max-width:1120px){.split{grid-template-columns:1fr}}
+
+    .frame{position:relative;border-radius:26px}
+    .frame-tag{position:absolute;top:16px;left:18px;z-index:40;
+        font-size:.68rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
+        padding:6px 12px;border-radius:20px;backdrop-filter:var(--blur);
+        background:rgba(47,230,196,.12);color:#9af3e1;border:1px solid rgba(47,230,196,.4)}
+    .frame-tag.live{background:rgba(48,209,88,.14);color:#86f0a3;border-color:rgba(48,209,88,.4)}
+
+    /* ============================================================
+       MODERN DESKTOP PROTOTYPE — glass panels floating on the scene
+       ============================================================ */
+    .desktop{
+        position:relative;height:780px;border-radius:26px;overflow:hidden;
+        padding:14px;display:grid;gap:14px;
+        grid-template-columns:74px 330px 1fr 280px;
+        background:linear-gradient(160deg,rgba(255,255,255,.05),rgba(255,255,255,.01));
+        border:1px solid var(--glass-line);
+        box-shadow:var(--shadow), inset 0 1px 0 var(--glass-hi);
+        backdrop-filter:blur(2px);
+    }
+    @media (max-width:1460px){.desktop{grid-template-columns:74px 310px 1fr}.info-pane{display:none}}
+
+    .tb{position:absolute;top:18px;right:20px;z-index:40;display:flex;gap:8px}
+    .tb i{width:12px;height:12px;border-radius:50%;display:block;opacity:.9}
+    .tb i:nth-child(1){background:#ff5f57}.tb i:nth-child(2){background:#febc2e}.tb i:nth-child(3){background:#28c840}
+
+    /* shared glass surface */
+    .glass{background:var(--glass);border:1px solid var(--glass-line);border-radius:20px;
+        backdrop-filter:var(--blur);box-shadow:inset 0 1px 0 var(--glass-hi),0 10px 30px rgba(0,0,0,.35)}
+
+    /* --- icon rail --- */
+    .rail{display:flex;flex-direction:column;align-items:center;padding:18px 0 14px;gap:8px}
+    .rail .logo{width:42px;height:42px;border-radius:13px;display:flex;align-items:center;
+        justify-content:center;font-weight:800;font-size:1rem;letter-spacing:-.03em;color:#001b16;
+        background:linear-gradient(135deg,var(--teal),#15b89a);box-shadow:var(--glow-teal);margin-bottom:10px}
+    .rail button{width:46px;height:46px;border-radius:14px;border:none;background:transparent;
+        color:var(--label-2);font-size:1.3rem;cursor:pointer;transition:.18s;position:relative;
+        display:flex;align-items:center;justify-content:center}
+    .rail button:hover{background:rgba(255,255,255,.07);color:var(--label)}
+    .rail button.active{color:#fff;background:linear-gradient(135deg,rgba(10,132,255,.9),rgba(47,230,196,.55));
+        box-shadow:var(--glow-blue)}
+    .rail .badge{position:absolute;top:5px;right:5px;min-width:17px;height:17px;padding:0 4px;border-radius:9px;
+        background:var(--red);color:#fff;font-size:.62rem;font-weight:700;display:flex;align-items:center;
+        justify-content:center;box-shadow:0 0 10px rgba(255,69,58,.6)}
+    .rail .spacer{flex:1}
+    .rail .me{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#3a3a3c,#15151a);
+        display:flex;align-items:center;justify-content:center;font-weight:600;
+        border:1px solid var(--glass-hi)}
+
+    /* --- conversations list --- */
+    .list-pane{display:flex;flex-direction:column;min-width:0;overflow:hidden}
+    .list-head{padding:18px 16px 14px}
+    .list-head .row{display:flex;align-items:center;justify-content:space-between;margin-bottom:13px}
+    .list-head h2{font-size:1.4rem;font-weight:700;letter-spacing:-.02em}
+    .new-btn{width:34px;height:34px;border-radius:50%;border:none;cursor:pointer;font-size:1.2rem;line-height:1;
+        color:#001b16;background:linear-gradient(135deg,var(--teal),#15b89a);box-shadow:var(--glow-teal)}
+    .search-wrap{position:relative}
+    .search{width:100%;padding:9px 12px 9px 34px;border-radius:13px;border:1px solid var(--glass-line);
+        background:rgba(255,255,255,.05);color:var(--label);font-size:.9rem;outline:none}
+    .search::placeholder{color:var(--label-3)}
+    .search:focus{border-color:rgba(47,230,196,.5);box-shadow:0 0 0 3px rgba(47,230,196,.12)}
+    .search-wrap::before{content:"⌕";position:absolute;left:12px;top:50%;transform:translateY(-50%);
+        color:var(--label-3);font-size:1.05rem}
+    .list-scroll{flex:1;overflow-y:auto;padding:4px 8px 10px}
+    .seg{padding:14px 8px 7px;font-size:.7rem;font-weight:700;letter-spacing:.06em;
+        text-transform:uppercase;color:var(--label-3)}
+    .item{display:flex;align-items:center;gap:12px;padding:10px 11px;cursor:pointer;position:relative;
+        border-radius:15px;transition:.15s;border:1px solid transparent}
+    .item:hover{background:rgba(255,255,255,.04)}
+    .item.active{background:linear-gradient(135deg,rgba(10,132,255,.16),rgba(47,230,196,.08));
+        border-color:rgba(47,230,196,.22);box-shadow:inset 0 1px 0 var(--glass-hi)}
+    .av{width:46px;height:46px;border-radius:50%;flex:0 0 auto;display:flex;align-items:center;
+        justify-content:center;font-weight:600;font-size:1.05rem;position:relative;
+        background:linear-gradient(135deg,#3a3a42,#1a1a20);border:1px solid var(--glass-line)}
+    .av.g{border-radius:14px;background:linear-gradient(135deg,var(--blue),var(--indigo));color:#fff}
+    .av .pres{position:absolute;right:-1px;bottom:-1px;width:13px;height:13px;border-radius:50%;
+        border:2.5px solid #0b0e13;background:var(--green);box-shadow:0 0 8px var(--green)}
+    .av .pres.off{background:var(--label-3);box-shadow:none}
+    .it-body{flex:1;min-width:0}
+    .it-top{display:flex;justify-content:space-between;gap:8px}
+    .it-name{font-weight:600;font-size:1rem;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .it-time{font-size:.72rem;color:var(--label-3);flex:0 0 auto}
+    .it-prev{font-size:.85rem;color:var(--label-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+        margin-top:2px;display:flex;align-items:center;gap:6px}
+    .unread{margin-left:auto;min-width:20px;height:20px;padding:0 6px;border-radius:10px;color:#001b16;
+        background:linear-gradient(135deg,var(--teal),#16c2a4);font-size:.72rem;font-weight:700;
+        display:flex;align-items:center;justify-content:center;flex:0 0 auto;box-shadow:0 0 10px rgba(47,230,196,.4)}
+    .muted-ic{color:var(--label-3)}
+
+    /* --- chat pane --- */
+    .chat{display:flex;flex-direction:column;min-width:0;overflow:hidden;position:relative}
+    .chat::before{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;
+        background:radial-gradient(600px 300px at 80% 0%, rgba(10,132,255,.10), transparent 60%)}
+    .chat-head{position:relative;z-index:2;padding:14px 18px;display:flex;align-items:center;gap:13px;
+        border-bottom:1px solid var(--glass-line)}
+    .chat-head .av{width:42px;height:42px;font-size:.95rem}
+    .ch-title{flex:1;min-width:0}
+    .ch-title h3{font-size:1.05rem;font-weight:600;letter-spacing:-.01em}
+    .ch-title .st{font-size:.75rem;color:#9af3e1;display:flex;align-items:center;gap:6px;margin-top:2px}
+    .ch-title .st .pulse{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+    .ch-acts{display:flex;gap:6px}
+    .ch-acts button{width:38px;height:38px;border-radius:12px;border:1px solid var(--glass-line);
+        background:rgba(255,255,255,.04);color:var(--label-2);font-size:1.05rem;cursor:pointer;transition:.15s}
+    .ch-acts button:hover{background:rgba(255,255,255,.09);color:var(--label)}
+
+    .msgs{position:relative;z-index:1;flex:1;overflow-y:auto;padding:8px 22px 12px;display:flex;flex-direction:column}
+    .e2e-banner{align-self:center;max-width:78%;text-align:center;font-size:.74rem;color:var(--label-2);
+        background:rgba(47,230,196,.08);border:1px solid rgba(47,230,196,.22);padding:8px 16px;
+        border-radius:14px;margin:12px 0;backdrop-filter:var(--blur)}
+    .e2e-banner b{color:#9af3e1;font-weight:600}
+    .daysep{align-self:center;font-size:.7rem;color:var(--label-3);margin:6px 0 14px;
+        background:rgba(255,255,255,.05);padding:4px 13px;border-radius:12px;border:1px solid var(--glass-line)}
+    .m{display:flex;flex-direction:column;max-width:66%;margin-bottom:4px}
+    .m.own{align-self:flex-end;align-items:flex-end}
+    .m.in{align-self:flex-start}
+    .m+.m.own:not(.own+.own),.m.own+.m.in{margin-top:13px}
+    .bub{padding:10px 15px;border-radius:20px;font-size:.97rem;line-height:1.38;overflow-wrap:anywhere;
+        background:rgba(255,255,255,.07);border:1px solid var(--glass-line);backdrop-filter:var(--blur);
+        box-shadow:inset 0 1px 0 var(--glass-hi)}
+    .m.own .bub{background:linear-gradient(135deg,var(--blue),#2f7bff);border:none;color:#fff;
+        border-bottom-right-radius:7px;box-shadow:0 6px 20px rgba(10,132,255,.35)}
+    .m.in .bub{border-bottom-left-radius:7px}
+    .meta{font-size:.66rem;color:var(--label-3);margin:4px 9px 0;display:flex;gap:5px;align-items:center}
+    .tick{color:var(--teal)}
+
+    .composer{position:relative;z-index:2;padding:13px 16px;margin:0;display:flex;align-items:center;gap:10px;
+        border-top:1px solid var(--glass-line)}
+    .composer .ic{width:40px;height:40px;border-radius:13px;border:1px solid var(--glass-line);
+        background:rgba(255,255,255,.04);color:var(--label-2);font-size:1.25rem;cursor:pointer}
+    .composer .ic:hover{background:rgba(255,255,255,.09);color:var(--label)}
+    .field{flex:1;padding:12px 17px;border-radius:16px;border:1px solid var(--glass-line);
+        background:rgba(255,255,255,.05);color:var(--label-3);font-size:.97rem}
+    .send{width:44px;height:44px;border-radius:14px;border:none;cursor:pointer;font-size:1.2rem;color:#fff;
+        background:linear-gradient(135deg,var(--blue),var(--teal));box-shadow:var(--glow-blue);flex:0 0 auto}
+
+    /* --- info pane --- */
+    .info-pane{padding:20px 16px;display:flex;flex-direction:column;align-items:center;gap:7px;overflow-y:auto}
+    .info-pane .av{width:80px;height:80px;font-size:1.7rem;margin-top:2px;box-shadow:var(--glow-teal)}
+    .info-pane h3{font-size:1.15rem;font-weight:700;margin-top:11px}
+    .pid{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.72rem;color:var(--label-2);
+        word-break:break-all;text-align:center;margin-top:5px;background:rgba(255,255,255,.05);
+        padding:9px 11px;border-radius:11px;width:100%;border:1px solid var(--glass-line)}
+    .info-row{width:100%;display:flex;align-items:center;gap:11px;padding:12px 13px;border-radius:13px;
+        background:rgba(255,255,255,.04);border:1px solid var(--glass-line);margin-top:8px;font-size:.88rem}
+    .info-row .k{color:var(--label-2);flex:1}
+    .info-row .v{color:var(--label);font-weight:500}
+    .info-row.green .v{color:#9af3e1}
+    .seg.left{align-self:flex-start;padding-left:2px}
+    .safety{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;width:100%;
+        font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.74rem;color:var(--label-2);text-align:center}
+    .safety span{background:rgba(255,255,255,.05);border:1px solid var(--glass-line);padding:6px 0;border-radius:9px}
+    .verify{width:100%;margin-top:15px;padding:12px;border-radius:13px;border:none;cursor:pointer;
+        font-weight:600;font-size:.9rem;color:#001b16;background:linear-gradient(135deg,var(--teal),#16c2a4);
+        box-shadow:var(--glow-teal)}
+    .danger-link{width:100%;margin-top:8px;padding:12px;border-radius:13px;border:1px solid var(--glass-line);
+        background:rgba(255,69,58,.1);color:#ff8278;font-weight:600;font-size:.9rem;cursor:pointer}
+
+    /* ============================================================
+       MOBILE — modern glass prototype (matches desktop language)
+       ============================================================ */
+    .mobcol{display:flex;flex-direction:column;align-items:center;gap:18px}
+    .phones{display:flex;gap:18px;flex-wrap:wrap;justify-content:center;width:100%}
+    .phone{width:248px;flex:0 0 auto;aspect-ratio:9/19.5;border:10px solid #14141a;
+        border-radius:46px;overflow:hidden;position:relative;
+        box-shadow:var(--shadow), inset 0 0 0 2px #000, 0 0 50px rgba(47,230,196,.12)}
+    @media (max-width:1460px) and (min-width:1121px){.phone{width:218px}}
+    .notch{position:absolute;top:0;left:50%;transform:translateX(-50%);width:108px;height:24px;
+        background:#000;border-radius:0 0 15px 15px;z-index:40}
+    .m-app{height:100%;display:flex;flex-direction:column;position:relative;
+        background:linear-gradient(170deg,#0a1016,#050709 55%,#04060a)}
+    /* ambient glow inside the phone, mirroring the desktop scene */
+    .m-app::before{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;
+        background:radial-gradient(280px 200px at 85% -5%, rgba(47,230,196,.18), transparent 60%),
+                   radial-gradient(300px 240px at 10% 4%, rgba(10,132,255,.16), transparent 62%)}
+    .m-app>*{position:relative;z-index:1}
+
+    .m-head{padding:42px 16px 13px;border-bottom:1px solid var(--glass-line);
+        background:rgba(18,22,28,.5);backdrop-filter:var(--blur)}
+    .m-head .brow{display:flex;align-items:center;justify-content:space-between}
+    .m-head h1{font-size:1.4rem;font-weight:700;letter-spacing:-.02em}
+    .m-logo{width:30px;height:30px;border-radius:10px;display:flex;align-items:center;justify-content:center;
+        font-weight:800;font-size:.72rem;color:#001b16;background:linear-gradient(135deg,var(--teal),#15b89a);
+        box-shadow:var(--glow-teal)}
+    .m-pid{display:flex;align-items:center;gap:8px;margin-top:11px;
+        background:rgba(255,255,255,.05);border:1px solid var(--glass-line);border-radius:12px;padding:7px 8px 7px 11px}
+    .m-pid .id{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+        font-size:.74rem;color:var(--label-2);font-family:ui-monospace,"SF Mono",Menlo,monospace}
+    .m-pid .qr{width:28px;height:28px;border-radius:8px;border:none;color:#001b16;
+        background:linear-gradient(135deg,var(--teal),#16c2a4);font-size:.85rem;cursor:pointer;flex:0 0 auto}
+
+    .m-list{flex:1;overflow-y:auto;padding:8px}
+    .m-item{display:flex;align-items:center;gap:11px;padding:9px 10px;border-radius:15px;
+        position:relative;border:1px solid transparent}
+    .m-item.active{background:linear-gradient(135deg,rgba(10,132,255,.16),rgba(47,230,196,.08));
+        border-color:rgba(47,230,196,.22)}
+    .m-av{width:42px;height:42px;border-radius:50%;flex:0 0 auto;position:relative;
+        background:linear-gradient(135deg,#3a3a42,#1a1a20);border:1px solid var(--glass-line);
+        display:flex;align-items:center;justify-content:center;font-weight:600;font-size:1rem}
+    .m-av.g{border-radius:13px;background:linear-gradient(135deg,var(--blue),var(--indigo));color:#fff}
+    .m-av .pres{position:absolute;right:-1px;bottom:-1px;width:12px;height:12px;border-radius:50%;
+        border:2.5px solid #0a0e13;background:var(--green);box-shadow:0 0 7px var(--green)}
+    .m-ci{flex:1;min-width:0}
+    .m-ct{display:flex;justify-content:space-between;gap:6px}
+    .m-cn{font-weight:600;font-size:.98rem;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .m-tm{font-size:.68rem;color:var(--label-3);flex:0 0 auto}
+    .m-cs{font-size:.82rem;color:var(--label-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+        margin-top:2px;display:flex;align-items:center;gap:5px}
+    .m-un{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:9px;color:#001b16;
+        background:linear-gradient(135deg,var(--teal),#16c2a4);font-size:.66rem;font-weight:700;
+        display:flex;align-items:center;justify-content:center;flex:0 0 auto;box-shadow:0 0 9px rgba(47,230,196,.4)}
+
+    .m-nav{display:flex;flex:0 0 auto;margin:8px;border-radius:20px;padding:7px 4px calc(7px + 6px);
+        background:rgba(20,24,30,.55);border:1px solid var(--glass-line);backdrop-filter:var(--blur);
+        box-shadow:inset 0 1px 0 var(--glass-hi),0 10px 26px rgba(0,0,0,.4)}
+    .m-nav button{flex:1;background:none;border:none;color:var(--label-2);font-size:.6rem;
+        display:flex;flex-direction:column;align-items:center;gap:3px;cursor:pointer;padding:5px 0}
+    .m-nav .ni{font-size:1.25rem;line-height:1}
+    .m-nav button.active{color:var(--teal)}
+    .m-nav button.active .ni{filter:drop-shadow(0 0 6px rgba(47,230,196,.6))}
+
+    /* mobile chat screen */
+    .m-chead{padding:42px 14px 12px;display:flex;align-items:center;gap:10px;
+        border-bottom:1px solid var(--glass-line);background:rgba(18,22,28,.5);backdrop-filter:var(--blur)}
+    .m-back{border:none;background:none;color:var(--teal);font-size:1.6rem;line-height:1;cursor:pointer;padding:0 2px}
+    .m-chead .m-av{width:34px;height:34px;font-size:.85rem}
+    .m-chead .t{flex:1;min-width:0}
+    .m-chead .t h2{font-size:.98rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .m-chead .t .s{font-size:.68rem;color:#9af3e1;display:flex;align-items:center;gap:5px;margin-top:1px}
+    .m-chead .t .s .pulse{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 6px var(--green)}
+    .m-msgs{flex:1;overflow-y:auto;padding:12px 12px 6px;display:flex;flex-direction:column;gap:4px}
+    .m-banner{align-self:center;text-align:center;font-size:.64rem;color:#9af3e1;margin:2px 0 8px;
+        background:rgba(47,230,196,.08);border:1px solid rgba(47,230,196,.22);padding:6px 11px;border-radius:11px}
+    .mm{max-width:80%;padding:8px 12px;border-radius:16px;font-size:.86rem;line-height:1.35;overflow-wrap:anywhere}
+    .mm.in{align-self:flex-start;background:rgba(255,255,255,.07);border:1px solid var(--glass-line);
+        border-bottom-left-radius:5px;backdrop-filter:var(--blur)}
+    .mm.own{align-self:flex-end;background:linear-gradient(135deg,var(--blue),#2f7bff);color:#fff;
+        border-bottom-right-radius:5px;box-shadow:0 5px 16px rgba(10,132,255,.35)}
+    .m-comp{display:flex;align-items:center;gap:8px;padding:10px 12px calc(10px + 6px);
+        border-top:1px solid var(--glass-line);background:rgba(18,22,28,.5);backdrop-filter:var(--blur)}
+    .m-field{flex:1;padding:9px 14px;border-radius:15px;border:1px solid var(--glass-line);
+        background:rgba(255,255,255,.05);color:var(--label-3);font-size:.84rem}
+    .m-send{width:36px;height:36px;border-radius:12px;border:none;color:#fff;font-size:1.05rem;cursor:pointer;
+        background:linear-gradient(135deg,var(--blue),var(--teal));box-shadow:var(--glow-blue);flex:0 0 auto}
+    .m-cap{font-size:.66rem;color:var(--label-3);text-align:center;margin-top:9px}
+
+    .caption{font-size:.78rem;color:var(--label-2);text-align:center;line-height:1.55;max-width:360px}
+    .caption b{color:var(--label)}
+</style>
+</head>
+<body>
+    <div class="page-head">
+        <h1>ME55 — концепт интерфейса
+            <small>Единый glass-язык: слева десктоп (2/3), справа мобайл (1/3) — список и диалог.</small>
+        </h1>
+        <div class="legend">
+            <span><i class="dot proto"></i> Desktop · прототип</span>
+            <span><i class="dot live"></i> Mobile · прототип</span>
+        </div>
+    </div>
+
+    <div class="split">
+
+        <!-- ============ MODERN DESKTOP PROTOTYPE ============ -->
+        <div class="frame">
+            <div class="frame-tag">Desktop · прототип</div>
+            <div class="tb"><i></i><i></i><i></i></div>
+            <div class="desktop">
+
+                <!-- icon rail -->
+                <nav class="rail glass">
+                    <div class="logo">M5</div>
+                    <button class="active" title="Чаты">💬<span class="badge">3</span></button>
+                    <button title="Группы">👥</button>
+                    <button title="Контакты">📇</button>
+                    <button title="Сеть / relay">🛰️</button>
+                    <button title="Настройки">⚙️</button>
+                    <div class="spacer"></div>
+                    <div class="me">Я</div>
+                </nav>
+
+                <!-- conversations -->
+                <section class="list-pane glass">
+                    <div class="list-head">
+                        <div class="row">
+                            <h2>Чаты</h2>
+                            <button class="new-btn" title="Новый">＋</button>
+                        </div>
+                        <div class="search-wrap"><input class="search" placeholder="Поиск"></div>
+                    </div>
+                    <div class="list-scroll">
+                        <div class="seg">Закреплённые</div>
+
+                        <div class="item active">
+                            <div class="av">А<span class="pres"></span></div>
+                            <div class="it-body">
+                                <div class="it-top"><span class="it-name">Алиса</span><span class="it-time">14:02</span></div>
+                                <div class="it-prev">Ключи совпали — проверила <span class="unread">2</span></div>
+                            </div>
+                        </div>
+
+                        <div class="item">
+                            <div class="av g">К</div>
+                            <div class="it-body">
+                                <div class="it-top"><span class="it-name">Команда ME55</span><span class="it-time">13:40</span></div>
+                                <div class="it-prev"><span class="muted-ic">🔇</span> Боб: relay снова рвёт на 60-й…</div>
+                            </div>
+                        </div>
+
+                        <div class="seg">Все диалоги</div>
+
+                        <div class="item">
+                            <div class="av">Б<span class="pres off"></span></div>
+                            <div class="it-body">
+                                <div class="it-top"><span class="it-name">Боб</span><span class="it-time">вчера</span></div>
+                                <div class="it-prev">Был(а) недавно · авто-дозвон ок</div>
+                            </div>
+                        </div>
+
+                        <div class="item">
+                            <div class="av">Д</div>
+                            <div class="it-body">
+                                <div class="it-top"><span class="it-name">12D3KooWDmn…</span><span class="it-time">пн</span></div>
+                                <div class="it-prev">📷 Фото</div>
+                            </div>
+                        </div>
+
+                        <div class="item">
+                            <div class="av g">P</div>
+                            <div class="it-body">
+                                <div class="it-top"><span class="it-name">PQ-тест</span><span class="it-time">10.06</span></div>
+                                <div class="it-prev">epoch 4 · ML-KEM-768 ✓</div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- chat -->
+                <section class="chat glass">
+                    <div class="chat-head">
+                        <div class="av">А<span class="pres"></span></div>
+                        <div class="ch-title">
+                            <h3>Алиса</h3>
+                            <div class="st"><span class="pulse"></span> в сети · E2EE Double Ratchet</div>
+                        </div>
+                        <div class="ch-acts">
+                            <button title="Поиск">⌕</button>
+                            <button title="Звонок">📞</button>
+                            <button title="Инфо">ⓘ</button>
+                        </div>
+                    </div>
+
+                    <div class="msgs">
+                        <div class="e2e-banner">Сообщения защищены сквозным шифрованием. <b>Никто вне этого чата</b>, включая ME55, не может их прочитать.</div>
+                        <div class="daysep">Сегодня</div>
+
+                        <div class="m in"><div class="bub">Привет! Получил мой PeerId через QR?</div><div class="meta">13:58</div></div>
+                        <div class="m own"><div class="bub">Ага, добавил. Сверим safety-number?</div><div class="meta">14:00 · <span class="tick">✓✓</span></div></div>
+                        <div class="m in"><div class="bub">Давай. У меня: 48217 · 90034 · 11762 · 55208</div><div class="meta">14:01</div></div>
+                        <div class="m own"><div class="bub">Совпало целиком ✅</div><div class="meta">14:01 · <span class="tick">✓✓</span></div></div>
+                        <div class="m in"><div class="bub">Отлично, теперь канал верифицирован 🔒</div><div class="meta">14:02</div></div>
+                    </div>
+
+                    <div class="composer">
+                        <button class="ic" title="Вложение">＋</button>
+                        <div class="field">Сообщение…</div>
+                        <button class="ic" title="Эмодзи">☺</button>
+                        <button class="send" title="Отправить">↑</button>
+                    </div>
+                </section>
+
+                <!-- info -->
+                <aside class="info-pane glass">
+                    <div class="av">А</div>
+                    <h3>Алиса</h3>
+                    <div class="pid">12D3KooWALiSe7xQ…k9mP2vRt</div>
+
+                    <div class="info-row green"><span class="k">Шифрование</span><span class="v">Verified 🔒</span></div>
+                    <div class="info-row"><span class="k">Транспорт</span><span class="v">прямой / TCP</span></div>
+                    <div class="info-row"><span class="k">Post-quantum</span><span class="v">ML-KEM-768</span></div>
+
+                    <div class="seg left">Safety number</div>
+                    <div class="safety">
+                        <span>48217</span><span>90034</span><span>11762</span><span>55208</span>
+                        <span>33901</span><span>72645</span><span>10488</span><span>62007</span>
+                    </div>
+
+                    <button class="verify">Сравнить QR-кодом</button>
+                    <button class="danger-link">Удалить контакт</button>
+                </aside>
+            </div>
+        </div>
+
+        <!-- ============ MOBILE — MODERN GLASS PROTOTYPE ============ -->
+        <div class="mobcol">
+            <div class="frame" style="width:100%">
+                <div class="frame-tag" style="position:static;display:inline-block;margin:0 0 14px">Mobile · прототип</div>
+                <div class="phones">
+
+                    <!-- screen 1: conversations -->
+                    <div class="phone">
+                        <div class="notch"></div>
+                        <div class="m-app">
+                            <div class="m-head">
+                                <div class="brow">
+                                    <h1>Чаты</h1>
+                                    <div class="m-logo">M5</div>
+                                </div>
+                                <div class="m-pid">
+                                    <div class="id">ID: 12D3KooWMyOwn7…</div>
+                                    <button class="qr">▦</button>
+                                </div>
+                            </div>
+                            <div class="m-list">
+                                <div class="m-item active">
+                                    <div class="m-av">А<span class="pres"></span></div>
+                                    <div class="m-ci">
+                                        <div class="m-ct"><span class="m-cn">Алиса</span><span class="m-tm">14:02</span></div>
+                                        <div class="m-cs">Ключи совпали — проверила <span class="m-un">2</span></div>
+                                    </div>
+                                </div>
+                                <div class="m-item">
+                                    <div class="m-av g">К</div>
+                                    <div class="m-ci">
+                                        <div class="m-ct"><span class="m-cn">Команда ME55</span><span class="m-tm">13:40</span></div>
+                                        <div class="m-cs"><span class="muted-ic">🔇</span> Боб: relay рвёт на 60-й…</div>
+                                    </div>
+                                </div>
+                                <div class="m-item">
+                                    <div class="m-av">Б</div>
+                                    <div class="m-ci">
+                                        <div class="m-ct"><span class="m-cn">Боб</span><span class="m-tm">вчера</span></div>
+                                        <div class="m-cs">авто-дозвон ок</div>
+                                    </div>
+                                </div>
+                                <div class="m-item">
+                                    <div class="m-av g">P</div>
+                                    <div class="m-ci">
+                                        <div class="m-ct"><span class="m-cn">PQ-тест</span><span class="m-tm">10.06</span></div>
+                                        <div class="m-cs">epoch 4 · ML-KEM-768 ✓</div>
+                                    </div>
+                                </div>
+                            </div>
+                            <nav class="m-nav">
+                                <button class="active"><span class="ni">💬</span><span>Чаты</span></button>
+                                <button><span class="ni">👥</span><span>Группы</span></button>
+                                <button><span class="ni">➕</span><span>Контакт</span></button>
+                                <button><span class="ni">＋</span><span>Группа</span></button>
+                            </nav>
+                        </div>
+                    </div>
+
+                    <!-- screen 2: conversation -->
+                    <div class="phone">
+                        <div class="notch"></div>
+                        <div class="m-app">
+                            <div class="m-chead">
+                                <button class="m-back">‹</button>
+                                <div class="m-av">А<span class="pres"></span></div>
+                                <div class="t">
+                                    <h2>Алиса</h2>
+                                    <div class="s"><span class="pulse"></span> в сети · E2EE</div>
+                                </div>
+                                <button class="qr" style="width:30px;height:30px">ⓘ</button>
+                            </div>
+                            <div class="m-msgs">
+                                <div class="m-banner">🔒 Сквозное шифрование</div>
+                                <div class="mm in">Привет! Получил мой PeerId через QR?</div>
+                                <div class="mm own">Ага, добавил. Сверим safety-number?</div>
+                                <div class="mm in">48217 · 90034 · 11762 · 55208</div>
+                                <div class="mm own">Совпало целиком ✅</div>
+                                <div class="mm in">Канал верифицирован 🔒</div>
+                            </div>
+                            <div class="m-comp">
+                                <div class="m-field">Сообщение…</div>
+                                <button class="m-send">↑</button>
+                            </div>
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+            <p class="caption">Мобайл в том же языке: матовый стеклянный хедер с PeerId,
+                светящиеся бирюзовые акценты, <b>плавающая навигация-таблетка</b> и
+                сине-бирюзовые бабблы — один в один с десктопом.</p>
+        </div>
+
+    </div>
+</body>
+</html>

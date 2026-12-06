@@ -1,0 +1,493 @@
+//! Opt-in durable mailbox backend. A response is constructed only after SQLite commit.
+use super::*;
+use crate::network::mailbox_codec::{decode, encode};
+use crate::protocol::mailbox::{
+    self, DropLocator, IndexEntry, ListPage, MailboxRecord, MailboxRequest, MailboxResponse,
+    RecipientAck, RejectCode, RequestBody, ResponseBody, StoreReceipt,
+};
+use anyhow::ensure;
+use libp2p::{identity::Keypair, PeerId};
+use std::{collections::HashMap, time::Duration};
+
+#[derive(Clone, Copy)]
+struct Limits {
+    total: i64,
+    records: i64,
+    recipient: i64,
+    publisher: i64,
+    pair: i64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            total: 128 * 1024 * 1024,
+            records: 16384,
+            recipient: 16 * 1024 * 1024,
+            publisher: 4 * 1024 * 1024,
+            pair: 2 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Saved {
+    Record {
+        record: MailboxRecord,
+        receipt: StoreReceipt,
+        entry: IndexEntry,
+    },
+    Ack {
+        ack: RecipientAck,
+        receipt: StoreReceipt,
+        entry: IndexEntry,
+    },
+}
+impl Saved {
+    fn receipt(&self) -> &StoreReceipt {
+        match self {
+            Self::Record { receipt, .. } | Self::Ack { receipt, .. } => receipt,
+        }
+    }
+    fn entry(&self) -> &IndexEntry {
+        match self {
+            Self::Record { entry, .. } | Self::Ack { entry, .. } => entry,
+        }
+    }
+    fn is_ack(&self) -> bool {
+        matches!(self, Self::Ack { .. })
+    }
+}
+struct Allowance {
+    units: u64,
+    updated: i64,
+}
+type KeeperRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, bool, Vec<u8>);
+
+pub struct KeeperStore {
+    // Reuses exactly the existing DEK AEAD helpers, never MessageStore schema/API.
+    inner: MessageStore,
+    keeper: Vec<u8>,
+    epoch: [u8; 32],
+    limits: Limits,
+    rates: HashMap<Vec<u8>, Allowance>,
+    wal_path: std::path::PathBuf,
+}
+impl KeeperStore {
+    pub fn open(directory: &Path, dek: [u8; 32], keeper: PeerId) -> Result<Self> {
+        let path = directory.join("keeper.db");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        drop(options.open(&path)?);
+        let conn = Connection::open(&path)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= 1,
+            "keeper database was created by a newer client"
+        );
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=128;
+            PRAGMA journal_size_limit=8388608;",
+        )?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let max_pages = 128 * 1024 * 1024 / page_size;
+        conn.pragma_update(None, "max_page_count", max_pages)?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        ensure!(
+            page_count <= max_pages,
+            "keeper database exceeds physical size limit"
+        );
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS keeper_meta (
+            id INTEGER PRIMARY KEY CHECK(id=0),epoch BLOB NOT NULL CHECK(length(epoch)=32),
+            keeper BLOB NOT NULL,fingerprint BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS keeper_records (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_tag BLOB NOT NULL UNIQUE CHECK(length(record_tag)=32),
+                recipient_tag BLOB NOT NULL CHECK(length(recipient_tag)=32),
+                publisher_tag BLOB NOT NULL CHECK(length(publisher_tag)=32),
+                expires_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0),
+                acknowledged INTEGER NOT NULL CHECK(acknowledged IN (0,1)),body BLOB NOT NULL);
+            CREATE INDEX IF NOT EXISTS keeper_inbox ON keeper_records(recipient_tag,sequence);
+            CREATE INDEX IF NOT EXISTS keeper_publisher ON keeper_records(publisher_tag);
+            CREATE INDEX IF NOT EXISTS keeper_expiry ON keeper_records(expires_at);",
+        )?;
+        let own = keeper.to_bytes();
+        let fingerprint = dek_fingerprint_tag(&dek);
+        let metadata: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
+            .query_row(
+                "SELECT epoch,keeper,fingerprint FROM keeper_meta WHERE id=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let epoch = if let Some((epoch, peer, fp)) = metadata {
+            ensure!(
+                peer == own && fp == fingerprint,
+                "keeper identity/DEK mismatch"
+            );
+            let epoch: [u8; 32] = epoch
+                .try_into()
+                .map_err(|_| anyhow!("invalid keeper epoch"))?;
+            ensure!(epoch != [0; 32], "invalid keeper epoch");
+            epoch
+        } else {
+            let mut epoch = [0; 32];
+            rand::rngs::OsRng.fill_bytes(&mut epoch);
+            tx.execute(
+                "INSERT INTO keeper_meta(id,epoch,keeper,fingerprint) VALUES(0,?1,?2,?3)",
+                params![&epoch[..], own, fingerprint],
+            )?;
+            epoch
+        };
+        tx.execute_batch("PRAGMA user_version=1;")?;
+        tx.commit()?;
+        Ok(Self {
+            inner: MessageStore { conn, dek },
+            keeper: own,
+            epoch,
+            limits: Limits::default(),
+            rates: HashMap::new(),
+            wal_path: path.with_extension("db-wal"),
+        })
+    }
+
+    fn index(&self, domain: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut mac =
+            <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&self.inner.dek).expect("HMAC key");
+        mac.update(domain);
+        mac.update(value);
+        mac.finalize().into_bytes().to_vec()
+    }
+    fn record_tag(&self, locator: &DropLocator) -> Vec<u8> {
+        self.index(b"ME55-keeper-record-index-v1", &locator.key())
+    }
+    fn recipient_tag(&self, peer: &[u8]) -> Vec<u8> {
+        self.index(b"ME55-keeper-recipient-index-v1", peer)
+    }
+    fn publisher_tag(&self, peer: &[u8]) -> Vec<u8> {
+        self.index(b"ME55-keeper-publisher-index-v1", peer)
+    }
+    fn seal(&self, saved: &Saved) -> Result<Vec<u8>> {
+        Ok(self.inner.encrypt_at_rest(&encode(saved)?))
+    }
+    fn cost(blob: &[u8]) -> i64 {
+        blob.len() as i64 + 192
+    }
+
+    fn admit(&mut self, peer: &[u8], now: i64) -> bool {
+        if self.rates.len() >= 4096 {
+            self.rates.retain(|_, v| now.saturating_sub(v.updated) < 60);
+            if self.rates.len() >= 4096 && !self.rates.contains_key(peer) {
+                return false;
+            }
+        }
+        let rate = self.rates.entry(peer.to_vec()).or_insert(Allowance {
+            units: 16 * 60,
+            updated: now,
+        });
+        let elapsed = now.saturating_sub(rate.updated).max(0) as u64;
+        rate.units = rate
+            .units
+            .saturating_add(elapsed.saturating_mul(64))
+            .min(16 * 60);
+        rate.updated = rate.updated.max(now);
+        if rate.units < 60 {
+            return false;
+        }
+        rate.units -= 60;
+        true
+    }
+
+    pub fn cleanup(&self, now: i64) -> Result<usize> {
+        let mut total = 0;
+        loop {
+            self.bound_wal()?;
+            let deleted = self.inner.conn.execute(
+                "DELETE FROM keeper_records WHERE sequence IN
+                (SELECT sequence FROM keeper_records WHERE expires_at<=?1 LIMIT 8)",
+                [now],
+            )?;
+            total += deleted;
+            if deleted < 8 {
+                return Ok(total);
+            }
+        }
+    }
+
+    fn bound_wal(&self) -> Result<()> {
+        if std::fs::metadata(&self.wal_path).is_ok_and(|m| m.len() > 8 * 1024 * 1024) {
+            let (busy, _, _): (i64, i64, i64) =
+                self.inner
+                    .conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+            ensure!(
+                busy == 0
+                    && std::fs::metadata(&self.wal_path).is_ok_and(|m| m.len() <= 8 * 1024 * 1024),
+                "keeper WAL checkpoint blocked"
+            );
+        }
+        Ok(())
+    }
+
+    /// `noise_peer` must come from libp2p, never from request JSON/CBOR.
+    pub fn handle(
+        &mut self,
+        request: &MailboxRequest,
+        noise_peer: PeerId,
+        key: &Keypair,
+        now: i64,
+    ) -> Result<MailboxResponse> {
+        ensure!(
+            key.public().to_peer_id().to_bytes() == self.keeper,
+            "keeper signer changed"
+        );
+        request.verify(&noise_peer.to_bytes(), &self.keeper, now)?;
+        let body = if !self.admit(&request.requester, now) {
+            ResponseBody::Rejected {
+                code: RejectCode::RateLimited,
+            }
+        } else {
+            self.cleanup(now)?;
+            match &request.body {
+                RequestBody::Put { record } => self.put(record, key, now)?,
+                RequestBody::List {
+                    recipient,
+                    after,
+                    upper,
+                    limit,
+                } => self.list(recipient, *after, *upper, *limit, now)?,
+                RequestBody::Get { locator } => match self.load(locator, now)? {
+                    Some(Saved::Record { record, .. }) => ResponseBody::Record { record },
+                    _ => ResponseBody::NotFound,
+                },
+                RequestBody::GetAck { locator } => match self.load(locator, now)? {
+                    Some(Saved::Ack { ack, .. }) => ResponseBody::Ack { ack },
+                    _ => ResponseBody::NotFound,
+                },
+                RequestBody::Ack { ack } => self.acknowledge(ack, now)?,
+            }
+        };
+        MailboxResponse::new(request, body, key, now)
+    }
+
+    fn decode_row(&self, row: KeeperRow, now: i64) -> Result<Saved> {
+        let (seq, tag, recipient, publisher, expiry, bytes, ack, blob) = row;
+        let saved: Saved = decode(&self.inner.decrypt_at_rest(&blob)?)?;
+        let receipt = saved.receipt();
+        let entry = saved.entry();
+        let locator = entry.locator(&receipt.recipient);
+        ensure!(
+            seq > 0
+                && entry.sequence == seq as u64
+                && entry.record_key == locator.key()
+                && receipt.version == 1
+                && receipt.keeper == self.keeper
+                && receipt.sender == entry.sender
+                && receipt.drop_id == entry.drop_id
+                && receipt.expires_at == expiry
+                && entry.expires_at == expiry
+                && expiry > now
+                && receipt.committed_at >= 0
+                && receipt.committed_at <= now.saturating_add(crate::protocol::prekey::CLOCK_SKEW)
+                && receipt.committed_at < expiry
+                && tag == self.record_tag(&locator)
+                && recipient == self.recipient_tag(&locator.recipient)
+                && publisher == self.publisher_tag(&locator.sender)
+                && bytes == Self::cost(&blob)
+                && ack == saved.is_ack(),
+            "keeper row binding mismatch"
+        );
+        mailbox::verify_signature(
+            &receipt.keeper,
+            &receipt.signing_bytes(),
+            &receipt.signature,
+        )?;
+        match &saved {
+            Saved::Record { record, .. } => {
+                record.validate(now, None)?;
+                receipt.verify(record, &self.keeper, now)?;
+                ensure!(
+                    entry.wire_len as usize == record.wire.len(),
+                    "keeper wire length mismatch"
+                );
+            }
+            Saved::Ack { ack, .. } => {
+                ack.verify_locator(&locator)?;
+                ensure!(ack.expires_at == expiry, "keeper ACK expiry mismatch");
+            }
+        }
+        Ok(saved)
+    }
+
+    fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeeperRow> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+        ))
+    }
+    fn load(&self, locator: &DropLocator, now: i64) -> Result<Option<Saved>> {
+        let row=self.inner.conn.query_row("SELECT sequence,record_tag,recipient_tag,publisher_tag,expires_at,bytes,acknowledged,body
+            FROM keeper_records WHERE record_tag=?1 AND expires_at>?2",params![self.record_tag(locator),now],Self::read_row).optional()?;
+        row.map(|row| self.decode_row(row, now)).transpose()
+    }
+
+    fn put(&self, record: &MailboxRecord, key: &Keypair, now: i64) -> Result<ResponseBody> {
+        let locator = DropLocator::for_record(record);
+        let tx = self.inner.conn.unchecked_transaction()?;
+        if let Some(old) = self.load(&locator, now)? {
+            old.receipt().verify(record, &self.keeper, now)?;
+            let receipt = old.receipt().clone();
+            tx.commit()?;
+            return Ok(ResponseBody::AlreadyStored { receipt });
+        }
+        let recipient = self.recipient_tag(&record.recipient);
+        let publisher = self.publisher_tag(&record.sender);
+        let (count,total,inbox,author,pair):(i64,i64,i64,i64,i64)=tx.query_row(
+            "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(CASE WHEN recipient_tag=?1 THEN bytes ELSE 0 END),0),
+            coalesce(sum(CASE WHEN publisher_tag=?2 THEN bytes ELSE 0 END),0),
+            coalesce(sum(CASE WHEN recipient_tag=?1 AND publisher_tag=?2 THEN bytes ELSE 0 END),0) FROM keeper_records",
+            params![recipient,publisher],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        if count >= self.limits.records {
+            return Ok(ResponseBody::Rejected {
+                code: RejectCode::QuotaExceeded,
+            });
+        }
+        tx.execute("INSERT INTO keeper_records(record_tag,recipient_tag,publisher_tag,expires_at,bytes,acknowledged,body)
+            VALUES(?1,?2,?3,?4,0,0,X'')",params![self.record_tag(&locator),recipient,publisher,record.expires_at])?;
+        let sequence = tx.last_insert_rowid();
+        ensure!(sequence > 0, "keeper index exhausted");
+        let receipt = StoreReceipt::committed(record, key, now)?;
+        let entry = IndexEntry {
+            sequence: sequence as u64,
+            sender: record.sender.clone(),
+            drop_id: record.drop_id,
+            record_key: record.record_key(),
+            expires_at: record.expires_at,
+            wire_len: record.wire.len() as u32,
+        };
+        let blob = self.seal(&Saved::Record {
+            record: record.clone(),
+            receipt: receipt.clone(),
+            entry,
+        })?;
+        let cost = Self::cost(&blob);
+        if total + cost > self.limits.total
+            || inbox + cost > self.limits.recipient
+            || author + cost > self.limits.publisher
+            || pair + cost > self.limits.pair
+        {
+            return Ok(ResponseBody::Rejected {
+                code: RejectCode::QuotaExceeded,
+            });
+        }
+        tx.execute(
+            "UPDATE keeper_records SET bytes=?2,body=?3 WHERE sequence=?1",
+            params![sequence, cost, blob],
+        )?;
+        tx.commit()?;
+        Ok(ResponseBody::Stored { receipt })
+    }
+
+    fn list(
+        &self,
+        recipient: &[u8],
+        after: u64,
+        upper: Option<u64>,
+        limit: u16,
+        now: i64,
+    ) -> Result<ResponseBody> {
+        let head: i64 = self.inner.conn.query_row(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='keeper_records'),0)",
+            [],
+            |r| r.get(0),
+        )?;
+        if after > head as u64 || upper.is_some_and(|u| u > head as u64) {
+            return Ok(ResponseBody::Rejected {
+                code: RejectCode::CursorReset,
+            });
+        }
+        let upper = upper.unwrap_or(head as u64);
+        let mut select=self.inner.conn.prepare("SELECT sequence,record_tag,recipient_tag,publisher_tag,expires_at,bytes,acknowledged,body
+            FROM keeper_records WHERE recipient_tag=?1 AND sequence>?2 AND sequence<=?3 AND expires_at>?4 AND acknowledged=0
+            ORDER BY sequence LIMIT ?5")?;
+        let rows = select.query_map(
+            params![
+                self.recipient_tag(recipient),
+                after as i64,
+                upper as i64,
+                now,
+                limit
+            ],
+            Self::read_row,
+        )?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(self.decode_row(row?, now)?.entry().clone());
+        }
+        Ok(ResponseBody::Page {
+            page: ListPage {
+                db_epoch: self.epoch,
+                after,
+                upper,
+                entries,
+            },
+        })
+    }
+
+    fn acknowledge(&self, ack: &RecipientAck, now: i64) -> Result<ResponseBody> {
+        let locator = DropLocator {
+            sender: ack.sender.clone(),
+            recipient: ack.recipient.clone(),
+            drop_id: ack.drop_id,
+        };
+        let tx = self.inner.conn.unchecked_transaction()?;
+        let Some(old) = self.load(&locator, now)? else {
+            return Ok(ResponseBody::Rejected {
+                code: RejectCode::Invalid,
+            });
+        };
+        ensure!(
+            ack.expires_at == old.receipt().expires_at,
+            "mailbox ACK changed original expiry"
+        );
+        if let Saved::Ack { ack: previous, .. } = &old {
+            ensure!(previous == ack, "mailbox ACK changed");
+        }
+        let saved = Saved::Ack {
+            ack: ack.clone(),
+            receipt: old.receipt().clone(),
+            entry: old.entry().clone(),
+        };
+        let blob = self.seal(&saved)?;
+        let cost = Self::cost(&blob);
+        tx.execute(
+            "UPDATE keeper_records SET acknowledged=1,bytes=?2,body=?3 WHERE record_tag=?1",
+            params![self.record_tag(&locator), cost, blob],
+        )?;
+        tx.commit()?;
+        Ok(ResponseBody::AckStored {
+            ack_hash: ack.signed_hash(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "keeper_tests.rs"]
+mod tests;

@@ -1,3 +1,9 @@
 mod store;
 
+pub use store::delivery::{DeliverySnapshot, DeliveryState};
+pub use store::group_delivery::GroupReceived;
+pub(crate) use store::session_recovery::{PendingRepair, RepairReceipt};
+pub use store::session_recovery::{ReceiveState, SessionAnchor};
 pub use store::MessageStore;
+pub use store::keeper::KeeperStore;
+pub(crate) use store::mailbox_receive::{FetchKey,AckTask};

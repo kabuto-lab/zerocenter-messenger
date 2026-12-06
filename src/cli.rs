@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
-use tracing::info;
 use std::io::{self, BufRead};
+use tracing::info;
 
 /// ME55 Messenger - Censorship-Resistant P2P Communication
 #[derive(Parser, Debug)]
@@ -70,6 +70,12 @@ pub struct Cli {
     /// advertise a relay they can't actually serve.
     #[arg(long = "relay-server")]
     pub relay_server: bool,
+    /// Enable durable mailbox storage in this profile (public service opt-in).
+    #[arg(long = "mailbox-keeper")]
+    pub mailbox_keeper: bool,
+    /// Trusted mailbox keeper multiaddr including /p2p/<PeerId> (repeatable).
+    #[arg(long = "mailbox-peer", value_name = "MULTIADDR")]
+    pub mailbox_peer: Vec<String>,
 
     /// Run headless without REPL or GUI: the swarm runs in the
     /// background and main blocks forever (Ctrl+C / SIGTERM to stop).
@@ -101,11 +107,13 @@ pub struct Cli {
     #[arg(long = "deniable-dm")]
     pub deniable_dm: bool,
 
-    /// WP-W (F13/F17): require post-quantum prekeys. When set, the initiator
-    /// rejects any prekey response that offers no PQ prekey (closes the
-    /// full-strip-to-classical downgrade). Use for uniform PQ deployments.
-    #[arg(long = "pq-mandatory")]
+    /// Require hybrid establishment (the default). Conflicts with --allow-classical.
+    #[arg(long = "pq-mandatory", conflicts_with = "allow_classical")]
     pub pq_mandatory: bool,
+
+    /// Explicitly allow classical establishment with peers without a PQ pin.
+    #[arg(long = "allow-classical", conflicts_with = "pq_mandatory")]
+    pub allow_classical: bool,
 
     /// WP-K (F14): permit starting with an EPHEMERAL DEK when the OS keyring is
     /// unreachable. Off by default = fail-closed (refuse to start rather than
@@ -127,6 +135,27 @@ pub struct Cli {
     /// public bootstrap node instead of via instant loopback mDNS.
     #[arg(long = "no-mdns")]
     pub no_mdns: bool,
+
+    /// Override the profile's saved policy: `legacy` («Прямое») or `https-only` («Через веб»).
+    /// Missing settings migrate to Legacy; an explicit flag does not edit them.
+    /// `https-only` rejects raw TCP/Scramble/QUIC dials and listens before I/O.
+    /// GUI builds include the carrier via `gui`→`https-transport`. Headless
+    /// needs an explicit `--features https-transport` (or `https-lab`) build.
+    #[arg(long = "transport", value_name = "POLICY", value_parser = ["legacy", "https-only"])]
+    pub transport: Option<String>,
+
+    /// Lab only (requires `--features https-lab`): under `--transport https-only`,
+    /// allow WSS on non-443 ports. Refused in ordinary production builds (HC12-01).
+    #[arg(long = "https-lab-ports")]
+    pub https_lab_ports: bool,
+
+    /// Relay only: explicit loopback WS multiaddr behind the local HTTPS proxy.
+    #[arg(long = "https-ingress-listen", value_name = "MULTIADDR")]
+    pub https_ingress_listen: Option<String>,
+
+    /// Public WSS multiaddr of this relay, including its existing PeerId (repeatable).
+    #[arg(long = "https-external", value_name = "MULTIADDR")]
+    pub https_external_addrs: Vec<String>,
 
     /// Serve the WebSocket command bridge on `127.0.0.1:<PORT>` and run
     /// headless (no REPL, no Tauri window). This is the transport a plain
@@ -173,7 +202,7 @@ pub async fn run_cli_with_handlers(
         };
 
         let trimmed = line.trim();
-        
+
         if trimmed.is_empty() {
             continue;
         }
@@ -195,7 +224,7 @@ pub async fn run_cli_with_handlers(
                     println!("Example: connect /ip4/192.168.1.100/tcp/4001/p2p/12D3KooW...");
                     continue;
                 }
-                
+
                 if let Some(handler) = handlers.get("connect") {
                     match handler(parts[1]) {
                         Ok(_) => println!("Connecting..."),
@@ -211,7 +240,7 @@ pub async fn run_cli_with_handlers(
                     println!("Example: send 12D3KooW... Hello!");
                     continue;
                 }
-                
+
                 if let Some(handler) = handlers.get("send") {
                     match handler(parts[1]) {
                         Ok(_) => {}
@@ -339,3 +368,19 @@ fn print_help() {
     println!();
 }
 
+#[cfg(test)]
+mod transport_cli_tests {
+    use super::*;
+
+    #[test]
+    fn missing_transport_is_persisted_selection_and_only_explicit_values_override() {
+        let cli = Cli::try_parse_from(["ME55", "--cli"]).unwrap();
+        assert!(cli.transport.is_none());
+        for policy in ["legacy", "https-only"] {
+            let cli = Cli::try_parse_from(["ME55", "--transport", policy]).unwrap();
+            assert_eq!(cli.transport.as_deref(), Some(policy));
+        }
+        assert!(Cli::try_parse_from(["ME55", "--transport", "https-preferred"]).is_err());
+        assert!(Cli::try_parse_from(["ME55", "--transport", "typo"]).is_err());
+    }
+}

@@ -33,9 +33,10 @@
 //!
 //! The ephemeral private key is generated at send time, used once for
 //! the X25519 DH, and dropped before the function returns. A later
-//! compromise of the recipient's X25519 prekey does NOT let an attacker
-//! decrypt past sealed envelopes — they would also need the ephemeral
-//! private, which is gone.
+//! compromise of the recipient's X25519 prekey DOES reveal recorded sender
+//! certificates: the captured ephemeral public key and recipient secret
+//! reproduce the DH. Fixed prekey deletion bounds this exposure; message
+//! contents have the separate Double Ratchet protection.
 //!
 //! ## What the seal does NOT do
 //!
@@ -70,10 +71,7 @@ const HKDF_INFO: &[u8] = b"ME55-sealed-key-nonce-v1";
 /// docstring for the wire layout. `sender_cert` is opaque to this
 /// function — the caller is responsible for its structure (typically
 /// `sender_pid_bytes || signature_bytes`, length-prefixed).
-pub fn seal_sender_cert(
-    recipient_x25519_pub: &[u8; 32],
-    sender_cert: &[u8],
-) -> Result<Vec<u8>> {
+pub fn seal_sender_cert(recipient_x25519_pub: &[u8; 32], sender_cert: &[u8]) -> Result<Vec<u8>> {
     let mut eph_priv_bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut eph_priv_bytes);
     let eph_priv = StaticSecret::from(eph_priv_bytes);
@@ -109,10 +107,7 @@ pub fn seal_sender_cert(
 /// Decrypt a sealed envelope using the recipient's X25519 prekey
 /// private. Returns the opaque `sender_cert` bytes; the caller must
 /// parse and verify its inner signature.
-pub fn unseal_sender_cert(
-    recipient_x25519_priv: &StaticSecret,
-    sealed: &[u8],
-) -> Result<Vec<u8>> {
+pub fn unseal_sender_cert(recipient_x25519_priv: &StaticSecret, sealed: &[u8]) -> Result<Vec<u8>> {
     if sealed.len() < 32 + 16 {
         return Err(anyhow!(
             "sealed envelope too short ({} bytes; minimum 32 + 16)",
@@ -134,13 +129,7 @@ pub fn unseal_sender_cert(
     let (key, nonce) = hkdf_derive(shared.as_bytes())?;
     let cipher = ChaCha20Poly1305::new(ChaChaKey::from_slice(&key));
     let pt = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: ct,
-                aad: &[],
-            },
-        )
+        .decrypt(Nonce::from_slice(&nonce), Payload { msg: ct, aad: &[] })
         .map_err(|e| anyhow!("sealed AEAD decrypt failed: {}", e))?;
     Ok(pt)
 }
@@ -197,8 +186,16 @@ mod tests {
             hk.expand(b"chacha-key-nonce", &mut okm).unwrap();
             okm
         };
-        assert_ne!(&k_new[..], &old[..32], "new info must derive a different key");
-        assert_ne!(&n_new[..], &old[32..], "new info must derive a different nonce");
+        assert_ne!(
+            &k_new[..],
+            &old[..32],
+            "new info must derive a different key"
+        );
+        assert_ne!(
+            &n_new[..],
+            &old[32..],
+            "new info must derive a different nonce"
+        );
     }
 
     #[test]
@@ -244,7 +241,10 @@ mod tests {
         // Flip a bit in the ephemeral pubkey.
         sealed[5] ^= 0x01;
         let result = unseal_sender_cert(&recipient_priv, &sealed);
-        assert!(result.is_err(), "tampered ephemeral must yield wrong shared secret → AEAD fail");
+        assert!(
+            result.is_err(),
+            "tampered ephemeral must yield wrong shared secret → AEAD fail"
+        );
     }
 
     #[test]

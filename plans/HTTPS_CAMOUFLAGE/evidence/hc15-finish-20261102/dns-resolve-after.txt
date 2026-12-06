@@ -1,0 +1,9 @@
+
+Name       : xn--h1aaqp8c.xn--p1ai
+Type       : A
+TTL        : 589389
+DataLength : 4
+Section    : Answer
+IPAddress  : 46.21.250.147
+
+

@@ -11,7 +11,7 @@ This document enumerates the adversary capabilities the implementation is meant 
 | Cannot read message plaintext. | ✅ | Payload is ChaCha20-Poly1305 ciphertext under a Double-Ratchet message key. |
 | Cannot link two messages by content. | ✅ | Each message has a fresh `mk`; ciphertexts are pseudorandom. |
 | Cannot tell which DM session a message belongs to. | ⚠️ partial | The DH ratchet pubkey in the header is the same for many messages within a chain — observable correlator. Acceptable in this threat model. |
-| Cannot identify the protocol as ME55. | ❌ no | The libp2p Noise XX handshake is recognizable. Mitigation requires Phase 4b ScrambleStream wiring + Phase 4c full Obfs4. |
+| Cannot identify the protocol as ME55. | ❌ no | Legacy raw Noise is recognizable. Optional Scramble changes its wire representation. HttpsOnly puts the existing Noise inside TLS1.3/WSS; its public origin and traffic pattern remain observable. None provides browser indistinguishability. See §G and HC09 evidence. |
 | Cannot tell who is talking to whom (sender side). | ✅ partial | Phase 5 sealed sender encrypts the sender PeerId inside the envelope; transport-layer observers see only the recipient and an encrypted payload. Subject to the first-contact fallback window (single direct-path send per fresh contact before prekey cache is populated). See INVARIANTS §22. |
 | Cannot tell who is talking to whom (recipient side). | ❌ no | Recipient PeerId is in clear in `ProtocolMessage.to` and at the libp2p layer; needed for routing + DHT-mailbox `slot_kad_key`. Hiding the recipient requires onion routing — Phase 6+. |
 | Cannot tell how often or how much they talk. | ❌ no | Timing and size are unmodified. Out of scope. |
@@ -89,11 +89,26 @@ A reviewer focused on supply chain should consider: pinning fewer transitive dep
 
 | Claim | Status |
 |---|---|
-| Cannot identify ME55 traffic by simple signature match. | ✅ via ScrambleStream when `--obfs-key` is supplied. Phase 4b wired the transport; Phase 4c.1 hides the connection-opening 32 bytes (each direction) behind elligator2-encoded ephemerals so the wire has no plaintext nonce prefix to fingerprint. Subject to commit-2273cf5 fix (audit F1) for per-direction keystream split. Without `--obfs-key`, vanilla libp2p Noise XX is recognizable. |
-| Cannot identify by statistical analysis (entropy, packet sizes). | ✅ partial — Phase 4c.2 256-byte frame padding flattens per-message size to a 1024-byte bound; Phase 4c.2′ `--obfs-jitter-ms <max>` randomizes inter-arrival timing within an operator-chosen window. Defeats off-the-shelf statistical fingerprinters; a sophisticated observer with enough samples can still recover the underlying uniform-distribution emission pattern. |
-| Cannot identify by active probing. | ⚠️ partial — without `obfs_key` a prober gets no handshake response, so passive probing fails. Real Obfs4-style probe defence (server fingerprint, time-bucketed replay) is not implemented; an attacker holding `obfs_key` (e.g. obtained from a compromised bridge line) can probe ME55 peers and identify them. |
+| Cannot identify ME55 traffic by simple signature match. | Not established in general. Legacy Scramble removes the plaintext nonce/Noise opening, but random-looking bytes are not HTTPS. HttpsOnly starts real TLS1.3 with ALPN http/1.1 and carries binary WebSocket inside it; the tested filter and endpoint results are bounded observations, not a universal DPI guarantee. |
+| Cannot identify by statistical analysis (entropy, packet sizes). | ❌ no such guarantee. Legacy padding and optional jitter alter lengths/timing, but no measured result here establishes that they defeat a statistical classifier. HttpsOnly adds no cover traffic or browser mimicry; long-lived flows, idle bursts, lengths and correlation remain distinguishers. |
+| Cannot identify by active probing. | ❌ no. `scramble_handshake` reads32 bytes and writes its32-byte representative before using the shared obfs_key. F06's real local socket test gets that reply with arbitrary32-byte input and no key. This refutes the former no-response claim; it does not establish a Noise session or break application encryption. Public signed WSS endpoints also deliberately accept bounded unauthenticated HTTP/WS negotiation before Noise authenticates a peer. |
 | Cannot block by IP. | ❌ no — IPs are visible at the network layer. |
 | Cannot break authentication / confidentiality of traffic they can't block. | ✅ — full E2EE remains. |
+
+For HttpsOnly, a passive network observer sees IP/DNS, the TLS ClientHello including
+SNI/ALPN and traffic sizes/timing. The TLS terminator additionally sees the HTTP
+path and WebSocket framing; it still lacks application content keys. Relay/keeper
+roles expose their existing routing and mailbox metadata. TLS domain validation,
+Noise expected PeerId and application commit/ACK are distinct checks.
+
+No lawful same-era browser reference capture was supplied, and browsers are
+prohibited in the HC work. Equality with Chrome, Cloudflare or any other browser
+deployment is therefore unproven. Rustls parameters, WS rather than page navigation,
+domain/IP/ASN/certificate, public probing and connection lifetimes can distinguish
+the service. No IP hiding, secret public path, nationwide censorship bypass,
+external security audit or physical-device acceptance follows from the local lab.
+See `plans/HTTPS_CAMOUFLAGE/evidence/HC09_FINGERPRINT_REPORT.md` and
+`tests/https_adversarial_tls.rs` for observations and their scope.
 
 ## H. Quantum adversary
 
@@ -101,9 +116,8 @@ A reviewer focused on supply chain should consider: pinning fewer transitive dep
 
 | Claim | Status |
 |---|---|
-| Defended against retroactive decryption of recorded ciphertext. | ❌ no — X25519 and Ed25519 are classically secure only. A "store now, decrypt later" attacker who captures today's traffic and runs Shor in 2040 can decrypt. |
-
-Post-quantum integration is not on the Phase 4 roadmap; a separate Phase 5 conversation.
+| Passive archival decryption of Hybrid-established content. | Conditional: X25519+ML-KEM establishment combines both contributions; protection assumes ML-KEM and the combiner hold and endpoint secrets are unavailable. P08 defaults to mandatory Hybrid and records the actual suite. Legacy/explicit optional classical traffic has no such claim. |
+| PQ authentication or post-compromise recovery. | Not provided: Ed25519/Noise authentication and subsequent X25519 DR steps remain classical; no periodic PQ ratchet is implemented. Active quantum attackers and later endpoint compromise are outside the archival establishment claim. |
 
 ## I. Coercion attacker
 
@@ -130,6 +144,124 @@ Out of scope — different design space (plausible deniability, ephemeral device
 
 **Founder-compromise sub-case.** If the **founder's** device is compromised, the attacker gains MembershipUpdate authority for their groups: they can add Sybils, kick legitimate members, etc. The compromised founder cannot, however, decrypt messages other members exchanged BEFORE the compromise — those used pre-compromise chain keys, and the attacker's cache only contains material from the compromised window. v0 does not implement founder-key rotation as a distinct primitive (would require a CRDT or coordinator vote — design defer to v1).
 
+## K. Untrusted local web page accessing optional IPC (P14)
+
+A web page or another local process may connect to the loopback WebSocket port.
+An unauthenticated client receives neither commands nor node events. Handshake
+Origin restrictions and a private per-node-session bearer token are both
+required; an opaque `null` Origin by itself is not trusted. Connection, request
+size/rate and time bounds reduce unauthenticated resource consumption. The
+Ubuntu Touch launcher passes the credential through private runtime files, not
+URLs, installed assets or logs. Default/Tauri builds do not enable this bridge.
+
+This does not defend against a process with the same sandbox/user privileges
+that can read those private files or the node environment, or malicious code
+already executing inside the authorised shell. Such a process controls the
+endpoint. Protocol tests cover the IPC boundary; device shell packaging/runtime
+requires separate acceptance. See INVARIANTS §35.
+
+## L. Delayed, reordered or malicious group state (P05)
+
+A current member may send signed but unusable group state or withhold keys. It
+cannot issue a founder roster, authorize another recipient's snapshot, rewind a
+chain generation/index or turn durable waiting into an application ACK. Requests
+are Noise-peer-bound, signed, nonce/expiry correlated and quota limited. Actual
+keys only travel inside existing pairwise DR. Repeated invalid/terminal inputs
+still occupy bounded inbox quota until expiry; no unbounded terminal ledger.
+
+A malicious authorized sender can refuse keys or lie about their availability;
+availability against that endpoint is not guaranteed. Missing original key
+material is explicit history_key_unavailable, with no archive/reconstruction
+promise. A fresh current bundle can support later traffic. Founder disappearance
+leaves unresolved membership until the original message expiry, with bounded
+backoff; another member cannot promote itself to founder. Existing plaintext
+group metadata on disk remains visible; new buffered content/request/peer data
+uses DEK AEAD. See INVARIANTS §38 and the source/test evidence in COMPLETION_STATUS.
+
+## M. Lost session state and colliding offline bursts (P06)
+
+An authenticated old hello, malformed ciphertext or failed transport cannot reset
+a healthy DR. Local automatic repair requires a surviving known-session anchor
+and genuine blob loss; changed identity/complete DB loss does not inherit trust.
+The two-nonce, signed, Noise-bound exchange proves possession of a fresh checked
+X3DH/hybrid root before either replacement. Monotonic generation and durable
+commit receipt prevent replay rollback. A malicious endpoint can refuse repair
+or claim loss, but cannot forge its counterpart's challenge or key confirmation.
+
+The first losing collision chain has bounded receive-only keys, fixed DH/PN and
+original expiry. It cannot send, ratchet forward or resurrect consumed keys.
+Expired keys are erased; bounded encrypted keyless markers can classify stale
+packets. Repair/frame/pending/branch quotas bound persistent growth. Existing
+identity/contact metadata and at-rest metadata tradeoffs remain unchanged.
+
+An initiator uncertain whether Commit applied must retain its candidate and ask
+for signed committed status. Missing/negative proof leaves visible uncertainty;
+neither timeout nor retry silently rewrites old messages. Prepared old-session
+ciphertext remains immutable and may require a new explicit user send. Permanent
+peer disappearance can therefore leave one of 16 bounded repair slots unresolved.
+P22 external review and P24 physical/network acceptance are not implied here.
+
+## N. Delayed traffic across signed-prekey rotation (P07)
+
+A replaying peer or transport cannot substitute a newer cached DH operand,
+change a signed key's validity/generation, transplant a selector, or extend
+message/key lifetime. Exact operands and expiry/kind/timestamp are bound by DR
+AEAD even in deniable mode; selector/recipient also bind the sealed certificate.
+A valid old first packet only applies within its original TTL and retained key
+window, subject to the existing healthy-session/replay fences. Old unsupported
+hello requires explicit resend, preserving original bytes and history.
+
+An authenticated peer can withhold a fresh bundle and prevent new preparation;
+it cannot force a clear-sender fallback or session reset. Fixed 8+1 key quota
+refuses excessive early rotation; stale expiry/load cannot expand retention.
+Atomic identity replacement and cache transactions avoid mismatched RAM/disk
+or generation rollback on the tested write/commit fault boundaries.
+
+The visible selector discloses the recipient's key generation and time window.
+A later compromise of a retained recipient secret reveals captured sender
+certificates for that key. This is not seal-layer forward secrecy; fixed key
+deletion bounds exposure while content has separate DR protection. This work
+does not claim 48-hour keeper retention, PQ policy completion, physical device
+acceptance or external security review (P12/P13/P08/P24/P22).
+
+## O. Policy downgrade and false suite promotion (P08)
+
+A malicious/stripped bundle cannot silently turn an offered Hybrid establishment
+into classical after encapsulation failure. Normal and repair paths use one checked
+snapshot and reject invalid PQ before durable content/state/OTPK changes. Mandatory
+also checks received/restored/receive-only sessions and prepared mailbox/direct
+jobs. Cache capability and policy settings cannot promote old Unknown/Classical
+state. Protected suite proofs bind each immutable queued wire, row, recipient and
+expiry; transplanted or altered proof fails closed. Capability/Hybrid pins commit
+with their authoritative state and survive cache loss. Local deletion of all DB
+trust state or an endpoint controlling its DEK remains outside this guarantee.
+
+PolicyUpgrade can replace a known healthy classical session only after signed
+cause/two nonce/key confirmation and atomic commit; the previous DR is retained
+until then. Lost proof stays unresolved rather than re-encrypting old traffic.
+Old repair candidates resolve under their original hash/signature rules without
+becoming Hybrid by assertion. An authenticated peer can refuse cooperation or
+exhaust its bounded pending exchange, causing denial of service, not downgrade.
+No new PQ authentication, PQ ratchet, metadata-hiding or keeper guarantee follows.
+See CRYPTO §12F / INVARIANTS §41 and the source/test evidence in COMPLETION_STATUS.
+
+## P. Immutable keeper mailbox metadata and trust (P11 foundation)
+
+Keeper operators see publisher/recipient PeerId, sizes, times and access patterns.
+This explicit sender signature is not an opaque SID index and does not hide the
+publisher even when the inner envelope uses sealed sender. Message content still
+requires endpoint keys. Ed25519 signatures do not provide PQ authentication.
+Keeper disk bodies use existing DEK AEAD and HMAC indices; Linux DEK remains a
+0600 file alongside the service profile, so service user/root can read it.
+
+Noise-bound requests, signatures, private bounded List/Get, nonces and immutable
+tuple/drop/deadline bindings prevent another peer publishing, fetching or ACKing
+someone else's records. Quotas bound retention and amplification. A keeper can
+still omit, censor or lose records; its signed page cannot prove completeness.
+Two independent storage receipts reduce a single-node dependency and remain
+different from recipient Applied ACK. Those replicas, runtime activation and
+application-commit ACK are P12/P13 work; physical 48h delivery remains P24.
+
 ## Summary table
 
 | Adversary | Confidentiality | Authenticity | Forward sec. | Post-comp. sec. | Censorship resist. |
@@ -140,7 +272,7 @@ Out of scope — different design space (plausible deniability, ephemeral device
 | D. Offline disk read | ✅ msg/state/otpk/group-chains (⚠️ Linux: dek.key co-located → = E) | ⚠️ identity.json plaintext | ✅ | ✅ | n/a |
 | E. Online local user | ❌ DEK readable | ❌ | n/a | n/a | n/a |
 | F. Bad dependency | depends | depends | depends | depends | depends |
-| G. State DPI | ✅ content | ✅ | ✅ | ✅ | ✅ via `--obfs-key`; ⚠️ statistical / active probing partial |
-| H. Quantum | ❌ | ❌ | ❌ | ❌ | n/a |
+| G. State DPI | ✅ content | ✅ | ✅ | ✅ | No universal guarantee; real TLS/WSS tested against a specified local filter, statistical/probe resistance unproven |
+| H. Quantum | conditional Hybrid establishment only (§H) | ❌ PQ auth | no general PQ claim | ❌ PQ recovery | n/a |
 | I. Coercion | ❌ no defense | ❌ | ❌ | ❌ | ❌ |
 | J. Compromised group member | n/a (legitimate) | ✅ cross-member sig unforgeable | ⚠️ rotation-on-remove best-effort | ⚠️ event-driven, not per-msg | n/a |

@@ -1,13 +1,17 @@
-use anyhow::Result;
+use super::ProfileLock;
+use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use libp2p::identity::Keypair;
 use libp2p::PeerId;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use tracing::{info, warn};
+use tracing::info;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+
+#[path = "identity_prekeys.rs"]
+mod prekey_lifecycle;
+use prekey_lifecycle::{PrekeyLifetime, RetainedPrekey, RetainedPrekeyFile};
 
 /// Domain-separator tag used when Ed25519-signing the X25519 prekey. Binds
 /// the signature to this purpose so it can't be replayed against another
@@ -62,18 +66,15 @@ pub struct Identity {
     x25519_public: X25519Public,
     /// Ed25519 signature over `PREKEY_SIG_DOMAIN || x25519_public`
     x25519_signature: Signature,
-    /// F31 (WP-K): the PREVIOUS signed prekey, retained one rotation so a first
-    /// message keyed to it still decrypts. `None` until the first rotation.
-    prev_x25519_secret: Option<X25519Secret>,
-    prev_x25519_public: Option<X25519Public>,
-    prev_x25519_signature: Option<Signature>,
+    prekey_lifetime: PrekeyLifetime,
+    retained_prekeys: Vec<RetainedPrekey>,
     /// F31 (WP-K): monotonic generation of the CURRENT signed prekey (0 = never
     /// rotated). Advertised so peers can tell a rotation from the same prekey.
     x25519_gen: u64,
     /// ML-KEM-768 decapsulation key (private; never transmitted).
     /// Stored as raw 2400-byte encoded form so serialization stays
     /// orthogonal to the crate-internal type.
-    ml_kem_dk_bytes: Vec<u8>,
+    ml_kem_dk_bytes: zeroize::Zeroizing<Vec<u8>>,
     /// ML-KEM-768 encapsulation key (public; shared via prekey response).
     /// Raw 1184-byte encoded form.
     ml_kem_ek_bytes: Vec<u8>,
@@ -117,6 +118,12 @@ struct IdentityFile {
     /// F31 (WP-K): generation of the current signed prekey.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     x25519_gen: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prekey_format: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prekey_lifetime: Option<PrekeyLifetime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_prekeys: Option<Vec<RetainedPrekeyFile>>,
     /// Phase 2 PQ-X3DH. Raw 2400-byte encoded ML-KEM-768 decapsulation
     /// key. Pre-Phase-2 files have this as None and load_or_create
     /// generates a fresh keypair on first load.
@@ -136,18 +143,29 @@ struct IdentityFile {
     ml_kem_signature: Option<[u8; 64]>,
 }
 
+impl Drop for IdentityFile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private_key.zeroize();
+        self.x25519_private.zeroize();
+        self.prev_x25519_private.zeroize();
+        if let Some(private) = self.ml_kem_dk.as_mut() {
+            private.zeroize();
+        }
+    }
+}
+
 impl Identity {
     /// Generate a new random identity (Ed25519 + signed X25519 prekey
     /// + signed ML-KEM-768 PQ prekey).
     pub fn generate() -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
         let verifying_key = signing_key.verifying_key();
-        let keypair = Keypair::ed25519_from_bytes(signing_key.to_bytes())
-            .expect("Valid ed25519 key");
+        let keypair =
+            Keypair::ed25519_from_bytes(signing_key.to_bytes()).expect("Valid ed25519 key");
         let peer_id = PeerId::from(keypair.public());
 
-        let (x25519_secret, x25519_public, x25519_signature) =
-            generate_signed_prekey(&signing_key);
+        let (x25519_secret, x25519_public, x25519_signature) = generate_signed_prekey(&signing_key);
 
         let (ml_kem_dk_bytes, ml_kem_ek_bytes, ml_kem_signature) =
             generate_signed_ml_kem_prekey(&signing_key);
@@ -160,9 +178,8 @@ impl Identity {
             x25519_secret,
             x25519_public,
             x25519_signature,
-            prev_x25519_secret: None,
-            prev_x25519_public: None,
-            prev_x25519_signature: None,
+            prekey_lifetime: PrekeyLifetime::new(prekey_lifecycle::now()),
+            retained_prekeys: Vec::new(),
             x25519_gen: 0,
             ml_kem_dk_bytes,
             ml_kem_ek_bytes,
@@ -177,27 +194,40 @@ impl Identity {
     /// If an old identity.json without the X25519 prekey is loaded, a fresh
     /// prekey is generated, signed, and written back — preserving the
     /// existing PeerId. Logged as a migration so it's visible.
-    pub fn load_or_create<P: AsRef<Path>>(data_dir: P) -> Result<Self> {
-        let key_path = data_dir.as_ref().join("identity.json");
+    pub fn load_or_create(profile: &ProfileLock) -> Result<Self> {
+        let key_path = profile.directory().join("identity.json");
 
-        if !key_path.exists() {
-            let identity = Self::generate();
-            identity.save(&data_dir)?;
-            return Ok(identity);
+        match std::fs::symlink_metadata(&key_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                profile.ensure_new_identity()?;
+                let identity = Self::generate();
+                identity.save(profile)?;
+                return Ok(identity);
+            }
+            Err(error) => return Err(error).context("inspect identity.json"),
         }
 
-        let data = std::fs::read_to_string(&key_path)?;
-        let file: IdentityFile = serde_json::from_str(&data)?;
+        // Preserve the existing owner-only permission policy on restored files
+        // without truncating or rewriting their key material.
+        super::profile::protect_identity_file(&key_path)?;
+        let data = zeroize::Zeroizing::new(std::fs::read_to_string(&key_path)?);
+        let mut file: IdentityFile =
+            serde_json::from_str(&data).context("invalid identity.json; refusing to replace it")?;
+        let original = zeroize::Zeroizing::new(serde_json::to_vec(&file)?);
 
         let signing_key = SigningKey::from_bytes(&file.private_key);
         let verifying_key = signing_key.verifying_key();
-        let keypair = Keypair::ed25519_from_bytes(signing_key.to_bytes())
-            .expect("Valid ed25519 key");
+        anyhow::ensure!(
+            file.public_key == verifying_key.to_bytes(),
+            "identity.json Ed25519 public/private key mismatch; refusing to replace it"
+        );
+        let keypair =
+            Keypair::ed25519_from_bytes(signing_key.to_bytes()).expect("Valid ed25519 key");
         let peer_id = PeerId::from(keypair.public());
 
-        // Migrate: generate the prekey if any of the three X25519 fields are
-        // missing. We require all three to consider the prekey valid; a
-        // partial file (e.g. someone hand-edited it) gets regenerated.
+        // Only a wholly absent legacy key can be migrated. Partial/invalid
+        // current or versioned material fails closed without replacing keys.
         let (x25519_secret, x25519_public, x25519_signature) = match (
             file.x25519_private,
             file.x25519_public,
@@ -206,98 +236,66 @@ impl Identity {
             (Some(priv_bytes), Some(pub_bytes), Some(sig_bytes)) => {
                 let secret = X25519Secret::from(priv_bytes);
                 let public = X25519Public::from(pub_bytes);
-                // Cross-check: derived pub must equal stored pub. Catches a
-                // file where someone copied a different private key in.
-                if X25519Public::from(&secret).as_bytes() != public.as_bytes() {
-                    warn!("identity.json X25519 pub/priv mismatch — regenerating prekey");
-                    generate_signed_prekey(&signing_key)
-                } else {
-                    let sig = Signature::from_bytes(&sig_bytes);
-                    // Verify the signature against our own Ed25519 key — if
-                    // this fails the file is corrupt or tampered. Regenerate
-                    // rather than fail loudly; the PeerId is preserved.
-                    if verifying_key
-                        .verify_strict(&prekey_signing_bytes(public.as_bytes()), &sig)
-                        .is_err()
-                    {
-                        warn!("identity.json X25519 signature invalid — regenerating prekey");
-                        generate_signed_prekey(&signing_key)
-                    } else {
-                        (secret, public, sig)
-                    }
-                }
+                anyhow::ensure!(
+                    X25519Public::from(&secret).as_bytes() == public.as_bytes(),
+                    "identity.json X25519 public/private mismatch; refusing replacement"
+                );
+                let sig = Signature::from_bytes(&sig_bytes);
+                verifying_key
+                    .verify_strict(&prekey_signing_bytes(public.as_bytes()), &sig)
+                    .context("invalid X25519 signature; refusing replacement")?;
+                (secret, public, sig)
             }
-            _ => {
+            (None, None, None) => {
+                anyhow::ensure!(
+                    file.prekey_format.is_none(),
+                    "versioned identity missing current prekey"
+                );
                 info!("Migrating identity.json: generating X25519 prekey");
                 generate_signed_prekey(&signing_key)
             }
+            _ => anyhow::bail!("identity.json partial X25519 fields; refusing replacement"),
         };
 
-        // Same shape of migration for the ML-KEM PQ prekey: all three
-        // fields must be present AND the signature must verify, else
-        // we regenerate. Stored bytes are validated by attempting to
-        // round-trip through the ML-KEM type — a corrupt 2400-byte
-        // blob will be caught here, not deferred to first use.
+        // Validate the signed PQ pair, including a live KEM round-trip.
+        // Only complete absence in an unversioned legacy file permits migration.
         let (ml_kem_dk_bytes, ml_kem_ek_bytes, ml_kem_signature) = match (
-            file.ml_kem_dk,
-            file.ml_kem_ek,
+            file.ml_kem_dk.take(),
+            file.ml_kem_ek.take(),
             file.ml_kem_signature,
         ) {
             (Some(dk_bytes), Some(ek_bytes), Some(sig_bytes))
                 if dk_bytes.len() == ML_KEM_DK_LEN && ek_bytes.len() == ML_KEM_EK_LEN =>
             {
+                let dk_bytes = zeroize::Zeroizing::new(dk_bytes);
                 let sig = Signature::from_bytes(&sig_bytes);
-                if verifying_key
+                verifying_key
                     .verify_strict(&ml_kem_prekey_signing_bytes(&ek_bytes), &sig)
-                    .is_err()
-                {
-                    warn!("identity.json ML-KEM prekey signature invalid — regenerating");
-                    generate_signed_ml_kem_prekey(&signing_key)
-                } else {
-                    // Note: we don't separately roundtrip-test the
-                    // dk/ek pair here. Signature verifies the ek; if
-                    // dk is corrupt, the first PQ session will fail
-                    // at decapsulation and we'll see it in logs. The
-                    // additional check costs an ML-KEM keygen on
-                    // every startup which isn't worth it.
-                    (dk_bytes, ek_bytes, sig)
-                }
+                    .context("invalid ML-KEM signature; refusing replacement")?;
+                prekey_lifecycle::validate_pq_pair(&dk_bytes, &ek_bytes)?;
+                (dk_bytes, ek_bytes, sig)
             }
             (None, None, None) => {
+                anyhow::ensure!(
+                    file.prekey_format.is_none(),
+                    "versioned identity missing PQ keys"
+                );
                 info!("Migrating identity.json: generating ML-KEM-768 PQ prekey");
                 generate_signed_ml_kem_prekey(&signing_key)
             }
-            _ => {
-                warn!("identity.json ML-KEM fields partial/wrong-length — regenerating");
-                generate_signed_ml_kem_prekey(&signing_key)
-            }
+            _ => anyhow::bail!("identity.json partial/invalid ML-KEM fields; refusing replacement"),
         };
 
-        // F31 (WP-K): reconstruct the optional PREVIOUS signed prekey (all three
-        // fields required; otherwise None — old files have none).
-        let (prev_x25519_secret, prev_x25519_public, prev_x25519_signature) = match (
-            file.prev_x25519_private,
-            file.prev_x25519_public,
-            file.prev_x25519_signature,
-        ) {
-            (Some(s), Some(p), Some(sig)) => (
-                Some(X25519Secret::from(s)),
-                Some(X25519Public::from(p)),
-                Some(Signature::from_bytes(&sig)),
-            ),
-            _ => (None, None, None),
-        };
         let x25519_gen = file.x25519_gen.unwrap_or(0);
 
-        let identity = Self {
+        let mut identity = Self {
             signing_key,
             verifying_key,
             x25519_secret,
             x25519_public,
             x25519_signature,
-            prev_x25519_secret,
-            prev_x25519_public,
-            prev_x25519_signature,
+            prekey_lifetime: PrekeyLifetime::new(prekey_lifecycle::now()),
+            retained_prekeys: Vec::new(),
             x25519_gen,
             ml_kem_dk_bytes,
             ml_kem_ek_bytes,
@@ -306,76 +304,45 @@ impl Identity {
             keypair,
         };
 
-        // Persist any migration result. Cheap if nothing changed (we always
-        // write the same bytes in that case).
-        identity.save(&data_dir)?;
+        identity.load_prekey_ring(&file, prekey_lifecycle::now())?;
+
+        // Only a migration/repair changes the file. An ordinary startup must
+        // not rewrite long-term keys.
+        let current = zeroize::Zeroizing::new(serde_json::to_vec(&identity.to_file())?);
+        if *original != *current {
+            identity.save(profile)?;
+        }
 
         info!("Loaded identity: {}", peer_id);
         Ok(identity)
     }
 
-    /// Save identity to disk.
-    pub fn save<P: AsRef<Path>>(&self, data_dir: P) -> Result<()> {
-        let key_path = data_dir.as_ref().join("identity.json");
+    /// Atomically save identity while the caller owns the profile.
+    /// A directory-sync failure can be reported AFTER replacement. On error,
+    /// stop using a modified in-memory identity and reload before resuming.
+    pub fn save(&self, profile: &ProfileLock) -> Result<()> {
+        let data = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&self.to_file())?);
+        super::profile::write_identity(profile, &data)
+    }
 
-        let file = IdentityFile {
+    fn to_file(&self) -> IdentityFile {
+        IdentityFile {
             private_key: self.signing_key.to_bytes(),
             public_key: self.verifying_key.to_bytes(),
             x25519_private: Some(self.x25519_secret.to_bytes()),
             x25519_public: Some(*self.x25519_public.as_bytes()),
             x25519_signature: Some(self.x25519_signature.to_bytes()),
-            prev_x25519_private: self.prev_x25519_secret.as_ref().map(|s| s.to_bytes()),
-            prev_x25519_public: self.prev_x25519_public.as_ref().map(|p| *p.as_bytes()),
-            prev_x25519_signature: self.prev_x25519_signature.as_ref().map(|s| s.to_bytes()),
+            prev_x25519_private: None,
+            prev_x25519_public: None,
+            prev_x25519_signature: None,
+            prekey_format: Some(2),
+            prekey_lifetime: Some(self.prekey_lifetime),
+            retained_prekeys: Some(self.retained_prekey_files()),
             x25519_gen: Some(self.x25519_gen),
-            ml_kem_dk: Some(self.ml_kem_dk_bytes.clone()),
+            ml_kem_dk: Some(self.ml_kem_dk_bytes.to_vec()),
             ml_kem_ek: Some(self.ml_kem_ek_bytes.clone()),
             ml_kem_signature: Some(self.ml_kem_signature.to_bytes()),
-        };
-
-        let data = serde_json::to_string_pretty(&file)?;
-        std::fs::write(&key_path, data)?;
-
-        // Restrict to owner read/write where the platform supports it.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&key_path)?.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(&key_path, perms)?;
         }
-
-        // WP-D: owner-only DACL on Windows, where std exposes no permission
-        // bits. `icacls /inheritance:r` strips the inherited ACEs (which would
-        // otherwise grant BUILTIN\Users / Authenticated Users) and `/grant:r`
-        // re-grants full control to ONLY the current user — the DACL analogue
-        // of the Unix 0600 above, so INVARIANTS §13 (user-account boundary =
-        // identity boundary) holds on Windows too. Fail closed, matching the
-        // Unix `?`: an under-protected private key must not be left on disk.
-        #[cfg(windows)]
-        {
-            let user = std::env::var("USERNAME")
-                .map_err(|_| anyhow::anyhow!("USERNAME not set; cannot apply identity DACL"))?;
-            let principal = match std::env::var("USERDOMAIN") {
-                Ok(dom) if !dom.is_empty() => format!("{}\\{}", dom, user),
-                _ => user,
-            };
-            let out = std::process::Command::new("icacls")
-                .arg(key_path.as_os_str())
-                .arg("/inheritance:r")
-                .arg("/grant:r")
-                .arg(format!("{}:F", principal))
-                .output()
-                .map_err(|e| anyhow::anyhow!("failed to invoke icacls for identity DACL: {}", e))?;
-            if !out.status.success() {
-                return Err(anyhow::anyhow!(
-                    "icacls owner-only DACL on identity.json failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-        }
-
-        Ok(())
     }
 
     /// Get the peer ID.
@@ -466,18 +433,11 @@ impl Identity {
         self.sign(&bytes)
     }
 
-    /// F31 (WP-K): rotate the signed X25519 prekey. The outgoing current prekey
-    /// becomes `previous` (retained one rotation so in-flight first messages
-    /// keyed to it still decrypt); a fresh signed prekey takes its place and the
-    /// generation advances. The displaced previous (if any) drops, zeroizing its
-    /// X25519 secret. Caller must `save()` to persist.
-    pub fn rotate_signed_prekey(&mut self) {
-        let (secret, public, signature) = generate_signed_prekey(&self.signing_key);
-        self.prev_x25519_secret = Some(std::mem::replace(&mut self.x25519_secret, secret));
-        self.prev_x25519_public = Some(std::mem::replace(&mut self.x25519_public, public));
-        self.prev_x25519_signature =
-            Some(std::mem::replace(&mut self.x25519_signature, signature));
-        self.x25519_gen = self.x25519_gen.saturating_add(1);
+    /// Rotate in RAM subject to the fixed grace and eight-key retained quota.
+    /// Production lifecycle uses rotate_and_save_at under ProfileLock so no
+    /// uncommitted candidate is published. Expired secrets zeroize on drop.
+    pub fn rotate_signed_prekey(&mut self) -> Result<()> {
+        self.rotate_prekey_at(prekey_lifecycle::now())
     }
 
     /// Generation of the current signed prekey (0 = never rotated).
@@ -487,21 +447,17 @@ impl Identity {
 
     /// Pubkey of the PREVIOUS signed prekey, if one is retained.
     pub fn prev_x25519_public(&self) -> Option<&X25519Public> {
-        self.prev_x25519_public.as_ref()
+        self.retained_prekeys.last().map(|key| &key.public)
     }
-
-    /// Find the X25519 secret matching a given prekey pubkey — current or the
-    /// retained previous (F31). Used by the responder to pick the right DH2
-    /// operand when the initiator keyed against a since-rotated prekey of ours.
-    pub fn secret_for_prekey_pub(&self, pub_bytes: &[u8; 32]) -> Option<&X25519Secret> {
-        if self.x25519_public.as_bytes() == pub_bytes {
+    pub fn secret_for_prekey_pub(&self, public: &[u8; 32]) -> Option<&X25519Secret> {
+        let now = prekey_lifecycle::now();
+        if self.x25519_public.as_bytes() == public && self.prekey_lifetime.accept_until >= now {
             Some(&self.x25519_secret)
-        } else if self.prev_x25519_public.as_ref().map(|p| p.as_bytes() == pub_bytes)
-            == Some(true)
-        {
-            self.prev_x25519_secret.as_ref()
         } else {
-            None
+            self.retained_prekeys
+                .iter()
+                .find(|k| k.public.as_bytes() == public && k.lifetime.accept_until >= now)
+                .map(|k| &k.secret)
         }
     }
 }
@@ -516,9 +472,7 @@ pub fn prekey_signing_bytes(x25519_pub: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-fn generate_signed_prekey(
-    signing_key: &SigningKey,
-) -> (X25519Secret, X25519Public, Signature) {
+fn generate_signed_prekey(signing_key: &SigningKey) -> (X25519Secret, X25519Public, Signature) {
     let secret = X25519Secret::random_from_rng(OsRng);
     let public = X25519Public::from(&secret);
     let signature = signing_key.sign(&prekey_signing_bytes(public.as_bytes()));
@@ -576,20 +530,281 @@ pub fn prekey_capability_signing_bytes(
 /// encapsulation key.
 fn generate_signed_ml_kem_prekey(
     signing_key: &SigningKey,
-) -> (Vec<u8>, Vec<u8>, Signature) {
+) -> (zeroize::Zeroizing<Vec<u8>>, Vec<u8>, Signature) {
     let mut rng = OsRng;
     let (dk, ek) = MlKem768::generate(&mut rng);
-    let dk_bytes = dk.as_bytes().to_vec();
+    let dk_bytes = zeroize::Zeroizing::new(dk.as_bytes().to_vec());
     let ek_bytes = ek.as_bytes().to_vec();
     let signature = signing_key.sign(&ml_kem_prekey_signing_bytes(&ek_bytes));
     (dk_bytes, ek_bytes, signature)
 }
 
-
 #[cfg(test)]
 mod tests {
+    use super::super::profile::{write_identity_with, IdentityWriteStage};
     use super::*;
     use tempfile::tempdir;
+
+    const WRITE_STAGES: [IdentityWriteStage; 7] = [
+        IdentityWriteStage::Created,
+        IdentityWriteStage::Protected,
+        IdentityWriteStage::PartialWrite,
+        IdentityWriteStage::Written,
+        IdentityWriteStage::Synced,
+        IdentityWriteStage::Replaced,
+        IdentityWriteStage::DirectorySynced,
+    ];
+
+    #[test]
+    fn ordinary_load_does_not_rewrite_identity() {
+        let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
+        let id = Identity::load_or_create(&profile).unwrap();
+        let path = dir.path().join("identity.json");
+        // A compact JSON file is semantically unchanged; formatting alone must
+        // not cause migration. Pin mtime far in the past, avoiding sleep races.
+        let data = serde_json::to_vec(&id.to_file()).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        drop(file);
+        assert_eq!(
+            Identity::load_or_create(&profile).unwrap().peer_id(),
+            id.peer_id()
+        );
+        assert!(std::fs::read(&path).unwrap() == data);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn invalid_or_missing_existing_identity_never_generates_a_replacement() {
+        let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
+        let path = dir.path().join("identity.json");
+        let id = Identity::load_or_create(&profile).unwrap();
+        let mut mismatch = id.to_file();
+        mismatch.public_key[0] ^= 1;
+        for data in [
+            b"{\"private_key\":".to_vec(),
+            serde_json::to_vec(&mismatch).unwrap(),
+        ] {
+            std::fs::write(&path, &data).unwrap();
+            assert!(Identity::load_or_create(&profile).is_err());
+            assert!(std::fs::read(&path).unwrap() == data);
+        }
+        std::fs::remove_file(&path).unwrap();
+        for name in [
+            "messages.db",
+            "messages.db-wal",
+            "messages.db-shm",
+            "dek.key",
+            "dek.kek",
+            ".identity-interrupted.tmp",
+        ] {
+            let marker = dir.path().join(name);
+            std::fs::write(&marker, b"interrupted").unwrap();
+            assert!(
+                Identity::load_or_create(&profile).is_err(),
+                "must preserve {name}"
+            );
+            assert!(!path.exists());
+            std::fs::remove_file(marker).unwrap();
+        }
+    }
+
+    #[test]
+    fn identity_write_failure_preserves_complete_old_or_new_keys() {
+        for stage in WRITE_STAGES {
+            let dir = tempdir().unwrap();
+            let profile = ProfileLock::acquire(dir.path()).unwrap();
+            let mut identity = Identity::load_or_create(&profile).unwrap();
+            let path = dir.path().join("identity.json");
+            let old = zeroize::Zeroizing::new(std::fs::read(&path).unwrap());
+            identity.rotate_signed_prekey().unwrap();
+            let new =
+                zeroize::Zeroizing::new(serde_json::to_vec_pretty(&identity.to_file()).unwrap());
+            let result = write_identity_with(&profile, &new, |at, _| {
+                anyhow::ensure!(at != stage, "injected write failure at {at:?}");
+                Ok(())
+            });
+            assert!(result.is_err());
+            let installed = matches!(
+                stage,
+                IdentityWriteStage::Replaced | IdentityWriteStage::DirectorySynced
+            );
+            let expected = if installed {
+                new.as_slice()
+            } else {
+                old.as_slice()
+            };
+            assert!(
+                std::fs::read(&path).unwrap() == expected,
+                "partial identity at {stage:?}"
+            );
+            let loaded = Identity::load_or_create(&profile).unwrap();
+            assert_eq!(loaded.peer_id(), identity.peer_id());
+            assert_eq!(loaded.signed_prekey_gen(), u64::from(installed));
+            assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
+        }
+    }
+
+    #[test]
+    fn identity_crash_child() {
+        let Some(directory) = std::env::var_os("ME55_TEST_IDENTITY_CRASH") else {
+            return;
+        };
+        let stage = std::env::var("ME55_TEST_IDENTITY_STAGE").unwrap();
+        let profile = ProfileLock::acquire(&directory).unwrap();
+        let mut identity = Identity::load_or_create(&profile).unwrap();
+        identity.rotate_signed_prekey().unwrap();
+        let data = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&identity.to_file()).unwrap());
+        write_identity_with(&profile, &data, |at, temporary| {
+            if format!("{at:?}") == stage {
+                std::fs::write(
+                    profile.directory().join("ready"),
+                    temporary.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        panic!("crash checkpoint was not reached");
+    }
+
+    #[test]
+    fn killed_identity_writer_leaves_valid_keys_at_every_boundary() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        for stage in WRITE_STAGES {
+            let dir = tempdir().unwrap();
+            let profile = ProfileLock::acquire(dir.path()).unwrap();
+            let original = Identity::load_or_create(&profile).unwrap();
+            drop(profile);
+            let mut child = KillOnDrop(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "core::identity::tests::identity_crash_child",
+                        "--nocapture",
+                    ])
+                    .env("ME55_TEST_IDENTITY_CRASH", dir.path())
+                    .env("ME55_TEST_IDENTITY_STAGE", format!("{stage:?}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap(),
+            );
+            let ready = dir.path().join("ready");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !ready.exists() {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "writer exited before {stage:?}"
+                );
+                assert!(Instant::now() < deadline, "writer did not reach {stage:?}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+            let profile = ProfileLock::acquire(dir.path()).unwrap();
+            let path = dir.path().join("identity.json");
+            let before = zeroize::Zeroizing::new(std::fs::read(&path).unwrap());
+            let loaded = Identity::load_or_create(&profile).unwrap();
+            assert_eq!(loaded.peer_id(), original.peer_id());
+            let installed = matches!(
+                stage,
+                IdentityWriteStage::Replaced | IdentityWriteStage::DirectorySynced
+            );
+            assert_eq!(loaded.signed_prekey_gen(), u64::from(installed));
+            assert!(
+                std::fs::read(&path).unwrap() == *before,
+                "load must not repair partial keys at {stage:?}"
+            );
+            if installed {
+                assert_eq!(loaded.prev_x25519_public(), Some(original.x25519_public()));
+            } else {
+                assert_eq!(loaded.x25519_public(), original.x25519_public());
+            }
+            // A stale partial temporary file is never promoted over a valid
+            // identity. Without the committed identity it must fail closed.
+            if !installed {
+                std::fs::remove_file(path).unwrap();
+                assert!(Identity::load_or_create(&profile).is_err());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_windows_replacement_keeps_old_identity() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
+        let mut identity = Identity::load_or_create(&profile).unwrap();
+        let path = dir.path().join("identity.json");
+        let old = zeroize::Zeroizing::new(std::fs::read(&path).unwrap());
+        // Deny delete sharing so the actual OS replacement operation fails.
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        identity.rotate_signed_prekey().unwrap();
+        assert!(identity.save(&profile).is_err());
+        drop(open);
+        assert!(std::fs::read(&path).unwrap() == *old);
+        assert_eq!(
+            Identity::load_or_create(&profile)
+                .unwrap()
+                .signed_prekey_gen(),
+            0
+        );
+    }
+
+    #[test]
+    fn temporary_identity_is_private_before_any_secret_is_written() {
+        let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
+        write_identity_with(&profile, b"test data", |stage, path| {
+            if stage == IdentityWriteStage::Protected {
+                assert_eq!(std::fs::metadata(path)?.len(), 0);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+                }
+                #[cfg(windows)]
+                {
+                    let acl = std::process::Command::new("icacls").arg(path).output()?;
+                    assert!(acl.status.success());
+                    assert!(!String::from_utf8_lossy(&acl.stdout).contains("(I)"));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[cfg(windows)]
     #[test]
@@ -598,8 +813,25 @@ mod tests {
         // stripped (no inherited broad ACEs) so only the owner can read the
         // private key — the Windows analogue of the Unix 0600.
         let dir = tempdir().unwrap();
-        Identity::generate().save(dir.path()).unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
+        let mut identity = Identity::generate();
+        identity.save(&profile).unwrap();
+        identity.rotate_signed_prekey().unwrap();
+        identity.save(&profile).unwrap();
         let path = dir.path().join("identity.json");
+        // Restored files can inherit broad permissions again. Loading must
+        // enforce the same permission policy without rewriting the identity.
+        assert!(std::process::Command::new("icacls")
+            .arg(&path)
+            .arg("/inheritance:e")
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(
+            Identity::load_or_create(&profile).unwrap().peer_id(),
+            identity.peer_id()
+        );
         let out = std::process::Command::new("icacls")
             .arg(path.as_os_str())
             .output()
@@ -614,7 +846,11 @@ mod tests {
             acl
         );
         // Belt-and-suspenders: no broad principals retain access.
-        assert!(!acl.contains("Everyone"), "Everyone must not have access: {}", acl);
+        assert!(
+            !acl.contains("Everyone"),
+            "Everyone must not have access: {}",
+            acl
+        );
         assert!(
             !acl.contains("BUILTIN\\Users"),
             "BUILTIN\\Users must not have access: {}",
@@ -672,17 +908,23 @@ mod tests {
         assert!(id.prev_x25519_public().is_none());
         let old_pub = *id.x25519_public().as_bytes();
 
-        id.rotate_signed_prekey();
+        id.rotate_signed_prekey().unwrap();
 
         assert_eq!(id.signed_prekey_gen(), 1);
-        assert_ne!(*id.x25519_public().as_bytes(), old_pub, "current prekey rotated");
+        assert_ne!(
+            *id.x25519_public().as_bytes(),
+            old_pub,
+            "current prekey rotated"
+        );
         assert_eq!(
             id.prev_x25519_public().map(|p| *p.as_bytes()),
             Some(old_pub),
             "previous == the old current"
         );
         // secret_for_prekey_pub resolves both current and previous, nothing else.
-        assert!(id.secret_for_prekey_pub(id.x25519_public().as_bytes()).is_some());
+        assert!(id
+            .secret_for_prekey_pub(id.x25519_public().as_bytes())
+            .is_some());
         assert!(id.secret_for_prekey_pub(&old_pub).is_some());
         assert!(id.secret_for_prekey_pub(&[0u8; 32]).is_none());
     }
@@ -690,10 +932,11 @@ mod tests {
     #[test]
     fn save_and_load_roundtrip_preserves_all_fields() {
         let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
         let original = Identity::generate();
-        original.save(dir.path()).unwrap();
+        original.save(&profile).unwrap();
 
-        let loaded = Identity::load_or_create(dir.path()).unwrap();
+        let loaded = Identity::load_or_create(&profile).unwrap();
         assert_eq!(loaded.peer_id(), original.peer_id());
         assert_eq!(
             loaded.x25519_public().as_bytes(),
@@ -708,6 +951,7 @@ mod tests {
     #[test]
     fn migrates_old_identity_file_without_prekey() {
         let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
         // Write an "old" identity.json (only the Ed25519 fields).
         let signing_key = SigningKey::generate(&mut OsRng);
         let old = serde_json::json!({
@@ -721,7 +965,7 @@ mod tests {
         .unwrap();
 
         // Load — should succeed AND fill in the prekey.
-        let loaded = Identity::load_or_create(dir.path()).unwrap();
+        let loaded = Identity::load_or_create(&profile).unwrap();
         loaded
             .verifying_key()
             .verify_strict(
@@ -739,7 +983,7 @@ mod tests {
         assert_eq!(loaded.peer_id(), expected_pid);
 
         // Re-loading hits the all-fields-present path and stays stable.
-        let reloaded = Identity::load_or_create(dir.path()).unwrap();
+        let reloaded = Identity::load_or_create(&profile).unwrap();
         assert_eq!(
             reloaded.x25519_public().as_bytes(),
             loaded.x25519_public().as_bytes()
@@ -763,10 +1007,11 @@ mod tests {
     #[test]
     fn save_and_load_roundtrip_preserves_ml_kem_fields() {
         let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
         let original = Identity::generate();
-        original.save(dir.path()).unwrap();
+        original.save(&profile).unwrap();
 
-        let loaded = Identity::load_or_create(dir.path()).unwrap();
+        let loaded = Identity::load_or_create(&profile).unwrap();
         assert_eq!(loaded.peer_id(), original.peer_id());
         assert_eq!(loaded.ml_kem_ek_bytes(), original.ml_kem_ek_bytes());
         assert_eq!(loaded.ml_kem_dk_bytes(), original.ml_kem_dk_bytes());
@@ -780,20 +1025,24 @@ mod tests {
     fn migrates_pre_pq_identity_file() {
         // Pre-Phase-2 identity file has X25519 fields but no ML-KEM.
         let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
         let original = Identity::generate();
-        original.save(dir.path()).unwrap();
+        original.save(&profile).unwrap();
 
         // Strip the ML-KEM fields manually to simulate a Phase 1 file.
         let path = dir.path().join("identity.json");
         let mut file: IdentityFile =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file.prekey_format = None;
+        file.prekey_lifetime = None;
+        file.retained_prekeys = None;
         file.ml_kem_dk = None;
         file.ml_kem_ek = None;
         file.ml_kem_signature = None;
         std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
 
         // Load — should re-fill ML-KEM, preserve PeerId + X25519.
-        let migrated = Identity::load_or_create(dir.path()).unwrap();
+        let migrated = Identity::load_or_create(&profile).unwrap();
         assert_eq!(migrated.peer_id(), original.peer_id());
         assert_eq!(
             migrated.x25519_public().as_bytes(),
@@ -812,10 +1061,11 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_ml_kem_signature_is_regenerated() {
+    fn corrupt_ml_kem_signature_fails_closed_without_replacement() {
         let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
         let original = Identity::generate();
-        original.save(dir.path()).unwrap();
+        original.save(&profile).unwrap();
 
         let path = dir.path().join("identity.json");
         let mut file: IdentityFile =
@@ -825,24 +1075,17 @@ mod tests {
         file.ml_kem_signature = Some(sig);
         std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
 
-        let loaded = Identity::load_or_create(dir.path()).unwrap();
-        // Same PeerId, but ML-KEM keypair regenerated (bytes differ).
-        assert_eq!(loaded.peer_id(), original.peer_id());
-        assert_ne!(loaded.ml_kem_ek_bytes(), original.ml_kem_ek_bytes());
-        loaded
-            .verifying_key()
-            .verify_strict(
-                &ml_kem_prekey_signing_bytes(loaded.ml_kem_ek_bytes()),
-                loaded.ml_kem_signature(),
-            )
-            .expect("regenerated ML-KEM signature must verify");
+        let bytes = zeroize::Zeroizing::new(std::fs::read(&path).unwrap());
+        assert!(Identity::load_or_create(&profile).is_err());
+        assert!(std::fs::read(path).unwrap() == *bytes);
     }
 
     #[test]
-    fn corrupt_prekey_signature_is_regenerated() {
+    fn corrupt_prekey_signature_fails_closed_without_replacement() {
         let dir = tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
         let original = Identity::generate();
-        original.save(dir.path()).unwrap();
+        original.save(&profile).unwrap();
 
         // Tamper: flip a bit in the saved x25519_signature.
         let path = dir.path().join("identity.json");
@@ -853,20 +1096,8 @@ mod tests {
         file.x25519_signature = Some(sig);
         std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
 
-        let loaded = Identity::load_or_create(dir.path()).unwrap();
-        // Same PeerId (we kept the Ed25519 key) but the prekey is new.
-        assert_eq!(loaded.peer_id(), original.peer_id());
-        assert_ne!(
-            loaded.x25519_signature().to_bytes(),
-            original.x25519_signature().to_bytes()
-        );
-        // And the regenerated signature verifies.
-        loaded
-            .verifying_key()
-            .verify_strict(
-                &prekey_signing_bytes(loaded.x25519_public().as_bytes()),
-                loaded.x25519_signature(),
-            )
-            .expect("regenerated signature must verify");
+        let bytes = zeroize::Zeroizing::new(std::fs::read(&path).unwrap());
+        assert!(Identity::load_or_create(&profile).is_err());
+        assert!(std::fs::read(path).unwrap() == *bytes);
     }
 }

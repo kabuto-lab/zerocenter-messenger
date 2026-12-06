@@ -4,35 +4,18 @@
 //! needs a way to find SOME peer in order to join the network. This
 //! module hands the node a list of dial-able multiaddrs at startup.
 //!
-//! Resolution order (each source is queried; results merged + deduped):
-//!
-//! 1. **CLI `--bootstrap`** (highest priority, user override; handled
-//!    in `entry.rs` / `node.rs`, not here).
-//! 2. **Local PEX cache** — last N "good" peers we successfully
-//!    exchanged with, persisted in `peer_cache` SQLite table.
-//! 3. **Signed HTTPS manifest** at
-//!    `https://bootstrap.me55.network/manifest.json`. Ed25519 signature
-//!    over the canonical JSON bytes verified against the pinned
-//!    [`MAINTAINER_PUBKEY`] before any entries are used. Soft failure:
-//!    network unreachable → skip, log, fall through.
-//! 4. **DNSADDR TXT lookup** at
-//!    `_dnsaddr.bootstrap.me55.network`. Treated as best-effort
-//!    discovery — entries from this source are NOT signature-verified
-//!    (DNS doesn't carry our signature), so they are merged in only
-//!    when other sources have provided no peers OR the user opts in
-//!    via a future `--dnsaddr-bootstrap` flag (not yet wired). For
-//!    now: helpful fallback, never primary.
-//! 5. **Hardcoded fallback** — [`DEFAULT_BOOTSTRAPS`]. Updated per
-//!    release; deliberately a small set so the binary doesn't carry a
-//!    stale 50-entry list.
+//! Admission priority: CLI, signed HTTPS manifest, hardcoded seeds, local
+//! PEX cache, then unsigned DNSADDR. The bounded coordinator in core admits
+//! DNS only after observed failures of every higher-tier candidate. A
+//! nonempty dead seed list does not suppress fallback. Each source is
+//! bounded and deduplicated. Manifest network/validation failures fall
+//! through; an enforced minimum version on a valid manifest fails startup.
 
 use anyhow::{anyhow, Result};
 use libp2p::Multiaddr;
 use serde::Deserialize;
 
-/// Hardcoded default bootstrap+relay multiaddrs. Empty placeholder in
-/// development — populated for releases once we have public nodes
-/// (Beget VPS + Oracle Cloud Free) running with stable PeerIds.
+/// Hardcoded fallback bootstrap+relay multiaddrs with persistent PeerIds.
 ///
 /// Each entry must include the `/p2p/<PeerId>` suffix so it can be
 /// added to the Kademlia routing table without an extra resolution
@@ -42,25 +25,27 @@ pub const DEFAULT_BOOTSTRAPS: &[&str] = &[
     // now; will move behind /dns4/bootstrap-1.me55.network once DNS
     // is set up so the node can be moved without rebuilding clients.
     "/ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9",
-    // Future slots (uncomment + replace when added):
-    // "/dns4/bootstrap-2.me55.network/tcp/4001/p2p/12D3KooW...",
-    // "/dns4/bootstrap-3.me55.network/tcp/4001/p2p/12D3KooW...",
+    // Standby — Zomro, separate persistent identity, provisioned 2026-10-27.
+    "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
 ];
 
 /// Pinned Ed25519 public key of the project maintainer. Used to verify
-/// the detached signature on the fetched bootstrap manifest. Placeholder
-/// of all-zeros pre-release; once the maintainer keypair is generated
-/// via `tools/sign-manifest.sh keygen` the real pubkey gets pasted here
-/// and the binary is rebuilt.
-pub const MAINTAINER_PUBKEY: [u8; 32] = [0u8; 32];
+/// the detached signature on the fetched bootstrap manifest. Generated with
+/// me55-tools on 2026-10-27 at the owner's explicit request; provenance and
+/// public signing proof live in ops/bootstrap/. Private material is outside
+/// this repository and is never shipped with clients.
+pub const MAINTAINER_PUBKEY: [u8; 32] = [
+    0xbb, 0x3a, 0x2b, 0xf7, 0x7a, 0xc4, 0xb9, 0xc7, 0x97, 0xca, 0x0d, 0x1d, 0xb5, 0xd1, 0x7c, 0x8d,
+    0xea, 0xcb, 0x47, 0x9a, 0x0d, 0xe5, 0xb3, 0xe4, 0x67, 0xff, 0x94, 0xf5, 0x09, 0x63, 0x97, 0x7b,
+];
 
 /// Default DNSADDR TXT domain. Queried via the system DNS resolver
 /// (`hickory-resolver`). Resolution failure is treated as "no entries"
 /// — fine on hostile / DNS-blocked networks.
-pub const DEFAULT_DNSADDR_DOMAIN: &str = "_dnsaddr.bootstrap.me55.network";
+pub const DEFAULT_DNSADDR_DOMAIN: &str = "_dnsaddr.xn--h1aaqp8c.xn--p1ai";
 
 /// Default URL for the signed HTTPS manifest.
-pub const DEFAULT_MANIFEST_URL: &str = "https://bootstrap.me55.network/manifest.json";
+pub const DEFAULT_MANIFEST_URL: &str = "https://xn--h1aaqp8c.xn--p1ai/me55/bootstrap/manifest.json";
 
 /// One entry in the bootstrap manifest.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -97,25 +82,104 @@ pub struct BootstrapManifest {
     /// loud upgrade-recommended warning. Empty = no minimum.
     #[serde(default)]
     pub min_client_version: String,
+    #[serde(default)]
+    pub roles:Vec<MailboxRole>,
+    /// Additive HTTPS camouflage endpoints (HC06 / D08). Legacy parsers ignore.
+    #[serde(default)]
+    pub https_endpoints: Vec<HttpsEndpointEntry>,
+}
+
+#[derive(Debug,Clone,Deserialize,PartialEq,Eq)]
+pub struct MailboxRole {
+    pub multiaddr:String,
+    pub protocol:String,
+    pub max_record_bytes:u32,
+    pub max_retention_secs:u64,
+}
+
+/// Signed WSS endpoint advertisement (manifest v1 additive field).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct HttpsEndpointEntry {
+    pub peer_id: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default = "default_wss_path")]
+    pub path: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+fn default_wss_path() -> String {
+    "/me55/transport/v1".to_string()
+}
+
+impl HttpsEndpointEntry {
+    /// Typed encoding preserves the path as one WSS protocol value.
+    pub fn multiaddr(&self) -> Result<Multiaddr> {
+        use libp2p::multiaddr::Protocol;
+        Ok(Multiaddr::empty()
+            .with(Protocol::Dns4(self.host.to_ascii_lowercase().into()))
+            .with(Protocol::Tcp(self.port))
+            .with(Protocol::Wss(self.path.clone().into()))
+            .with(Protocol::P2p(self.peer_id.parse()?)))
+    }
+}
+
+/// The running product has a single pinned discovery source. Synthetic trust
+/// material is available only to in-crate tests, never Config/CLI/IPC or releases.
+pub(crate) enum ManifestSource {
+    Production,
+    #[cfg(test)]
+    Lab(LabManifestSource),
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct LabManifestSource {
+    pub url: String,
+    pub pinned: [u8; 32],
+    pub trust_ders: Vec<Vec<u8>>,
+    pub allow_lab_ports: bool,
+}
+
+pub(crate) async fn fetch_for_source(source: &ManifestSource) -> Result<BootstrapManifest> {
+    match source {
+        ManifestSource::Production => fetch_signed_manifest(DEFAULT_MANIFEST_URL, &MAINTAINER_PUBKEY).await,
+        #[cfg(test)]
+        ManifestSource::Lab(source) => fetch_signed_manifest_lab(source).await,
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn fetch_signed_manifest_lab(source: &LabManifestSource) -> Result<BootstrapManifest> {
+    fetch_manifest_inner(&source.url, &source.pinned, &source.trust_ders, source.allow_lab_ports).await
 }
 
 /// F35 (WP-N): is client `current` semver strictly below `floor`? Empty floor =
-/// no minimum = false. Parses `major.minor.patch` (ignoring any `-pre`/`+build`
-/// suffix); unparseable components count as 0. Pure, for unit-testing.
+/// no minimum = false. Malformed versions fail closed; prerelease precedence
+/// follows SemVer instead of treating an RC as its stable release.
 pub fn client_below_floor(current: &str, floor: &str) -> bool {
     if floor.trim().is_empty() {
         return false;
     }
-    fn parse(v: &str) -> (u32, u32, u32) {
-        let core = v.trim().split(['-', '+']).next().unwrap_or("");
-        let mut it = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-        (
-            it.next().unwrap_or(0),
-            it.next().unwrap_or(0),
-            it.next().unwrap_or(0),
-        )
+    match (
+        semver::Version::parse(current.trim()),
+        semver::Version::parse(floor.trim()),
+    ) {
+        (Ok(current), Ok(floor)) => current.cmp_precedence(&floor).is_lt(),
+        _ => true,
     }
-    parse(current) < parse(floor)
+}
+
+/// Enforced policy rejects the whole network startup, not only one source list
+/// followed by a silent hardcoded/PEX bypass. Returns whether warn-only is below.
+pub fn check_minimum_version(current: &str, floor: &str, enforce: bool) -> Result<bool> {
+    let below = client_below_floor(current, floor);
+    anyhow::ensure!(
+        !enforce || !below,
+        "Client {current} is below signed network minimum {floor}; upgrade required"
+    );
+    Ok(below)
 }
 
 /// Reasonable cap on manifest size. The signed JSON has no reason to
@@ -154,28 +218,47 @@ pub async fn dnsaddr_lookup(domain: &str) -> Vec<Multiaddr> {
 
     // Default to system resolver config — `from_system_conf` may fail
     // on platforms without /etc/resolv.conf or equivalent. Fall back
-    // to Cloudflare DoH endpoints in that case (no extra dep needed:
-    // hickory ships `ResolverConfig::cloudflare()` etc).
+    // to Cloudflare UDP/TCP DNS in that case. This is NOT DoH and does not
+    // establish a process-wide 443-only or VPN-aware resolver guarantee.
     let resolver = match TokioAsyncResolver::tokio_from_system_conf() {
         Ok(r) => r,
-        Err(_) => {
-            TokioAsyncResolver::tokio(ResolverConfig::cloudflare(), ResolverOpts::default())
-        }
+        Err(_) => TokioAsyncResolver::tokio(ResolverConfig::cloudflare(), ResolverOpts::default()),
     };
-    let Ok(response) = resolver.txt_lookup(domain).await else {
+    let Ok(Ok(response)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        resolver.txt_lookup(domain),
+    )
+    .await
+    else {
         return Vec::new();
     };
 
     let mut out = Vec::new();
     for record in response.iter() {
-        for chunk in record.txt_data() {
-            // TXT values can be split across multiple <character-string>
-            // chunks; concatenate then parse.
-            let s = std::str::from_utf8(chunk).unwrap_or("");
-            if let Some(addr_str) = s.strip_prefix("dnsaddr=") {
-                if let Ok(addr) = addr_str.parse::<Multiaddr>() {
-                    out.push(addr);
-                }
+        if out.len() >= 32 {
+            tracing::warn!("DNSADDR candidate limit reached");
+            break;
+        }
+        if record
+            .txt_data()
+            .iter()
+            .map(|chunk| chunk.len())
+            .sum::<usize>()
+            > 1024
+        {
+            continue;
+        }
+        let joined: Vec<u8> = record
+            .txt_data()
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        if let Ok(s) = std::str::from_utf8(&joined) {
+            if let Some(addr) = s
+                .strip_prefix("dnsaddr=")
+                .and_then(|s| seed_address(s).ok())
+            {
+                out.push(addr);
             }
         }
     }
@@ -192,8 +275,15 @@ pub async fn fetch_signed_manifest(
     url: &str,
     pinned_pubkey: &[u8; 32],
 ) -> Result<BootstrapManifest> {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    fetch_manifest_inner(url, pinned_pubkey, &[], false).await
+}
 
+async fn fetch_manifest_inner(
+    url: &str,
+    pinned_pubkey: &[u8; 32],
+    extra_trust: &[Vec<u8>],
+    allow_lab_ports: bool,
+) -> Result<BootstrapManifest> {
     // Refuse to do anything if the pinned key is the all-zero
     // placeholder — that would mean accepting a manifest signed by
     // anybody, which is worse than no manifest at all.
@@ -203,75 +293,241 @@ pub async fn fetch_signed_manifest(
         ));
     }
 
-    let client = reqwest::Client::builder()
+    anyhow::ensure!(url.len() <= 2048 && !url.bytes().any(|b| b.is_ascii_control()), "invalid manifest URL");
+    let url = reqwest::Url::parse(url)?;
+    anyhow::ensure!(
+        url.scheme() == "https" && url.host_str().is_some()
+            && url.username().is_empty() && url.password().is_none()
+            && url.query().is_none() && url.fragment().is_none()
+            && crate::network::admission::valid_ws_path(url.path())
+            && (allow_lab_ports || url.port_or_known_default() == Some(443)),
+        "manifest URL requires a fixed HTTPS origin without credentials/query/fragment"
+    );
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
-        .build()?;
+        .http1_only();
+    for certificate in extra_trust {
+        builder = builder.add_root_certificate(reqwest::Certificate::from_der(certificate)?);
+    }
+    #[cfg(test)]
+    if !extra_trust.is_empty() { builder = builder.no_proxy(); }
+    let client = builder.build()?;
 
     // Manifest body
-    let resp = client.get(url).send().await?;
+    let resp = client.get(url.clone()).send().await?;
     if !resp.status().is_success() {
         return Err(anyhow!("manifest fetch HTTP {}", resp.status()));
     }
-    let body = resp.bytes().await?;
-    if body.len() > MAX_MANIFEST_BYTES {
-        return Err(anyhow!(
-            "manifest body too large: {} > {}",
-            body.len(),
-            MAX_MANIFEST_BYTES
-        ));
-    }
+    let body = read_bounded(resp, MAX_MANIFEST_BYTES).await?;
 
     // Detached signature, raw 64 bytes
-    let sig_url = format!("{}.sig", url);
-    let sig_resp = client.get(&sig_url).send().await?;
+    let mut sig_url = url.clone();
+    sig_url.set_path(&format!("{}.sig", url.path()));
+    let sig_resp = client.get(sig_url).send().await?;
     if !sig_resp.status().is_success() {
         return Err(anyhow!("manifest sig fetch HTTP {}", sig_resp.status()));
     }
-    let sig_bytes = sig_resp.bytes().await?;
+    let sig_bytes = read_bounded(sig_resp, 64).await?;
     if sig_bytes.len() != 64 {
         return Err(anyhow!(
             "manifest sig wrong length: got {} expected 64",
             sig_bytes.len()
         ));
     }
-    let mut sig_arr = [0u8; 64];
-    sig_arr.copy_from_slice(&sig_bytes);
-
-    let verifying = VerifyingKey::from_bytes(pinned_pubkey)
-        .map_err(|e| anyhow!("pinned pubkey decode: {}", e))?;
-    let sig = Signature::from_bytes(&sig_arr);
-    verifying
-        .verify(&body, &sig)
-        .map_err(|_| anyhow!("manifest signature did not verify against pinned pubkey"))?;
-
-    // Parse + sanity-check
-    let manifest: BootstrapManifest = serde_json::from_slice(&body)
-        .map_err(|e| anyhow!("manifest JSON parse: {}", e))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    if manifest.expires_at < now {
-        return Err(anyhow!(
-            "manifest expired at {} (now {})",
-            manifest.expires_at,
-            now
-        ));
+    verify_manifest_bytes_inner(&body, &sig_bytes, pinned_pubkey, now, allow_lab_ports)
+}
+
+async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= limit as u64),
+        "manifest response too large"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= limit.saturating_sub(body.len()),
+            "manifest response too large"
+        );
+        body.extend_from_slice(&chunk);
     }
-    if (now - manifest.issued_at) > MAX_MANIFEST_AGE_SECS {
-        return Err(anyhow!(
-            "manifest issued_at too old: {} (now {}, max age {}s)",
-            manifest.issued_at,
-            now,
-            MAX_MANIFEST_AGE_SECS
-        ));
+    Ok(body)
+}
+
+/// Validate one TCP-capable seed with a single final peer identity.
+pub fn seed_address(value: &str) -> Result<Multiaddr> {
+    use libp2p::multiaddr::Protocol;
+    anyhow::ensure!(value.len() <= 1024, "seed address too long");
+    let address: Multiaddr = value.parse()?;
+    if value.len() > 512 {
+        // The extra budget is only for a typed canonical WSS endpoint, not a
+        // blanket expansion of untrusted Legacy/DNSADDR/PEX seed grammar.
+        anyhow::ensure!(matches!(crate::network::admission::classify(&address),
+            crate::network::admission::AddrClass::Wss { peer: Some(_), .. }), "legacy seed address too long");
+        crate::network::admission::admit_dial(crate::network::TransportPolicy::HttpsOnly, &address,
+            crate::network::admission::AdmitOpts { allow_non_443: true, privileged_ingress: false })?;
+    }
+    let mut transport = address.clone();
+    anyhow::ensure!(
+        matches!(transport.pop(), Some(Protocol::P2p(_))),
+        "seed must end in /p2p/<PeerId>"
+    );
+    anyhow::ensure!(
+        transport.iter().any(|p| matches!(p, Protocol::Tcp(_)))
+            && !transport
+                .iter()
+                .any(|p| matches!(p, Protocol::P2p(_) | Protocol::P2pCircuit)),
+        "unsupported seed transport"
+    );
+    Ok(address)
+}
+
+/// Canonicalise our own cache writeback and legacy repeated identical suffixes.
+/// Other embedded identities are not removed and fail strict seed validation.
+pub fn with_peer_suffix(mut address: Multiaddr, peer: libp2p::PeerId) -> Multiaddr {
+    use libp2p::multiaddr::Protocol;
+    while matches!(address.iter().last(), Some(Protocol::P2p(pid)) if pid == peer) {
+        address.pop();
+    }
+    address.push(Protocol::P2p(peer));
+    address
+}
+
+/// Existing detached Ed25519/v1 format, with bounded shape and time checks.
+pub fn verify_manifest_bytes(
+    body: &[u8],
+    signature: &[u8],
+    pinned: &[u8; 32],
+    now: i64,
+) -> Result<BootstrapManifest> {
+    verify_manifest_bytes_inner(body, signature, pinned, now, false)
+}
+
+fn verify_manifest_bytes_inner(
+    body: &[u8], signature: &[u8], pinned: &[u8; 32], now: i64, allow_lab_ports: bool,
+) -> Result<BootstrapManifest> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    anyhow::ensure!(
+        pinned != &[0; 32],
+        "MAINTAINER_PUBKEY is the placeholder zero"
+    );
+    anyhow::ensure!(body.len() <= MAX_MANIFEST_BYTES, "manifest body too large");
+    let signature: [u8; 64] = signature
+        .try_into()
+        .map_err(|_| anyhow!("manifest signature must be 64 bytes"))?;
+    VerifyingKey::from_bytes(pinned)?
+        .verify(body, &Signature::from_bytes(&signature))
+        .map_err(|_| anyhow!("manifest signature did not verify against pinned pubkey"))?;
+    let mut manifest: BootstrapManifest = serde_json::from_slice(body)?;
+    anyhow::ensure!(manifest.version == 1, "unsupported manifest version");
+    anyhow::ensure!(
+        manifest.issued_at > 0
+            && manifest.issued_at <= now.saturating_add(300)
+            && now.saturating_sub(manifest.issued_at) <= MAX_MANIFEST_AGE_SECS,
+        "manifest issued_at outside allowed range"
+    );
+    anyhow::ensure!(
+        manifest.expires_at > now
+            && manifest.expires_at > manifest.issued_at
+            && manifest.expires_at.saturating_sub(manifest.issued_at) <= MAX_MANIFEST_AGE_SECS,
+        "manifest expired or invalid lifetime"
+    );
+    anyhow::ensure!(
+        !manifest.bootstraps.is_empty() && manifest.bootstraps.len() <= 32,
+        "manifest requires 1–32 seeds"
+    );
+    if !manifest.min_client_version.is_empty() {
+        semver::Version::parse(&manifest.min_client_version)
+            .map_err(|_| anyhow!("malformed minimum client version"))?;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for entry in &manifest.bootstraps {
+        seed_address(&entry.multiaddr)?;
+        anyhow::ensure!(seen.insert(&entry.multiaddr), "duplicate manifest seed");
+        anyhow::ensure!(
+            entry.regions.len() <= 8 && entry.regions.iter().all(|s| s.len() <= 16),
+            "region metadata too large"
+        );
+    }
+    anyhow::ensure!(manifest.roles.len()<=8,"too many manifest roles");
+    let mut keepers=std::collections::HashSet::new();
+    for role in &manifest.roles {
+        let mut address=seed_address(&role.multiaddr)?;
+        let Some(libp2p::multiaddr::Protocol::P2p(peer))=address.pop() else {unreachable!()};
+        anyhow::ensure!(keepers.insert(peer) && role.protocol=="/ME55/mailbox/1.0.0"
+            && role.max_record_bytes==crate::protocol::mailbox::MAX_WIRE as u32
+            && role.max_retention_secs==crate::protocol::prekey::MAX_ENVELOPE_LIFETIME as u64,
+            "unsupported or duplicate keeper role");
+        let hash=peer.as_ref();anyhow::ensure!(hash.code()==0,"keeper requires inline Ed25519 identity");
+        libp2p::identity::PublicKey::try_decode_protobuf(hash.digest())?.try_into_ed25519()?;
+    }
+    // HC06: optional https_endpoints — bounds + grammar; does not auto-enable HttpsOnly.
+    anyhow::ensure!(
+        manifest.https_endpoints.len() <= 16,
+        "too many https_endpoints (max 16)"
+    );
+    let mut https_peers = std::collections::HashSet::new();
+    let mut https_fingerprints = std::collections::HashSet::new();
+    for ep in &mut manifest.https_endpoints {
+        anyhow::ensure!(ep.port != 0 && (ep.port == 443 || allow_lab_ports), "https_endpoints port must be 443");
+        anyhow::ensure!(
+            crate::network::admission::valid_dns_host(&ep.host),
+            "invalid https_endpoints host"
+        );
+        ep.host.make_ascii_lowercase();
+        anyhow::ensure!(
+            crate::network::admission::valid_ws_path(&ep.path),
+            "invalid https_endpoints path"
+        );
+        anyhow::ensure!(!ep.roles.is_empty() && ep.roles.len() <= 4, "https endpoint requires 1–4 roles");
+        let mut role_names = std::collections::HashSet::new();
+        for r in &ep.roles {
+            anyhow::ensure!(
+                matches!(r.as_str(), "relay" | "mailbox" | "bootstrap" | "ingress") && role_names.insert(r),
+                "unsupported or duplicate https_endpoints role"
+            );
+        }
+        let peer: libp2p::PeerId = ep
+            .peer_id
+            .parse()
+            .map_err(|_| anyhow!("invalid https_endpoints peer_id"))?;
+        anyhow::ensure!(!ep.roles.iter().any(|role| role == "mailbox") || keepers.contains(&peer),
+            "HTTPS mailbox endpoint requires a matching signed keeper capability");
+        anyhow::ensure!(ep.multiaddr()?.to_string().len() <= 1024, "HTTPS endpoint too long");
+        https_peers.insert(peer);
+        anyhow::ensure!(
+            https_peers.len() <= 8,
+            "too many distinct https_endpoints peers (max 8)"
+        );
+        let fp = format!("{}|{}|{}|{}", ep.peer_id, ep.host.to_ascii_lowercase(), ep.port, ep.path);
+        anyhow::ensure!(https_fingerprints.insert(fp), "duplicate https_endpoints entry");
     }
     Ok(manifest)
 }
 
 #[cfg(test)]
+#[path = "bootstrap_tests.rs"]
+pub(crate) mod hardening_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_idn_and_ascii_manifest_url_are_identical() {
+        let idn = reqwest::Url::parse("https://этоии.рф/me55/bootstrap/manifest.json").unwrap();
+        assert_eq!(idn.as_str(), DEFAULT_MANIFEST_URL);
+        assert_eq!(idn.scheme(), "https");
+        assert_eq!(idn.host_str(), Some("xn--h1aaqp8c.xn--p1ai"));
+    }
 
     #[test]
     fn default_list_parses_cleanly() {
@@ -302,10 +558,20 @@ mod tests {
                     "added_at": 1748000000
                 }
             ],
-            "min_client_version": ""
+            "min_client_version": "",
+            "https_endpoints": [
+                {
+                    "peer_id": "12D3KooWQYhTKfcv2VyG6tBzqGUaTQbqM7sBJG9PsbcsW7BCsTvT",
+                    "host": "ingress.example.test",
+                    "port": 443,
+                    "path": "/me55/transport/v1",
+                    "roles": ["relay"]
+                }
+            ]
         }"#;
         let m: BootstrapManifest = serde_json::from_slice(json).unwrap();
         assert_eq!(m.version, 1);
+        assert_eq!(m.https_endpoints.len(), 1);
         assert_eq!(m.bootstraps.len(), 1);
         assert_eq!(m.bootstraps[0].regions, vec!["RU".to_string()]);
     }
@@ -337,6 +603,6 @@ mod tests {
         assert!(!client_below_floor("0.2.0", "0.1.9"));
         assert!(!client_below_floor("1.0.0", "1.0.0")); // equal is not "below"
         assert!(!client_below_floor("0.1.0", "")); // empty floor = no minimum
-        assert!(!client_below_floor("0.1.0-rc1", "0.1.0")); // pre-release suffix ignored
+        assert!(client_below_floor("0.1.0-rc1", "0.1.0"));
     }
 }

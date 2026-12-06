@@ -1,0 +1,233 @@
+/* Orbit — cool forest glass. Light is diffuse; controls sit just above the
+   surface. A hairline reflection replaces the previous carved bevels. */
+body[data-world=orbit] {
+  color-scheme: dark;
+  --canvas: #071614;
+  --surface: #0a1d1a;
+  --side: #0c211d;
+  --ink: #e5eee8;
+  --muted: #94afa2;
+  --line: #243d32;
+  --accent: #b7d6c3;
+  --accent-text: #10281c;
+  --selected: #1b3529;
+  --incoming: #12291f;
+  --outgoing: #254431;
+  --outgoing-ink: #e3eee4;
+  --warn: #e7cd9f;
+  --warn-bg: #2b2b1e;
+  --error: #eebbbb;
+  --error-bg: #342825;
+  --good: #a3c4af;
+  --control: #172e23;
+  --orbit-lift: 0 3px 10px #010c081a, inset 0 1px 0 #d8eee50a;
+  --orbit-press: inset 0 1px 2px #020f081a;
+  --depth: var(--orbit-lift);
+  --surface-depth: 0 26px 65px -24px #010b0880;
+  background: radial-gradient(circle 760px at 24% 12%, #31534412, transparent 78%), var(--canvas);
+}
+body[data-world=orbit] .app {
+  background:
+    radial-gradient(circle var(--light-radius, 670px) at 14% 24%,
+      #47796a26 0, #315d5016 36%, #20483f08 66%, transparent 100%),
+    radial-gradient(circle 620px at 98% 78%, #35606a0c, transparent 76%),
+    var(--surface);
+  box-shadow: var(--surface-depth), inset 0 1px 0 #d6eee40a;
+}
+.stage.phone { --light-radius: 420px; }
+body[data-world=orbit] :is(.studio-brand,.brand-mark) { color: #d5e5db; }
+body[data-world=orbit] .navigation { background: #0e211d94; border-color: #cee7d609; }
+body[data-world=orbit] .inbox { background: #09201b12; border-color: #cee7d609; }
+body[data-world=orbit] .conversation { background: transparent; }
+body[data-world=orbit] .chat-header {
+  background: #142b2285;
+  border-color: #cee7d60c;
+  box-shadow: 0 4px 16px #020d0808;
+}
+body[data-world=orbit] .worlds { background: #d0e9db05; box-shadow: inset 0 1px 0 #d7e8dc05; }
+body[data-world=orbit] :is(.worlds button[aria-pressed=true],.devices button[aria-pressed=true]) {
+  background: #b7d6c311; color: var(--ink); box-shadow: var(--orbit-lift);
+}
+body[data-world=orbit] :is(.icon-button,.compact-control,.filter,.devices button,
+  .secondary,.setting > .vk-icon:first-child,.landing-content .orb-mark) {
+  background: linear-gradient(180deg, #d9eee307, #b1d4bf03);
+  box-shadow: var(--orbit-lift);
+  color: #b5cbbd;
+  transition: background-color .18s ease, box-shadow .18s ease,
+    color .18s ease, transform .16s var(--ease);
+}
+body[data-world=orbit] :is(.icon-button,.compact-control,.filter,.secondary):hover:not(:disabled) {
+  background: #c7e3d30e; color: #e5eee8;
+  box-shadow: 0 4px 12px #010c0821, inset 0 1px 0 #e0f0e710;
+}
+body[data-world=orbit] :is(.compact-control.active,.filter.active) {
+  background: linear-gradient(180deg, #355a424d, #2547334d);
+  color: #d7e7db;
+  box-shadow: 0 2px 7px #020f091a, inset 0 1px 0 #dcefe014;
+}
+body[data-world=orbit] .nav-item {
+  background: transparent; box-shadow: none; color: #94afa2;
+  transition: color .18s ease, background-color .18s ease, transform .16s var(--ease);
+}
+body[data-world=orbit] .nav-item:hover { background: #c8e5d307; color: #dbeadf; }
+body[data-world=orbit] .nav-item.active {
+  background: linear-gradient(180deg, #bddcca13, #bddcca08);
+  color: #c9e1d1;
+  box-shadow: inset 0 1px 0 #e0f0e710;
+}
+body[data-world=orbit] .nav-item.active span { color: #dfede3; }
+body[data-world=orbit] :is(.search-wrap,.compact-search,.composer) {
+  background: linear-gradient(180deg, #1b3228e8, #172c22e8);
+  box-shadow: 0 3px 12px #020c0814, inset 0 1px 0 #def0e40b;
+}
+body[data-world=orbit] :is(.search-wrap,.compact-search,.composer):focus-within {
+  box-shadow: 0 3px 12px #020c0814, 0 0 0 1px #93bca57a;
+}
+body[data-world=orbit] .chat-row {
+  border-radius: 14px;
+  transition: background-color .18s ease, box-shadow .18s ease, transform .16s var(--ease);
+}
+body[data-world=orbit] .chat-row:hover { background: #c5e2d207; }
+body[data-world=orbit] .chat-row.selected {
+  background: linear-gradient(110deg, #b8d8bc0c, #b2d5cb04);
+  box-shadow: inset 0 1px 0 #e2f0e506;
+}
+body[data-world=orbit] .row-top strong { color: #dbe8df; font-weight: 600; }
+body[data-world=orbit] .row-bottom p { color: #b1c6b8; }
+body[data-world=orbit] .avatar {
+  border-radius: 50%;
+  background: linear-gradient(150deg, #2b4434, #1c3025);
+  color: #cddfcf;
+  box-shadow: inset 0 0 0 1px #d4e8d710, inset 0 3px 10px #cbe6ce05,
+    0 3px 9px #030e0817;
+  font-weight: 500;
+  letter-spacing: -.025em;
+}
+body[data-world=orbit] .chat-row .avatar { width: 48px; height: 48px; }
+body[data-world=orbit] .avatar.a { background: linear-gradient(150deg, #304b39, #203429); color: #d3e1cf; }
+body[data-world=orbit] .avatar.b { background: linear-gradient(150deg, #254b40, #19372e); color: #c9e2d5; }
+body[data-world=orbit] .avatar.c { background: linear-gradient(150deg, #424d32, #2a3524); color: #e0e3c7; }
+body[data-world=orbit] .avatar.d { background: linear-gradient(150deg, #2a4341, #1d302f); color: #c9deda; }
+body[data-world=orbit] .avatar.e { background: linear-gradient(150deg, #354b33, #243626); color: #d1e0c8; }
+body[data-world=orbit] .avatar.group { background: linear-gradient(150deg, #2a4532, #1c3023); color: #ccdfce; }
+body[data-world=orbit] .unread {
+  left: -7px; top: 3px;
+  min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 999px;
+  background: #3d624d; color: #eaf4e9;
+  box-shadow: inset 0 1px 0 #e1f1dc1a;
+  outline: 2px solid #13291d;
+  font-size: 10px; font-weight: 550;
+}
+body[data-world=orbit] .bubble {
+  background: linear-gradient(155deg, #1a33278c, #142b2180);
+  box-shadow: 0 3px 10px #020e090d, inset 0 1px 0 #d8eade06;
+}
+body[data-world=orbit] .mine .bubble {
+  background: linear-gradient(150deg, #2b4936, #254230);
+  color: var(--outgoing-ink);
+  box-shadow: 0 3px 10px #020e091a, inset 0 1px 0 #deebd90a;
+}
+body[data-world=orbit] :is(.send-button,.primary) {
+  background: linear-gradient(155deg, #adcdb6, #9cbea6);
+  color: #10291b;
+  box-shadow: 0 3px 9px #020f0a24, inset 0 1px 0 #edf6e833;
+}
+body[data-world=orbit] :is(.send-button,.primary):hover:not(:disabled) {
+  background: linear-gradient(155deg, #b9d6c0, #a7c8b0); filter: none;
+}
+body[data-world=orbit] .connection-button {
+  padding-left: 4px; padding-right: 4px; background: transparent; box-shadow: none;
+  color: #91ad9d;
+}
+body[data-world=orbit] .connection-button:hover { background: #d8ecdf04; }
+body[data-world=orbit] .connection-button .status-dot { width: 5px; height: 5px; }
+body[data-world=orbit] .connection-button > .vk-icon { opacity: .7; width: 14px; height: 14px; }
+body[data-world=orbit] .sheet-tabs button {
+  background: transparent; box-shadow: none; color: var(--muted);
+}
+body[data-world=orbit] .sheet-tabs button.active { background: #c6e1cd08; color: var(--ink); }
+body[data-world=orbit] .field input { background: #172e22; border-color: #38513f; box-shadow: none; }
+body[data-world=orbit] .id-code { background: #0d2318; box-shadow: inset 0 1px 0 #d7e9db08; }
+body[data-world=orbit] dialog {
+  background: radial-gradient(circle 420px at 15% 0, #789e7420, transparent 85%), #11271d;
+  box-shadow: 0 28px 80px #0008, inset 0 1px 0 #dfedda10;
+}
+body[data-world=orbit] dialog::backdrop { background: #010c08b3; }
+body[data-world=orbit] .qr-plate { box-shadow: 0 3px 12px #020d081a; }
+body[data-world=orbit] .swatch.orbit { background: #9fc4ac; }
+body[data-world=orbit] :is(.icon-button,.compact-control,.filter,.primary,
+  .secondary,.send-button,.devices button,.worlds button):active:not(:disabled) {
+  box-shadow: var(--orbit-press); transform: translateY(1px) scale(.985);
+}
+body[data-world=orbit] .nav-item:active:not(:disabled) { transform: scale(.985); }
+body[data-world=orbit] .chat-row:active:not(:disabled) { background: #bfdcc00c; transform: scale(.997); }
+
+@container (max-width:650px) {
+  .navigation { gap: 7px; padding-left: 11px; padding-right: 11px; }
+  .nav-item { padding-left: 4px; padding-right: 4px; }
+  .nav-item span { font-size: 10px; }
+  .compact-chats .compact-name { font-size: 11px; }
+  .compact-chats .row-avatar .avatar { border-radius: 13px; }
+  .header-person small { font-size: 10px; }
+  body[data-world=lumen] .navigation { background: #f0f2f8; border-top-color: #e6eaf4; }
+
+  body[data-world=orbit] .compact-toolbar {
+    margin: 0; padding: 10px 14px 8px; min-height: 66px;
+    background: linear-gradient(180deg, #203b326e, #10282099);
+    box-shadow: 0 5px 20px #030e0808, inset 0 -1px 0 #d7eadb08;
+  }
+  body[data-world=orbit] .compact-tools { gap: 5px; }
+  body[data-world=orbit] .compact-tools h1 {
+    font-size: 26px; font-weight: 600; letter-spacing: -.04em; color: #e9f0ea;
+  }
+  body[data-world=orbit] .compact-control { border-radius: 13px; color: #b9cec0; }
+  body[data-world=orbit] .compact-control svg { width: 21px; height: 21px; }
+  body[data-world=orbit] .compact-control.all-control { font-size: 12px; font-weight: 550; }
+  body[data-world=orbit] .compact-control.active { color: #dfecdf; }
+  body[data-world=orbit] .compact-search { inset: 10px 14px 8px; }
+  body[data-world=orbit] .compact-search .compact-control { background: transparent; box-shadow: none; }
+  body[data-world=orbit] .compact-chats .chat-list { padding: 5px 10px 6px; }
+  body[data-world=orbit] .compact-chats .chat-row {
+    padding: 10px 10px; margin: 1px 0; gap: 14px; min-height: 104px;
+  }
+  body[data-world=orbit] .compact-chats .chat-row:not(:last-child)::after {
+    content: ''; position: absolute; left: 84px; right: 10px; bottom: -1px;
+    height: 1px; background: #bcd7c506; pointer-events: none;
+  }
+  body[data-world=orbit] .compact-chats .row-identity { gap: 4px; }
+  body[data-world=orbit] .compact-chats .compact-name {
+    color: #d7e5dc; font-size: 11.5px; line-height: 15px; font-weight: 600; letter-spacing: -.02em;
+  }
+  body[data-world=orbit] .compact-chats .row-avatar .avatar {
+    border-radius: 50%; width: 48px; height: 48px; font-size: 15px;
+  }
+  body[data-world=orbit] .compact-chats .compact-time {
+    color: #90ab9c; font-size: 10.5px; line-height: 13px; letter-spacing: -.02em;
+  }
+  body[data-world=orbit] .compact-chats .row-bottom p {
+    color: #b5c9bc; font-size: 15px; font-weight: 400; line-height: 1.52; letter-spacing: -.015em;
+  }
+  body[data-world=orbit] .compact-chats .chat-row:has(.unread) .row-bottom p { color: #c5d7c9; }
+  body[data-world=orbit] .compact-chats .unread { left: -7px; top: 3px; }
+  body[data-world=orbit] .compact-chats .inbox-foot { margin: 0 22px 4px; }
+  body[data-world=orbit] .compact-chats .connection-button { min-height: 32px; font-size: 10.5px; }
+  body[data-world=orbit] .navigation {
+    gap: 6px; min-height: 74px;
+    padding: 8px 12px max(10px,env(safe-area-inset-bottom));
+    background: linear-gradient(180deg, #18352ed9, #10261fe8);
+    border-top: 0;
+    box-shadow: 0 -6px 22px #020d090a, inset 0 1px 0 #d3e9d911;
+  }
+  body[data-world=orbit] .nav-item { min-height: 54px; gap: 5px; border-radius: 14px; }
+  body[data-world=orbit] .nav-item > .vk-icon { width: 23px; height: 23px; }
+  body[data-world=orbit] .nav-item span { font-size: 10.5px; line-height: 14px; font-weight: 450; }
+  body[data-world=orbit] .nav-item.active span { font-weight: 550; }
+  @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
+    body[data-world=orbit] :is(.compact-toolbar,.navigation) {
+      -webkit-backdrop-filter: blur(12px) saturate(105%);
+      backdrop-filter: blur(12px) saturate(105%);
+    }
+  }
+}
+@media(max-width:760px) { .stage { --light-radius: 420px; } }

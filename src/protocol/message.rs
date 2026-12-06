@@ -2,6 +2,9 @@ use libp2p::identity::Keypair;
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::StaticSecret;
+#[path = "message_v2.rs"]
+mod envelope_v2;
+pub use envelope_v2::EnvelopeV2;
 
 /// Domain-separator tag for direct-message signatures. Prevents a signature
 /// produced under a different protocol (or a future revision of this one)
@@ -35,6 +38,16 @@ const SEALED_DOMAIN_SEPARATOR: &[u8] = b"ME55-sealed-dm-v1";
 /// ratchet-decrypt and route accordingly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EncryptedPayload {
+    #[serde(default = "legacy_version", skip_serializing_if = "is_legacy_version")]
+    pub ad_ver: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_prekey: Option<super::prekey::PrekeyLocator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x3dh_identity: Option<super::prekey::SignedPrekeyRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x3dh_responder: Option<super::prekey::PrekeyLocator>,
     /// Sender's current DH ratchet pubkey.
     pub dh: [u8; 32],
     /// Length of the previous sending chain (`PN` in the Signal spec).
@@ -76,10 +89,19 @@ pub struct EncryptedPayload {
     /// `ml_kem_ct: None` means the session uses classical X3DH only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ml_kem_ct: Option<Vec<u8>>,
+    /// P06 repair transcript. Bound by the repaired-session AD, never an SID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_tag: Option<[u8; 32]>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
+}
+fn legacy_version() -> u8 {
+    1
+}
+fn is_legacy_version(v: &u8) -> bool {
+    *v == 1
 }
 
 impl EncryptedPayload {
@@ -95,6 +117,10 @@ impl EncryptedPayload {
 /// these into `anyhow::Error`.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
+    #[error("invalid envelope metadata: {0}")]
+    InvalidMetadata(&'static str),
+    #[error("message expired before encryption completed")]
+    Expired,
     #[error("serialization failed: {0}")]
     Serde(#[from] serde_json::Error),
 
@@ -151,6 +177,10 @@ pub enum ProtocolError {
 /// caller inspects [`Self::is_sealed`] to pick the right path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtocolMessage {
+    #[serde(default = "legacy_version", skip_serializing_if = "is_legacy_version")]
+    pub ver: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_prekey: Option<super::prekey::PrekeyLocator>,
     /// Recipient identifier (PeerId bytes). Always clear — needed for
     /// libp2p routing and (for DHT-mailbox) `slot_kad_key` derivation.
     pub to: Vec<u8>,
@@ -208,6 +238,57 @@ pub enum MessageType {
 }
 
 impl ProtocolMessage {
+    /// Build a DM with the original durable intent's expiry. Expiry is set
+    /// BEFORE signing/sealing; retries must reuse the returned wire bytes.
+    pub fn new_dm_expiring(
+        to: Vec<u8>,
+        sender: Vec<u8>,
+        payload: Vec<u8>,
+        keypair: &Keypair,
+        recipient_prekey: Option<&[u8; 32]>,
+        deniable: bool,
+        expires_at: i64,
+    ) -> Result<Self, ProtocolError> {
+        let now = current_timestamp();
+        if expires_at <= now {
+            return Err(ProtocolError::Expired);
+        }
+        let mut msg = Self {
+            ver: 1,
+            recipient_prekey: None,
+            to,
+            from: Vec::new(),
+            sealed_sender: Vec::new(),
+            payload,
+            timestamp: now,
+            ttl: expires_at.saturating_sub(now),
+            msg_type: MessageType::Direct,
+            signature: Vec::new(),
+        };
+        if let Some(prekey) = recipient_prekey {
+            let sig = if deniable {
+                Vec::new()
+            } else {
+                keypair
+                    .sign(&msg.sealed_signing_bytes(&sender))
+                    .map_err(|e| ProtocolError::InvalidSender(e.to_string()))?
+            };
+            let mut cert = Vec::new();
+            push_bytes(&mut cert, &sender);
+            push_bytes(&mut cert, &sig);
+            msg.sealed_sender = crate::crypto::sealed::seal_sender_cert(prekey, &cert)
+                .map_err(|e| ProtocolError::SealDecryptFailed(e.to_string()))?;
+        } else {
+            msg.from = sender;
+            if !deniable {
+                msg.signature = keypair
+                    .sign(&msg.direct_signing_bytes())
+                    .map_err(|e| ProtocolError::InvalidSender(e.to_string()))?;
+            }
+        }
+        Ok(msg)
+    }
+
     /// Build and sign a new direct (legacy) message.
     ///
     /// The sender's libp2p [`Keypair`] must correspond to the `from` PeerId,
@@ -219,6 +300,8 @@ impl ProtocolMessage {
         keypair: &Keypair,
     ) -> Result<Self, ProtocolError> {
         let mut msg = Self {
+            ver: 1,
+            recipient_prekey: None,
             to,
             from,
             sealed_sender: Vec::new(),
@@ -258,6 +341,8 @@ impl ProtocolMessage {
     /// (they'd otherwise reject with `MissingSignature`).
     pub fn new_direct_deniable(to: Vec<u8>, from: Vec<u8>, payload: Vec<u8>) -> Self {
         Self {
+            ver: 1,
+            recipient_prekey: None,
             to,
             from,
             sealed_sender: Vec::new(),
@@ -283,6 +368,8 @@ impl ProtocolMessage {
         recipient_x25519_pub: &[u8; 32],
     ) -> Result<Self, ProtocolError> {
         let mut msg = Self {
+            ver: 1,
+            recipient_prekey: None,
             to,
             from: Vec::new(),
             sealed_sender: Vec::new(),
@@ -329,6 +416,8 @@ impl ProtocolMessage {
         recipient_x25519_pub: &[u8; 32],
     ) -> Result<Self, ProtocolError> {
         let mut msg = Self {
+            ver: 1,
+            recipient_prekey: None,
             to,
             from: Vec::new(),
             sealed_sender: Vec::new(),
@@ -383,6 +472,7 @@ impl ProtocolMessage {
     ///   "deniability" buys: neither participant can prove to a third
     ///   party that the other authored a specific transcript.
     pub fn verify(&self) -> Result<PeerId, ProtocolError> {
+        self.validate_version()?;
         if self.is_sealed() {
             return Err(ProtocolError::EnvelopeIsSealed);
         }
@@ -413,12 +503,20 @@ impl ProtocolMessage {
         &self,
         recipient_x25519_priv: &StaticSecret,
     ) -> Result<PeerId, ProtocolError> {
+        self.validate_version()?;
         if !self.is_sealed() {
             return Err(ProtocolError::EnvelopeNotSealed);
         }
-        let cert_bytes =
+        let cert_bytes = if self.ver == 2 {
+            crate::crypto::sealed_v2::unseal(
+                recipient_x25519_priv,
+                &self.sealed_sender,
+                &self.sealed_ad_v2()?,
+            )
+        } else {
             crate::crypto::sealed::unseal_sender_cert(recipient_x25519_priv, &self.sealed_sender)
-                .map_err(|e| ProtocolError::SealDecryptFailed(e.to_string()))?;
+        }
+        .map_err(|e| ProtocolError::SealDecryptFailed(e.to_string()))?;
 
         let mut cur = &cert_bytes[..];
         let sender_pid_bytes = pop_bytes(&mut cur)
@@ -456,12 +554,11 @@ impl ProtocolMessage {
     /// Canonical signing bytes for the direct path.
     /// Domain `"ME55-dm-v1"`. Layout has not changed since Phase 1.
     fn direct_signing_bytes(&self) -> Vec<u8> {
+        if self.ver == 2 {
+            return self.signing_bytes_v2(false, &self.from);
+        }
         let mut out = Vec::with_capacity(
-            DOMAIN_SEPARATOR.len()
-                + self.to.len()
-                + self.from.len()
-                + self.payload.len()
-                + 32,
+            DOMAIN_SEPARATOR.len() + self.to.len() + self.from.len() + self.payload.len() + 32,
         );
         out.extend_from_slice(DOMAIN_SEPARATOR);
         push_bytes(&mut out, &self.to);
@@ -481,6 +578,9 @@ impl ProtocolMessage {
     /// field is empty on the sealed path — the PeerId lives inside
     /// `sealed_sender` and only appears at verify time.
     fn sealed_signing_bytes(&self, sender_pid: &[u8]) -> Vec<u8> {
+        if self.ver == 2 {
+            return self.signing_bytes_v2(true, sender_pid);
+        }
         let mut out = Vec::with_capacity(
             SEALED_DOMAIN_SEPARATOR.len()
                 + self.to.len()
@@ -500,7 +600,7 @@ impl ProtocolMessage {
 
     /// Check if message is expired.
     pub fn is_expired(&self) -> bool {
-        current_timestamp() > self.timestamp + self.ttl
+        self.ttl <= 0 || current_timestamp() >= self.timestamp.saturating_add(self.ttl)
     }
 
     /// Serialize to bytes.
@@ -563,6 +663,67 @@ fn current_timestamp() -> i64 {
 mod tests {
     use super::*;
     use libp2p::identity::Keypair;
+
+    #[test]
+    fn durable_expiry_is_preserved_in_all_envelope_modes() {
+        let alice = Keypair::generate_ed25519();
+        let sender = PeerId::from(alice.public()).to_bytes();
+        let (secret, public) = random_x25519_keypair();
+        let expiry = current_timestamp() + 1234;
+        for sealed in [false, true] {
+            for deniable in [false, true] {
+                let mut msg = ProtocolMessage::new_dm_expiring(
+                    b"recipient".to_vec(),
+                    sender.clone(),
+                    b"payload".to_vec(),
+                    &alice,
+                    if sealed { Some(&public) } else { None },
+                    deniable,
+                    expiry,
+                )
+                .unwrap();
+                assert_eq!(msg.timestamp + msg.ttl, expiry);
+                assert_eq!(msg.is_sealed(), sealed);
+                let verify = |m: &ProtocolMessage| {
+                    if sealed {
+                        m.verify_sealed(&secret)
+                    } else {
+                        m.verify()
+                    }
+                };
+                assert_eq!(verify(&msg).unwrap().to_bytes(), sender);
+                msg.ttl += 1;
+                if !deniable {
+                    assert!(matches!(verify(&msg), Err(ProtocolError::BadSignature)));
+                }
+            }
+        }
+        assert!(matches!(
+            ProtocolMessage::new_dm_expiring(
+                vec![],
+                sender,
+                vec![],
+                &alice,
+                None,
+                false,
+                current_timestamp() - 1,
+            ),
+            Err(ProtocolError::Expired)
+        ));
+    }
+
+    #[test]
+    fn expiry_rejects_nonpositive_ttl_without_integer_overflow() {
+        let mut msg = ProtocolMessage::new_direct_deniable(vec![], vec![], vec![]);
+        msg.timestamp = i64::MAX;
+        msg.ttl = 1;
+        assert!(!msg.is_expired());
+        msg.ttl = 0;
+        assert!(msg.is_expired());
+        msg.timestamp = i64::MIN;
+        msg.ttl = -1;
+        assert!(msg.is_expired());
+    }
 
     #[test]
     fn sign_and_verify_roundtrip() {
@@ -628,6 +789,8 @@ mod tests {
         // parseable `from` field still fails, but at a later step
         // (PeerId::from_bytes on an empty slice).
         let msg = ProtocolMessage {
+            ver: 1,
+            recipient_prekey: None,
             to: vec![],
             from: vec![],
             sealed_sender: vec![],
@@ -843,10 +1006,7 @@ mod tests {
 
         // A different recipient's private cannot AEAD-decrypt the seal.
         let result = msg.verify_sealed(&other_priv);
-        assert!(matches!(
-            result,
-            Err(ProtocolError::SealDecryptFailed(_))
-        ));
+        assert!(matches!(result, Err(ProtocolError::SealDecryptFailed(_))));
     }
 
     #[test]
@@ -887,9 +1047,13 @@ mod tests {
         let to = b"bob".to_vec();
         let payload = b"hello".to_vec();
 
-        let direct =
-            ProtocolMessage::new_direct_signed(to.clone(), alice_pid.clone(), payload.clone(), &alice)
-                .expect("sign");
+        let direct = ProtocolMessage::new_direct_signed(
+            to.clone(),
+            alice_pid.clone(),
+            payload.clone(),
+            &alice,
+        )
+        .expect("sign");
 
         // Cross-construct: fake a "sealed" envelope whose inner
         // signature is actually the DIRECT signature. If the domain

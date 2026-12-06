@@ -4,4 +4,4 @@ mod app;
 // site in `app.rs` needs no `cfg`; the JNI body inside is Android+gui gated.
 pub(crate) mod android_notify;
 
-pub use app::{build_app, run};
+pub use app::{build_app, run, run_with_transport};

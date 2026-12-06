@@ -20,6 +20,10 @@ pub mod gui;
 #[cfg(feature = "webbridge")]
 pub mod webbridge;
 
+// Process-owned Application context (JavaVM + GlobalRef). Android+gui only.
+#[cfg(all(target_os = "android", feature = "gui"))]
+pub mod android_ctx;
+
 // Android (Tauri 2 mobile) entry point. Gated on BOTH `cfg(mobile)`
 // (set by the Tauri mobile CLI during `cargo tauri android build`) and
 // the `gui` feature (so `tauri` / `crate::gui` are present). A plain
@@ -29,5 +33,5 @@ pub mod webbridge;
 #[cfg(all(mobile, feature = "gui"))]
 pub mod mobile;
 
-pub use core::{Config, P2PNode, Identity, NodeCommand};
+pub use core::{Config, P2PNode, Identity, NodeCommand, ProfileLock};
 pub use cli::CommandHandler;

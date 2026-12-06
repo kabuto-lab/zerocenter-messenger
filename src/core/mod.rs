@@ -1,9 +1,17 @@
 mod config;
 mod node;
+mod profile;
 pub mod identity;
+pub mod runtime_owner;
+pub mod transport_settings;
 
 pub use config::Config;
 pub use node::{
-    ContactDto, GroupDto, GroupMessageDto, GuiEvent, MessageDto, NodeCommand, P2PNode,
+    ContactDto, GroupDto, GroupMessageDto, GuiEvent, MessageDto, NodeCommand, NodeStatusDto, P2PNode,
 };
 pub use identity::Identity;
+pub use profile::ProfileLock;
+pub use runtime_owner::{
+    EventObserver, NodeCoordinator, RuntimePhase, RuntimeStatus, SERVICE_OWNER_TOKEN, WorkerFactory,
+};
+pub(crate) use node::{skd_gate_decision, SkdGate};

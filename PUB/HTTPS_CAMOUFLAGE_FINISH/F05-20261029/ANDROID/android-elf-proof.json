@@ -1,0 +1,16 @@
+[
+  {
+    "entry": "lib/arm64-v8a/libME55_messenger.so",
+    "length": 18121632,
+    "elf_class": 2,
+    "elf_machine": 183,
+    "sha256": "dd3b1f7ff7222c15e1a37aae404192bd522b79dbe7307efa632523031a4a734a"
+  },
+  {
+    "entry": "lib/x86_64/libME55_messenger.so",
+    "length": 20231872,
+    "elf_class": 2,
+    "elf_machine": 62,
+    "sha256": "ddc5b2fafe874f0d1307164761a4ad237c73707f2aa7c8ff6544d68f501e4c08"
+  }
+]

@@ -1,0 +1,12 @@
+[
+  {
+    "FullName": "lib/arm64-v8a/libME55_messenger.so",
+    "Length": 18121632,
+    "CompressedLength": 18121632
+  },
+  {
+    "FullName": "lib/x86_64/libME55_messenger.so",
+    "Length": 20231872,
+    "CompressedLength": 20231872
+  }
+]

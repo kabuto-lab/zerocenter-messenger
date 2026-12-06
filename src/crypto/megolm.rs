@@ -17,25 +17,18 @@
 //!   zero nonce. Each message key is used exactly once (chain
 //!   advances unconditionally on `encrypt`), so the zero-nonce
 //!   choice matches the same safety argument the DR ratchet makes.
-//! - **Per-message Ed25519 signature**: prevents one *outsider*
-//!   from impersonating a chain owner. The signing key is born
-//!   with the chain and embedded in the bundle, so for inside-the-
-//!   group impersonation the signature is NOT a defence — see
-//!   "threat-model notes" below.
+//! - **Per-message Ed25519 signature**: prevents another member from
+//!   impersonating the chain owner. Only the verification key is distributed;
+//!   the signing seed stays in the owner's encrypted SenderChain.
 //! - **Skipped-keys cache**: same MAX_SKIP=1000 + oldest-first
 //!   eviction policy as the DR ratchet, tracked per (group, peer)
 //!   chain.
 //!
 //! ## Threat-model notes
 //!
-//! - The signing key is part of the bundle; once a member receives
-//!   another's bundle, they CAN forge signed messages claiming to
-//!   be that sender at any future chain index ≥ the bundle's
-//!   index. The per-message Ed25519 signature is therefore an
-//!   anti-impersonation guarantee against group OUTSIDERS only.
-//!   For anti-impersonation among insiders, members rely on the
-//!   existing safety-number primitive on each pairwise 1:1 channel
-//!   and rotate the group on suspected compromise.
+//! - A distributed bundle contains a chain key and a verification key,
+//!   never the signing seed. Members can decrypt subsequent ciphertext but
+//!   cannot forge the owner's signature without compromising that seed.
 //! - MAX_SKIP=1000 matches the DR. A peer that holds back N
 //!   messages and then bursts them all forces the receiver to
 //!   cache N keys; with MAX_SKIP the worst-case memory is bounded.
@@ -194,6 +187,14 @@ impl SenderChain {
     /// so a captured ciphertext can't be replayed under a different
     /// group context.
     pub fn encrypt(&mut self, plaintext: &[u8], associated_data: &[u8]) -> EncryptedGroupMessage {
+        self.encrypt_domain(plaintext, associated_data, GROUP_MSG_DOMAIN_SEPARATOR)
+    }
+
+    pub fn encrypt_v2(&mut self, plaintext: &[u8], associated_data: &[u8]) -> EncryptedGroupMessage {
+        self.encrypt_domain(plaintext, associated_data, crate::protocol::group::GROUP_MSG_DOMAIN_V2)
+    }
+
+    fn encrypt_domain(&mut self, plaintext: &[u8], associated_data: &[u8], domain: &[u8]) -> EncryptedGroupMessage {
         let (next_ck, message_key) = advance_chain(&self.chain_key);
         let index = self.index;
         // Bump state BEFORE we craft the output so callers can't
@@ -204,7 +205,7 @@ impl SenderChain {
         let aad = build_aead_aad(index, associated_data);
         let ciphertext = chacha_encrypt(&message_key, plaintext, &aad);
 
-        let canonical = canonical_sign_bytes(index, associated_data, &ciphertext);
+        let canonical = canonical_sign_bytes(domain, index, associated_data, &ciphertext);
         let signing = SigningKey::from_bytes(&self.sign_priv);
         let sig = signing.sign(&canonical);
 
@@ -269,6 +270,8 @@ impl ReceiverChain {
         self.next_index
     }
 
+    pub fn verification_key(&self) -> [u8;32] { self.verify_pub }
+
     /// Decrypt a message. Verifies Ed25519 BEFORE any state mutation
     /// so a forged-signature attempt can't poison the skipped cache
     /// or advance the chain.
@@ -277,13 +280,21 @@ impl ReceiverChain {
         msg: &EncryptedGroupMessage,
         associated_data: &[u8],
     ) -> Result<Vec<u8>, MegolmError> {
+        self.decrypt_domain(msg, associated_data, GROUP_MSG_DOMAIN_SEPARATOR)
+    }
+
+    pub fn decrypt_v2(&mut self, msg: &EncryptedGroupMessage, associated_data: &[u8]) -> Result<Vec<u8>, MegolmError> {
+        self.decrypt_domain(msg, associated_data, crate::protocol::group::GROUP_MSG_DOMAIN_V2)
+    }
+
+    fn decrypt_domain(&mut self, msg: &EncryptedGroupMessage, associated_data: &[u8], domain: &[u8]) -> Result<Vec<u8>, MegolmError> {
         // Step 1: verify signature. Done first so chain state is never
         // mutated by a forged message. A bad-length signature blob
         // (anything other than 64 bytes) is also a BadSignature —
         // wire validation rolled into the same error.
         let verifying = VerifyingKey::from_bytes(&self.verify_pub)
             .map_err(|_| MegolmError::BadVerifyingKey)?;
-        let canonical = canonical_sign_bytes(msg.index, associated_data, &msg.ciphertext);
+        let canonical = canonical_sign_bytes(domain, msg.index, associated_data, &msg.ciphertext);
         let sig_bytes: &[u8; 64] = msg
             .signature
             .as_slice()
@@ -381,17 +392,26 @@ fn build_aead_aad(index: u32, ad: &[u8]) -> Vec<u8> {
 /// `DOMAIN || index_be (4) || ad_len_be (4) || ad || ct_len_be (4) || ct`.
 /// Unambiguous because every variable-length field is preceded by its
 /// u32 length.
-fn canonical_sign_bytes(index: u32, ad: &[u8], ct: &[u8]) -> Vec<u8> {
+fn canonical_sign_bytes(domain: &[u8], index: u32, ad: &[u8], ct: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        GROUP_MSG_DOMAIN_SEPARATOR.len() + 4 + 4 + ad.len() + 4 + ct.len(),
+        domain.len() + 4 + 4 + ad.len() + 4 + ct.len(),
     );
-    out.extend_from_slice(GROUP_MSG_DOMAIN_SEPARATOR);
+    out.extend_from_slice(domain);
     out.extend_from_slice(&index.to_be_bytes());
     out.extend_from_slice(&(ad.len() as u32).to_be_bytes());
     out.extend_from_slice(ad);
     out.extend_from_slice(&(ct.len() as u32).to_be_bytes());
     out.extend_from_slice(ct);
     out
+}
+
+/// Verify the claimed chain identity before a missing-key packet can enter
+/// the dependency inbox. Membership/chain authorization is a separate gate.
+pub fn verify_group_message_v2(msg: &EncryptedGroupMessage, ad: &[u8], key: &[u8;32]) -> Result<(),MegolmError> {
+    let key=VerifyingKey::from_bytes(key).map_err(|_|MegolmError::BadVerifyingKey)?;
+    let sig: &[u8;64]=msg.signature.as_slice().try_into().map_err(|_|MegolmError::BadSignature)?;
+    key.verify(&canonical_sign_bytes(crate::protocol::group::GROUP_MSG_DOMAIN_V2,msg.index,ad,&msg.ciphertext),&Signature::from_bytes(sig))
+        .map_err(|_|MegolmError::BadSignature)
 }
 
 fn chacha_encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {

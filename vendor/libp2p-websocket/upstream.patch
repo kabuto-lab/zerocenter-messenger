@@ -1,0 +1,426 @@
+diff --git a/src/framed.rs b/src/framed.rs
+index 69a01fd..75cb20a 100644
+--- a/src/framed.rs
++++ b/src/framed.rs
+@@ -100,7 +100,8 @@ where
+     }
+ }
+ 
+-type TlsOrPlain<T> = future::Either<future::Either<client::TlsStream<T>, server::TlsStream<T>>, T>;
++type PlainOrTls<T> = future::Either<future::Either<client::TlsStream<T>, server::TlsStream<T>>, T>;
++type TlsOrPlain<T> = crate::handshake_io::HandshakeIo<PlainOrTls<T>>;
+ 
+ impl<T> Transport for WsConfig<T>
+ where
+@@ -232,14 +233,14 @@ where
+                     .listener_protos
+                     .get(&listener_id)
+                     .expect("Protocol was inserted in Transport::listen_on.");
+-                let use_tls = match proto {
+-                    Protocol::Wss(_) => true,
+-                    Protocol::Ws(_) => false,
++                let (use_tls, path) = match proto {
++                    Protocol::Wss(path) => (true, path.to_string()),
++                    Protocol::Ws(path) => (false, path.to_string()),
+                     _ => unreachable!("Map contains only ws and wss protocols."),
+                 };
+                 local_addr.push(proto.clone());
+                 send_back_addr.push(proto.clone());
+-                let upgrade = self.map_upgrade(upgrade, send_back_addr.clone(), use_tls);
++                let upgrade = self.map_upgrade(upgrade, send_back_addr.clone(), use_tls, path);
+                 TransportEvent::Incoming {
+                     listener_id,
+                     upgrade,
+@@ -279,11 +280,18 @@ where
+         let transport = self.transport.clone();
+         let tls_config = self.tls_config.clone();
+         let max_redirects = self.max_redirects;
++        let max_size = self.max_data_size;
+ 
+         let future = async move {
+             loop {
+-                match Self::dial_once(transport.clone(), addr, tls_config.clone(), role_override)
+-                    .await
++                match Self::dial_once(
++                    transport.clone(),
++                    addr,
++                    tls_config.clone(),
++                    role_override,
++                    max_size,
++                )
++                .await
+                 {
+                     Ok(Either::Left(redirect)) => {
+                         if remaining_redirects == 0 {
+@@ -308,6 +316,7 @@ where
+         addr: WsAddress,
+         tls_config: tls::Config,
+         role_override: Endpoint,
++        max_size: usize,
+     ) -> Result<Either<String, Connection<T::Output>>, Error<T::Error>> {
+         tracing::trace!(address=?addr, "Dialing websocket address");
+ 
+@@ -338,7 +347,12 @@ where
+                 })
+                 .await?;
+ 
+-            let stream: TlsOrPlain<_> = future::Either::Left(future::Either::Left(stream));
++            if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice()) {
++                return Err(Error::Tls(tls::Error::PolicyMismatch(
++                    "TLS requires negotiated ALPN http/1.1",
++                )));
++            }
++            let stream: PlainOrTls<_> = future::Either::Left(future::Either::Left(stream));
+             stream
+         } else {
+             // continue with plain stream
+@@ -347,6 +361,7 @@ where
+ 
+         tracing::trace!(port=%addr.host_port, "Sending websocket handshake");
+ 
++        let stream = crate::handshake_io::HandshakeIo::new(stream);
+         let mut client = handshake::Client::new(stream, &addr.host_port, addr.path.as_ref());
+ 
+         match client
+@@ -371,7 +386,10 @@ where
+             }
+             handshake::ServerResponse::Accepted { .. } => {
+                 tracing::trace!(port=%addr.host_port, "websocket handshake successful");
+-                Ok(Either::Right(Connection::new(client.into_builder())))
++                let mut builder = client.into_builder();
++                builder.set_max_message_size(max_size);
++                builder.set_max_frame_size(max_size);
++                Ok(Either::Right(Connection::new(builder)))
+             }
+         }
+     }
+@@ -381,6 +399,7 @@ where
+         upgrade: T::ListenerUpgrade,
+         remote_addr: Multiaddr,
+         use_tls: bool,
++        expected_path: String,
+     ) -> <Self as Transport>::ListenerUpgrade {
+         let remote_addr2 = remote_addr.clone(); // used for logging
+         let tls_config = self.tls_config.clone();
+@@ -406,7 +425,12 @@ where
+                     })
+                     .await?;
+ 
+-                let stream: TlsOrPlain<_> = future::Either::Left(future::Either::Right(stream));
++                if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice()) {
++                    return Err(Error::Tls(tls::Error::PolicyMismatch(
++                        "TLS requires negotiated ALPN http/1.1",
++                    )));
++                }
++                let stream: PlainOrTls<_> = future::Either::Left(future::Either::Right(stream));
+ 
+                 stream
+             } else {
+@@ -419,15 +443,22 @@ where
+                 "receiving websocket handshake request from address"
+             );
+ 
++            let stream = crate::handshake_io::HandshakeIo::new(stream);
+             let mut server = handshake::Server::new(stream);
+ 
+-            let ws_key = {
+-                let request = server
+-                    .receive_request()
+-                    .map_err(|e| Error::Handshake(Box::new(e)))
+-                    .await?;
+-                request.key()
++            let request = server.receive_request().await;
++            let (ws_key, path_matches) = match request {
++                Ok(request) => (request.key(), request.path() == expected_path),
++                Err(error) => {
++                    let _ = server.send_response(&handshake::server::Response::Reject { status_code: 400 }).await;
++                    return Err(Error::Handshake(Box::new(error)));
++                }
+             };
++            if !path_matches {
++                server.send_response(&handshake::server::Response::Reject { status_code: 404 })
++                    .await.map_err(|e| Error::Handshake(Box::new(e)))?;
++                return Err(Error::Handshake("WebSocket listener path mismatch".into()));
++            }
+ 
+             tracing::trace!(
+                 address=%remote_addr2,
+@@ -661,8 +692,12 @@ where
+         let (sender, receiver) = builder.finish();
+         let sink = quicksink::make_sink(sender, |mut sender, action| async move {
+             match action {
+-                quicksink::Action::Send(OutgoingData::Binary(x)) => {
+-                    sender.send_binary_mut(x).await?
++                quicksink::Action::Send(OutgoingData::Binary(mut x)) => {
++                    // Each queued write is bounded; preserve the byte stream while
++                    // sending separate messages no larger than 64 KiB.
++                    for chunk in x.chunks_mut(64 * 1024) {
++                        sender.send_binary_mut(chunk).await?;
++                    }
+                 }
+                 quicksink::Action::Send(OutgoingData::Ping(x)) => {
+                     let data = x[..].try_into().map_err(|_| {
+@@ -750,6 +785,12 @@ where
+     }
+ 
+     fn start_send(mut self: Pin<&mut Self>, item: OutgoingData) -> io::Result<()> {
++        if matches!(&item, OutgoingData::Binary(bytes) if bytes.len() > 1024 * 1024) {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "pending WebSocket write exceeds 1 MiB",
++            ));
++        }
+         Pin::new(&mut self.sender)
+             .start_send(item)
+             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+diff --git a/src/handshake_io.rs b/src/handshake_io.rs
+new file mode 100644
+index 0000000..531b080
+--- /dev/null
++++ b/src/handshake_io.rs
+@@ -0,0 +1,80 @@
++//! ME55 adaptation: bound HTTP header input before soketto assembles a response.
++use futures::{
++    io::{AsyncRead, AsyncWrite},
++    ready,
++};
++use std::{
++    io,
++    pin::Pin,
++    task::{Context, Poll},
++};
++
++pub(crate) const MAX_HTTP_HEADERS: usize = 16 * 1024;
++
++pub(crate) struct HandshakeIo<T> {
++    inner: T,
++    remaining: usize,
++    tail: [u8; 4],
++    complete: bool,
++}
++
++impl<T> HandshakeIo<T> {
++    pub(crate) fn new(inner: T) -> Self {
++        Self {
++            inner,
++            remaining: MAX_HTTP_HEADERS,
++            tail: [0; 4],
++            complete: false,
++        }
++    }
++}
++
++impl<T: AsyncRead + Unpin> AsyncRead for HandshakeIo<T> {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut [u8],
++    ) -> Poll<io::Result<usize>> {
++        let this = self.get_mut();
++        if buf.is_empty() {
++            return Poll::Ready(Ok(0));
++        }
++        if this.complete {
++            return Pin::new(&mut this.inner).poll_read(cx, buf);
++        }
++        if this.remaining == 0 {
++            return Poll::Ready(Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "HTTP headers exceed 16 KiB",
++            )));
++        }
++        let limit = buf.len().min(this.remaining);
++        let n = ready!(Pin::new(&mut this.inner).poll_read(cx, &mut buf[..limit]))?;
++        for byte in &buf[..n] {
++            this.remaining -= 1;
++            this.tail.rotate_left(1);
++            this.tail[3] = *byte;
++            if this.tail == *b"\r\n\r\n" {
++                this.complete = true;
++                break;
++            }
++        }
++        Poll::Ready(Ok(n))
++    }
++}
++
++impl<T: AsyncWrite + Unpin> AsyncWrite for HandshakeIo<T> {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
++    }
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
++    }
++    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().inner).poll_close(cx)
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index e0b3d09..8d821d9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,10 +24,11 @@
+ 
+ pub mod error;
+ pub mod framed;
++mod handshake_io;
+ mod quicksink;
+ pub mod tls;
+ 
+-use error::Error;
++pub use error::Error;
+ use framed::{Connection, Incoming};
+ use futures::{future::BoxFuture, prelude::*, ready};
+ use libp2p_core::{
+@@ -253,8 +254,17 @@ where
+     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+         loop {
+             if let Some(item) = ready!(self.0.try_poll_next_unpin(cx)?) {
+-                if let Incoming::Data(payload) = item {
+-                    return Poll::Ready(Some(Ok(payload.into_bytes())));
++                match item {
++                    Incoming::Data(framed::Data::Binary(payload)) => {
++                        return Poll::Ready(Some(Ok(payload)))
++                    }
++                    Incoming::Data(framed::Data::Text(_)) => {
++                        return Poll::Ready(Some(Err(io::Error::new(
++                            io::ErrorKind::InvalidData,
++                            "libp2p carrier requires binary WebSocket data",
++                        ))))
++                    }
++                    _ => {}
+                 }
+             } else {
+                 return Poll::Ready(None);
+diff --git a/src/tls.rs b/src/tls.rs
+index 77090e2..6ab73d5 100644
+--- a/src/tls.rs
++++ b/src/tls.rs
+@@ -78,11 +78,13 @@ impl Config {
+     /// Create a client-only configuration.
+     pub fn client() -> Self {
+         let provider = rustls::crypto::ring::default_provider();
+-        let client = rustls::ClientConfig::builder_with_provider(provider.into())
+-            .with_safe_default_protocol_versions()
++        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
++            .with_protocol_versions(&[&rustls::version::TLS13])
+             .unwrap()
+             .with_root_certificates(client_root_store())
+             .with_no_client_auth();
++        client.alpn_protocols = vec![b"http/1.1".to_vec()];
++        client.enable_early_data = false;
+         Config {
+             client: Arc::new(client).into(),
+             server: None,
+@@ -125,12 +127,14 @@ impl Builder {
+     {
+         let certs = certs.into_iter().map(|c| c.0).collect();
+         let provider = rustls::crypto::ring::default_provider();
+-        let server = rustls::ServerConfig::builder_with_provider(provider.into())
+-            .with_safe_default_protocol_versions()
++        let mut server = rustls::ServerConfig::builder_with_provider(provider.into())
++            .with_protocol_versions(&[&rustls::version::TLS13])
+             .unwrap()
+             .with_no_client_auth()
+             .with_single_cert(certs, key.0)
+             .map_err(|e| Error::Tls(Box::new(e)))?;
++        server.alpn_protocols = vec![b"http/1.1".to_vec()];
++        server.max_early_data_size = 0;
+         self.server = Some(server);
+         Ok(self)
+     }
+@@ -146,11 +150,13 @@ impl Builder {
+     /// Finish configuration.
+     pub fn finish(self) -> Config {
+         let provider = rustls::crypto::ring::default_provider();
+-        let client = rustls::ClientConfig::builder_with_provider(provider.into())
+-            .with_safe_default_protocol_versions()
++        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
++            .with_protocol_versions(&[&rustls::version::TLS13])
+             .unwrap()
+             .with_root_certificates(self.client_root_store)
+             .with_no_client_auth();
++        client.alpn_protocols = vec![b"http/1.1".to_vec()];
++        client.enable_early_data = false;
+ 
+         Config {
+             client: Arc::new(client).into(),
+@@ -166,6 +172,14 @@ pub(crate) fn dns_name_ref(name: &str) -> Result<rustls::pki_types::ServerName<'
+ 
+ // Error //////////////////////////////////////////////////////////////////////////////////////////
+ 
++/// Stable handshake failure categories without depending on display messages.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum FailureKind {
++    CertificateInvalid,
++    PolicyMismatch,
++    Unavailable,
++}
++
+ /// TLS related errors.
+ #[derive(Debug)]
+ #[non_exhaustive]
+@@ -176,6 +190,42 @@ pub enum Error {
+     Tls(Box<dyn std::error::Error + Send + Sync>),
+     /// The DNS name was invalid.
+     InvalidDnsName(String),
++    /// A required local TLS policy was not negotiated.
++    PolicyMismatch(&'static str),
++}
++
++impl Error {
++    pub fn failure_kind(&self) -> FailureKind {
++        if matches!(self, Self::InvalidDnsName(_) | Self::PolicyMismatch(_)) {
++            return FailureKind::PolicyMismatch;
++        }
++        let mut error: &(dyn std::error::Error + 'static) = match self {
++            Self::Io(error) => error,
++            Self::Tls(error) => error.as_ref(),
++            _ => return FailureKind::PolicyMismatch,
++        };
++        for _ in 0..16 {
++            if let Some(error) = error.downcast_ref::<rustls::Error>() {
++                return match error {
++                    rustls::Error::InvalidCertificate(_)
++                    | rustls::Error::NoCertificatesPresented => FailureKind::CertificateInvalid,
++                    _ => FailureKind::PolicyMismatch,
++                };
++            }
++            let next = if let Some(io_error) = error.downcast_ref::<io::Error>() {
++                io_error
++                    .get_ref()
++                    .map(|inner| inner as &(dyn std::error::Error + 'static))
++            } else {
++                error.source()
++            };
++            match next {
++                Some(source) => error = source,
++                None => break,
++            }
++        }
++        FailureKind::Unavailable
++    }
+ }
+ 
+ impl fmt::Display for Error {
+@@ -184,6 +234,7 @@ impl fmt::Display for Error {
+             Error::Io(e) => write!(f, "i/o error: {e}"),
+             Error::Tls(e) => write!(f, "tls error: {e}"),
+             Error::InvalidDnsName(n) => write!(f, "invalid DNS name: {n}"),
++            Error::PolicyMismatch(reason) => write!(f, "TLS policy mismatch: {reason}"),
+         }
+     }
+ }
+@@ -193,7 +244,7 @@ impl std::error::Error for Error {
+         match self {
+             Error::Io(e) => Some(e),
+             Error::Tls(e) => Some(&**e),
+-            Error::InvalidDnsName(_) => None,
++            Error::InvalidDnsName(_) | Error::PolicyMismatch(_) => None,
+         }
+     }
+ }

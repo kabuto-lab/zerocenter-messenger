@@ -1,0 +1,80 @@
+cargo : warning: hiding a lifetime that's elided elsewhere is confusing
+строка:1 знак:61
++ ... MENTAL='0'; cargo build --release --features gui --bin ME55AGUI 2>&1  ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (warning: hiding...re is confusing:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  --> vendor\soketto\src\extension.rs:57:12
+   |
+57 |     fn params(&self) -> &[Param];
+   |               ^^^^^     ^^^^^^^^
+   |               |         | |
+   |               |         | the same lifetime is hidden here
+   |               |         the same lifetime is elided here
+   |               the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+57 |     fn params(&self) -> &[Param<'_>];
+   |                                ++++
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> vendor\soketto\src\extension.rs:86:12
+   |
+86 |     fn params(&self) -> &[Param] {
+   |               ^^^^^     ^^^^^^^^
+   |               |         | |
+   |               |         | the same lifetime is hidden here
+   |               |         the same lifetime is elided here
+   |               the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+   |
+86 |     fn params(&self) -> &[Param<'_>] {
+   |                                ++++
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor\soketto\src\handshake\server.rs:129:20
+    |
+129 |     fn decode_request(&mut self) -> Result<ClientRequest, Error> {
+    |                       ^^^^^^^^^            ^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                       |
+    |                       the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+129 |     fn decode_request(&mut self) -> Result<ClientRequest<'_>, Error> {
+    |                                                         ++++
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor\soketto\src\handshake\server.rs:256:17
+    |
+256 |     pub fn headers(&self) -> RequestHeaders {
+    |                    ^^^^^     ^^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                    |
+    |                    the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+256 |     pub fn headers(&self) -> RequestHeaders<'_> {
+    |                                            ++++
+warning: `soketto` (lib) generated 4 warnings (run `cargo fix --lib -p soketto` to apply 4 suggestions)
+   Compiling ME55-messenger v0.1.0 (E:\__Qwen1\ME55)
+warning: crate `ME55_messenger` should have a snake case name
+  |
+  = help: convert the identifier to snake case: `me55_messenger`
+  = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+warning: `ME55-messenger` (lib) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 11m 36s
+Get-FileHash : Имя "Get-FileHash" не распознано как имя командлета, функции, файла сценария или выполня
+емой программы. Проверьте правильность написания имени, а также наличие и правильность пути, после чего
+ повторите попытку.
+строка:1 знак:259
++ ... \me55agui-build.log'; if ($LASTEXITCODE -eq 0) { Get-FileHash -Algori ...
++                                                      ~~~~~~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (Get-FileHash:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CommandNotFoundException
+ 

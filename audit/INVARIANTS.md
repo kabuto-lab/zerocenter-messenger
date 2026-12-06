@@ -21,6 +21,10 @@ If you find an invariant that's stated here but **not** enforced (or enforced in
 - `src/protocol/message.rs::SEALED_DOMAIN_SEPARATOR = "ME55-sealed-dm-v1"` — Phase 5 sealed-path DM envelope (see §22). Distinct from the direct domain so a captured direct signature can't be transplanted into a sealed envelope or vice versa.
 - `src/core/identity.rs::PREKEY_SIG_DOMAIN = "ME55-prekey-v1"` — both signed prekey and OTPK (see §3).
 - `src/core/identity.rs::ML_KEM_PREKEY_SIG_DOMAIN = "ME55-ml-kem-prekey-v1"` — Phase 2 PQ prekey (see §27). Distinct from the X25519 prekey signature so a captured X25519-prekey signature can't be transplanted onto the ML-KEM encapsulation key.
+- `src/protocol/group.rs::GROUP_SNAPSHOT_DOMAIN = "ME55-group-snapshot-v1"` — versioned full roster, pinned founder and recipient (§36).
+- `src/protocol/group.rs::GROUP_MSG_DOMAIN_V2 = "ME55-group-msg-v2"` — epoch/chain-bound group authentication (§38); v1 remains only a legacy primitive.
+- `src/protocol/group_recovery.rs::{REQUEST_DOMAIN, RESPONSE_DOMAIN}` — `ME55-group-recovery-v1` and `ME55-group-recovery-response-v1`, separate request/response signatures (§38).
+- `src/storage/group_dependencies.rs::DOMAIN = "ME55-group-dependency-v1"` — DEK HMAC equality tags with length-prefixed purpose/fields (§38).
 - `src/crypto/x3dh.rs::X3DH_INFO = "ME55-x3dh-v1"` — classical 2-DH X3DH HKDF info tag.
 - `src/crypto/x3dh.rs::X3DH_INFO_OTPK = "ME55-x3dh-otpk-v1"` — classical 3-DH X3DH HKDF info tag.
 - `src/crypto/x3dh.rs::X3DH_INFO_PQ = "ME55-x3dh-pq-v1"` — Phase 2 hybrid 2-DH X3DH HKDF info tag (see §27). Distinct from classical so a downgrade-attacked classical SK never collides with a hybrid SK.
@@ -110,27 +114,25 @@ i.e. length-prefixed `sender_pid || recipient_pid` concatenated with `dh || pn_b
 
 ---
 
-## §7. OTPK consumption is atomic and single-use
+## §7. OTPKs are served at most once
 
-**Statement.** Each row in `my_otpks` is popped (and marked `consumed_at`) by AT MOST ONE concurrent prekey-fetch request. No two distinct initiators can derive a shared secret using the same OTPK.
-
-**Why.** Reuse of an OTPK across two distinct initiator sessions weakens forward secrecy: a compromise of the OTPK private bytes reveals BOTH sessions' SKs, not just one.
-
-**Enforced at.** `src/storage/store.rs::pop_unused_otpk` uses a single SQL `UPDATE ... RETURNING` that atomically marks consumed and returns the row. SQLite serializes this at the database lock level. Concurrent callers see one success and one no-row result.
-
-**Suggested attack.** Construct two concurrent prekey requests to a victim. Verify they receive two DIFFERENT OTPKs (not the same one with `consumed_at` clobbered). Run the SQL by hand and check the lock semantics.
+`pop_unused_otpk` atomically sets `served_at` with `UPDATE ... RETURNING`.
+Concurrent prekey fetches receive different rows. A served row is unavailable
+to future fetches, but its encrypted private key remains available to complete
+the first inbound handshake. Serving is not consumption.
 
 ---
 
-## §8. OTPK consume-on-publish, not consume-on-confirm
+## §8. DM OTPK consumption commits with the first message
 
-**Statement.** An OTPK is marked `consumed_at` at the moment it is included in a `PrekeyResponse` — NOT after the initiator successfully delivers the first message.
+For kind=0 DMs, `commit_received_dm` removes the still-unconsumed OTPK in the
+same transaction as history, the replay receipt, and the responder ratchet.
+Any failure rolls everything back. A retry after commit uses the receipt before
+attempting X3DH, so it does not need the erased OTPK.
 
-**Why.** Trade-off documented. Marking on confirm leaves a race window where two concurrent fetches both get the same OTPK. The chosen semantics is: every fetch burns one OTPK from the pool, even fetches that never lead to a real session. Pool size (now 100 after Phase 5; see §23) is the buffer.
-
-**Where to verify.** `src/storage/store.rs::pop_unused_otpk` — the `UPDATE` happens unconditionally on pop. The row is `delete_otpk`'d after successful first-decrypt in `bootstrap_responder_and_decrypt`, but that's just GC; the security-critical "this OTPK is no longer available" state is already set at pop time.
-
-**Suggested attack.** Repeatedly fetch prekeys from a victim and never send a message — drain their OTPK pool. Verify the pool reseeds via `replenish_otpk_pool` (called in `start` and after each pop) AND the per-peer rate limit (§23) blunts the attack within a single attacker identity.
+The group bootstrap path still uses the older separate mark/delete operations
+and does not produce a durable DM ACK. Prekey-fetch abuse remains bounded by
+the pool and per-peer cooldown (§23).
 
 ---
 
@@ -208,7 +210,13 @@ i.e. length-prefixed `sender_pid || recipient_pid` concatenated with `dh || pn_b
 
 ## §15. Outbox messages are bound to the sending DEK (not the wire AEAD)
 
-**Statement.** A message in `outbox.ciphertext` is encrypted under the LOCAL DEK only. When drained, the plaintext is fed back into `try_send_or_queue` which goes through the normal ratchet encrypt path producing the actual wire ciphertext.
+Every user DM first commits a plaintext intent (encrypted under the local DEK)
+together with its history row. The row retains its original expiry. Preparation
+atomically replaces it with DEK-wrapped wire bytes and saves the advanced
+ratchet state. Nothing leaves the host before this transaction commits.
+
+All direct retries reuse the persisted wire bytes; they never re-encrypt or
+insert another history row.
 
 **Why this matters for review.** A reviewer might assume "encrypted twice" provides defense-in-depth. It doesn't — the outbox encryption protects against local disk read; the ratchet encryption protects against on-wire interception. They protect different things.
 
@@ -216,13 +224,12 @@ A corollary: if the local DEK is compromised, queued-but-not-yet-sent messages a
 
 ---
 
-## §16. Pending in-memory state is lost on restart
+## §16. Key fetches do not own outgoing user messages
 
-**Statement.** `pending_sends` and `pending_recvs` and `cached_otpks` (all `HashMap` fields on `P2PNode`) are in-memory only. They do not survive process restart.
-
-**Consequence.** If a user runs `send <bob_pid> hi`, that triggers a prekey fetch, and the user kills the process before the response arrives — the message is lost (it's in `pending_sends` but the queue was in memory). The user-facing CLI message says "queued" but it's only queued for this process lifetime.
-
-**Suggested mitigation (deferred).** Promote pending_sends to a persistent table similar to `outbox` if this UX gap matters. Currently the outbox handles the "not connected" case persistently; only the "not connected to prekey-protocol yet" case is in-memory.
+There is no RAM-only `pending_sends` queue. Online first sends and offline sends
+both use the durable outbox before prekey fetch. The in-memory receive buffer
+and cached remote OTPKs remain ephemeral. Buffering input never produces an
+ACK; if it is lost on restart, the sender must retry its persisted ciphertext.
 
 ---
 
@@ -349,7 +356,7 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 
 **Why.** The sealed envelope hides the sender from the transport (relays, DHT-mailbox providers, on-path observers) while still allowing the recipient to verify the sender. The encryption guarantees confidentiality of the sender identity; the inner signature guarantees authenticity; the distinct domain separator (§1) prevents cross-path signature replay.
 
-**Per-message forward secrecy at the seal layer.** The per-message ephemeral X25519 private key is dropped at end of `seal_sender_cert` and never persisted. A later compromise of the recipient's prekey does NOT let an attacker decrypt past sealed envelopes — they would also need the ephemeral private, which is gone.
+**Seal exposure.** A compromised recipient prekey plus recorded ephemeral public keys reveals old sender certificates. Seal-layer ephemeral deletion alone provides no forward secrecy against that compromise. Fixed prekey deletion bounds exposure; content has separate DR protection. P07 v2 details supersede this legacy layout below (§40).
 
 **Limitations.**
 - **Recipient PeerId is still clear.** The outer `to` field is required for libp2p routing (and for DHT-mailbox `slot_kad_key` derivation). Hiding the recipient requires onion routing, out of scope for Phase 5.
@@ -407,7 +414,7 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 
 ## §24. Per-message Ed25519 signatures prevent cross-member impersonation in groups (Phase 5)
 
-**Statement.** Every group message (`EncryptedPayload.kind = 2`) carries an Ed25519 signature produced under the sender's per-chain signing key, with canonical signing bytes prefixed by `GROUP_MSG_DOMAIN_SEPARATOR = b"ME55-group-msg-v1"` and binding `(group_id, sender_pid)` via the associated-data scope. Receivers verify the signature **before any chain state mutation** using the `verify_pub` field of the locally-cached `ReceiverChain` (installed from a `SenderKeyBundle` delivered over the outer 1:1 DR session). Decryption only proceeds on signature success.
+**Statement.** Every current group message (`EncryptedPayload.kind = 2`, envelope ver=2) carries an Ed25519 signature under `ME55-group-msg-v2`. Its AD binds version, group, sender, membership epoch, generation and chain verification key (§38). The claimed key is checked before buffering; actual application also requires the authorized cached chain identity and verifies its signature before any chain mutation. Legacy v1 primitive tests do not authorize v1 production input.
 
 **Why.** Each member of a group ends up with every other member's symmetric `chain_key` (it's part of the `SenderKeyBundle` they distribute), so without the Ed25519 sig any member could mint a ciphertext claiming to be from any other chain owner. The per-message signature is the unforgeable bind from "ciphertext at index N on chain X" to "signed by the owner of chain X". The `(group_id, sender_pid)` AD prevents a captured ciphertext from being replayed under a different group context or attributed to a different sender.
 
@@ -436,11 +443,13 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 
 2. **MembershipUpdate acceptance.** A recipient applies a `GroupControl::MembershipUpdate` only if `founder_sig` verifies against the **locally-stored** `groups.founder_pid` for the named `group_id` (not a founder PID that might be embedded in the update — the update carries no such field). This forces the verifier to use a founder PID they previously committed to via the matching CreateGroup, preventing a stranger from spoofing updates against a group they didn't found.
 
-3. **Epoch monotonicity.** A `MembershipUpdate` with `epoch <= stored_row.epoch` is rejected as a stale replay before any state mutation.
+3. **Sequential epochs.** A delta applies only at `epoch == stored_row.epoch + 1`. Stale updates do nothing; gaps wait in the P05 durable inbox and request a founder-signed full roster (§38). A delta cannot silently skip a remove.
 
-`Leave` is also signed (`leaver_sig` over `canonical_leave_bytes` under the leaver's identity), so other members can verify the announcement even when the leaver isn't currently a peer of theirs at the moment they see the message (e.g. forwarded via a relay).
+A CreateGroup installs metadata and its initial members atomically, only when the group is absent. A repeated bootstrap for an existing group cannot change its name, epoch or member set. Founder mismatch is an error. MembershipUpdate commits membership, epoch, evicted receiver chains and a fresh local sender chain in one transaction. On local exclusion, it deletes our sender chain; send, key installation/distribution and group decrypt also require our current membership. Retained founder/epoch rows prevent a bootstrap replay from undoing an applied removal while that group remains stored.
 
-`SenderKeyDistribution` is the one variant that carries no inner signature — authentication is inherited from the outer 1:1 DR session that already authenticates the sender. Recipients additionally check that the DR-verified sender is in the local `group_members` list before installing the bundle.
+`Leave` is also signed (`leaver_sig` over `canonical_leave_bytes` under the leaver's identity). It applies only at the currently installed group epoch, for a present member, and above the stored Leave watermark. Member/key deletion, watermark and sender rotation share one commit. An unseen old Leave cannot evict someone re-added in a later epoch. Delayed Leaves need the future recovery protocol; no automatic epoch reconciliation is claimed.
+
+`SenderKeyDistribution` requires its v2 inner signature (`verify_skd`) as well as the outer DR sender binding. Both sender and recipient must be current local group members before installation; the existing epoch/generation/chain-identity gate still applies.
 
 **Why.** Without founder authority, anyone could push membership state changes (silently add a Sybil to spy, kick a legitimate member out of fanout). Without epoch monotonicity, an attacker who captured an old MembershipUpdate could replay it after a contradictory update has already been applied, re-introducing a removed member.
 
@@ -449,7 +458,8 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 - `src/protocol/group.rs::canonical_create_bytes` / `canonical_update_bytes` / `canonical_leave_bytes` — canonical signing bytes with length-prefixed variable fields. Member lists are sorted before encoding so semantically-equal sets produce byte-identical signatures (defends against subtle re-ordering attempts).
 - `src/protocol/group.rs::GroupControl::verify_signature` — covers CreateGroup, Leave, SenderKeyDistribution.
 - `src/protocol/group.rs::GroupControl::verify_membership_update(founder_pid)` — caller MUST supply the locally-stored founder PID; the plain `verify_signature` deliberately returns `BadSignature` for the MembershipUpdate variant so a careless call site can't accept an unverified update.
-- `src/core/node.rs::process_group_control` — three arms (`CreateGroup`, `MembershipUpdate`, `Leave`) each verify the relevant signature; the `MembershipUpdate` arm additionally enforces `epoch > stored_row.epoch`.
+- `src/storage/group_delivery.rs::apply_group_control_in` verifies CreateGroup sender/signature, signed updates/Leave/SKD, and uses the same store operations as founder commands. `commit_received_group` includes outer DR, OTPK, receipt and follow-up SKD jobs in the application commit.
+- `src/storage/store.rs::group_create_in`, `group_apply_membership_in`, `group_apply_leave_in` — composed replay/sequence gates and all-or-nothing membership/rotation. The public atomic wrappers remain for isolated operations. Automatic missing-epoch recovery still belongs to P05.
 
 **Test coverage.**
 - `protocol::group::tests::create_group_signs_and_verifies` — happy path.
@@ -458,6 +468,8 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 - `protocol::group::tests::membership_update_verifies_against_founder_pid` — plain `verify_signature` returns BadSignature; `verify_membership_update(founder_pid)` succeeds.
 - `protocol::group::tests::membership_update_wrong_founder_fails` — attaching the wrong founder PID at verify time fails.
 - `protocol::group::tests::leave_signs_and_verifies` and `leave_with_wrong_keypair_fails_verify`.
+- `storage::store::group_membership_tests` — failure injection at member insert/delete, receiver deletion, sender replacement, epoch update and Leave watermark; bootstrap replay, gap rejection + manual ordered retry across reopen, forged signature, overflow, stale Leave after rejoin, self-removal.
+- `core::node::pending_delivery_tests::group_control_commit_failure_and_bootstrap_replay_preserve_membership` and `removed_local_member_cannot_send_install_keys_or_receive_group_messages` — actual control dispatch and local exclusion gates.
 
 **Suggested attack.**
 - Replay a CreateGroup with a swapped `founder_pid` field but the same `founder_sig` — `canonical_create_bytes` includes `founder_pid` so the sig binding fails.
@@ -476,16 +488,14 @@ The rotation is event-driven (one rotation per remove/leave event), not per-mess
 **Why.** Without rotation, the symmetric chain key cached by every member is effectively shared with the departed peer forever — they could continue decrypting traffic for the lifetime of each member's chain. Rotation supersedes that cache with material the departed peer cannot acquire.
 
 **Enforced at.**
-- `src/core/node.rs::rotate_my_sender_chain_and_broadcast` — generates a fresh `SenderChain`, overwrites the local `my_sender_keys` row, builds a `SenderKeyDistribution` for the new bundle, and fans out to every remaining group member via the existing 1:1 DR.
-- `src/core/node.rs::handle_group_remove` — founder rotates immediately after broadcasting the MembershipUpdate.
-- `src/core/node.rs::process_group_control` MembershipUpdate arm — non-founder members rotate on receipt if `removed` is non-empty.
-- `src/core/node.rs::process_group_control` Leave arm — every member (other than the leaver) rotates on receipt.
+- `src/storage/store.rs::group_rotate_sender_in_transaction` — generates a fresh chain and persists it in the membership/Leave transaction; a corrupt prior chain or storage error aborts the entire change. Receiver watermarks survive member removal. If we are excluded, our sender chain is deleted instead.
+- `src/storage/group_delivery.rs::commit_local_group_control` / `commit_received_group` — state change and signed control/SKD delivery intents share the commit, then the node drains them. A restart before fan-out does not lose the committed effects or resurrect the previous chain.
 
 **What this DOES NOT defend against.**
 - **Retroactive decryption.** Messages already in flight (or stored on a relay) at the moment of the rotation event are decryptable by the departed peer with their cached old chain key. True per-message retro-PFS would require chain rotation on every send, multiplying onboarding cost by message rate.
 - **Sloppy fan-out.** If a non-departed member's code accidentally still includes the departed PID in fan-out after applying the MembershipUpdate, rotation doesn't help — the message is delivered with the new chain key wrapped in the 1:1 DR to a peer who has no `their_sender_keys` row for the new chain (so they fail to decrypt anyway). Defence-in-depth: keep the membership check in `group_send`/`deliver_kind_to_member` callers tight.
 - **Member-key compromise before rotation propagates.** A remaining member whose own chain key is cached by the departed peer is at risk until the rotation event arrives at them. In poor-connectivity scenarios this window can be unbounded — there is no liveness guarantee.
-- **No prekey-fetch onboarding for the new joiner.** If a newly-added member has never DM'd existing members before, they have no 1:1 DR session for `deliver_kind_to_member` to ride — the bundle delivery is warn-and-skipped. New joiners must first complete a 1:1 prekey-fetch + first message before group bundle distribution works. v0 limitation.
+- **Existing-group onboarding is incomplete.** Cold initial group creation can fetch prekeys through the durable queue. A newly-added member still needs the signed full snapshot in P04; delta-only MembershipUpdate cannot establish its founder/roster. Missing-epoch/SKD automatic recovery is P05.
 
 **Suggested attack.** Position a node so it captures every message on the wire. Join a group, then arrange to be removed (or leave). Continue capturing. Try to decrypt: only ciphertexts sent BEFORE the rotation events propagated to each respective sender are decryptable. Post-rotation ciphertexts produce `MessageKeyMissing` or `BadSignature` (depending on which chain was hit) — because the chain key for that index was never derivable from the bundles you held.
 
@@ -507,7 +517,7 @@ The rotation is event-driven (one rotation per remove/leave event), not per-mess
 
 **Suggested attack.** Replace a Phase-2 initiator's `ml_kem_ct` with random bytes. ML-KEM-768 is IND-CCA secure — the responder's `pq_decapsulate` yields a pseudo-random `ss` (not an error), but that `ss` does not match what the initiator generated, so `SK_hybrid_initiator ≠ SK_hybrid_responder` and AEAD fails. Session does not establish; no information leaked.
 
-**Downgrade safety at the PrekeyResponse level (WP-W / F13).** The first-message `ml_kem_ct` strip above is self-defeating (AEAD fails). A distinct and more subtle vector is stripping the `pq_prekey` from the *fetched `PrekeyResponse`* so the initiator never attempts the PQ leg at all — the resulting classical-only session establishes successfully, so there is no AEAD tripwire. In ME55 the prekey fetch travels over the Noise-authenticated channel, so a *network* MITM cannot mount this (F13 was reclassified High→Medium accordingly); the residual threat is a malicious/compromised prekey *responder*. WP-W resolves it with (a) a signed **capability assertion** in `PrekeyResponse` (`suites` bitmap covering classical/OTPK/PQ) that the initiator verifies against the per-field presence — a stripped `pq_prekey` whose `SUITE_PQ` bit is still set fails CLOSED (`capability_consistent`); (b) **TOFU capability pinning** — once a peer is seen PQ-capable, a later PQ-absent response is rejected as a downgrade (`is_pq_downgrade`); and (c) an operator `pq_mandatory` cutover that refuses any non-PQ session outright. **Honest 1.0.0 residual.** On genuine *first contact* with a peer that asserts no capability (`suites == 0`, a legacy responder), there is no pin to compare against and `pq_mandatory` defaults off, so a classical-only session can still be established — the pin protects every subsequent contact. Closing first-contact fully requires either `pq_mandatory` on by default or an out-of-band capability source; deferred past 1.0.0.
+**Downgrade safety at the PrekeyResponse level (WP-W / F13).** The first-message `ml_kem_ct` strip above is self-defeating (AEAD fails). A distinct and more subtle vector is stripping the `pq_prekey` from the *fetched `PrekeyResponse`* so the initiator never attempts the PQ leg at all — the resulting classical-only session establishes successfully, so there is no AEAD tripwire. In ME55 the prekey fetch travels over the Noise-authenticated channel, so a *network* MITM cannot mount this (F13 was reclassified High→Medium accordingly); the residual threat is a malicious/compromised prekey *responder*. WP-W resolves it with (a) a signed **capability assertion** in `PrekeyResponse` (`suites` bitmap covering classical/OTPK/PQ) that the initiator verifies against the per-field presence — a stripped `pq_prekey` whose `SUITE_PQ` bit is still set fails CLOSED (`capability_consistent`); (b) **TOFU capability pinning** — once a peer is seen PQ-capable, a later PQ-absent response is rejected as a downgrade (`is_pq_downgrade`); and (c) an operator `pq_mandatory` cutover that refuses any non-PQ session outright. **Historical residual, superseded by P08 (§41).** The old default-off policy permitted first-contact classical establishment without a pin. Current default is mandatory; optional is explicit, offered PQ failure has no fallback, and actual session suite is enforced across all application paths.
 
 ---
 
@@ -556,6 +566,403 @@ The rotation is event-driven (one rotation per remove/leave event), not per-mess
 **Suggested attack.** Modify a deniable envelope's `payload` byte. The envelope passes `verify()` (no crypto on payload). The inner AEAD on the ratchet message then fails — same drop. Same property as for non-deniable: any tamper is caught at AEAD, just not earlier.
 
 ---
+
+## §30. Rejected ratchet input leaves the committed session unchanged
+
+`RatchetState::decrypt` computes on a temporary candidate and replaces the
+committed state only after AEAD succeeds. Every error preserves root/chain
+keys, DH keys, counters, and the skipped-key cache. A cached-key AEAD failure
+returns immediately; it must not fall through to a new DH/chain step. An
+already-consumed index in the current receiving chain is rejected explicitly.
+Temporary and replaced ratchet states wipe their secret fields on drop.
+
+Regression coverage in `crypto::ratchet::tests`: rejected first message,
+current-chain replay/tamper, skipped-key and old-DH replay, and rejection after
+skipping the previous chain during a DH transition. Each compares serialized
+state before/after without printing secrets and then decrypts valid traffic.
+`core::node::pending_delivery_tests::pre_session_packets_reorder_without_loss_or_duplicate_history`
+also exercises repeated ordinary packets through the node receive path.
+
+This invariant covers authentication failure. DM storage atomicity and commit
+acknowledgements are a separate node/store contract described in §31.
+
+---
+
+## §31. Direct DM ACKs follow durable commit; replay is idempotent
+
+Scope: one node owns a profile. Current direct-message/6.0.0 uses explicit
+Applied/Deferred/Rejected, bound by libp2p request ID and the Noise peer (§38).
+Only Applied retires the matching in-flight row. Deferred retains immutable
+bytes with a separate bounded wait; timeout/disconnect keeps a retryable intent.
+Terminal rejection stays visible. No older protocol fallback is negotiated.
+
+The receiver decrypts on a candidate and atomically commits:
+
+- The advanced ratchet (except a simultaneous-init winner's throwaway session).
+- DM history encrypted under the DEK.
+- A replay receipt bound to both peers and the complete canonical encrypted payload.
+- First-message OTPK consumption and contact insertion preserving aliases.
+
+Only after commit does it install the candidate and notify the GUI. Storage
+failure leaves RAM and disk at the previous state and cannot produce a positive
+ACK. The receipt survives restart and history deletion; an authenticated retry
+gets another ACK without decrypting or displaying the content again. Receipts
+are retained until envelope expiry plus a day, then swept. Buffered packets
+retain the original message expiry separately from their 30-second RAM limit.
+
+`dm_receipts.receipt_tag` is HMAC-SHA256 under the DEK with the new domain
+`ME55-inbox-receipt-v1`, followed by u64-BE-length-prefixed sender, recipient,
+and canonical payload bytes. Schema v3 adds this table atomically. The existing
+at-rest blob version, ratchet KDF/AD, and envelope signature domains are unchanged.
+
+Fault coverage: every receive write, deferred COMMIT failure, sender preparation
+failure, lost ACK retry, both-node restart, wrong-peer/stale responses, and v2
+protocol negotiation. See `pending_delivery_tests`, storage `dm_*` tests, and
+`tests/two_node_e2e.rs`.
+
+P03 extends the same receipt and commit-ACK rule to kind=1 control and kind=2
+group payloads in schema v5; see §34. Mailbox ACKs still do not retire the direct
+outbox. DHT availability, session repair, simultaneous-init bursts beyond the
+first message and UI status presentation remain separate work. Exclusive profile
+ownership is enforced by §32. Receipts cannot be reconstructed for pre-upgrade history.
+
+---
+
+## §32. One process owns a profile; identity replacement never truncates keys
+
+Desktop CLI/GUI/webbridge and Android acquire `ProfileLock` on the canonical
+profile directory BEFORE loading identity or DEK. Identity disk APIs require
+this guard. `P2PNode::new` consumes it, verifies the directory, and retains it
+until all other node fields have dropped. The OS lock uses `File::try_lock`
+(Rust 1.89+); the `.me55.lock` file is never removed on release. An existing file
+without a live OS lock does not block restart. Unsupported locking fails closed.
+
+Identity updates create a unique file in the same directory, restrict access
+before writing secret bytes, write and sync the full JSON, then replace
+`identity.json` without deleting it first. Unix uses rename followed by directory
+sync; Windows uses MoveFileExW with REPLACE_EXISTING and WRITE_THROUGH. Ordinary
+loads enforce existing file permissions but do not rewrite unchanged key material.
+Migration preserves the root identity; invalid JSON or mismatched Ed25519 keys
+stop startup. Missing identity with existing database/DEK files or an interrupted
+temporary identity stops startup rather than creating a new PeerId.
+
+On normal errors only the invocation's temporary file is removed. Process death
+can leave a private temporary file: it is never automatically promoted over the
+committed identity. If final directory sync fails AFTER replacement, save returns
+an error with the new complete file possibly installed; callers must reload
+before resuming. This is not a rollback guarantee after the replacement point.
+
+Coverage: identity tests inject errors and kill a child process at seven write
+boundaries, check unchanged-load mtime, migrations, permissions and real Windows
+replacement failure. `tests/profile_ownership.rs` covers another process, path
+aliases, independent profiles, process death, task cancellation, wrong-directory
+guards and initialization failure. All use disposable profiles and no OS keyring.
+
+Boundary: ownership assumes cooperating updated binaries and a trusted local
+profile directory. Old binaries do not honor this lock; deliberately unlinking
+the lock on Unix or copying a live profile is outside the guarantee. Tests prove
+process-crash behavior on Windows, not power-loss behavior of arbitrary hardware
+or network filesystems. Android is compile-checked; on-device crash tests remain.
+
+---
+
+## §33. Local delivery state is bound to history and survives ACK/restart
+
+Schema v4 adds `dm_deliveries` with the actual outbox/history link; the two row
+IDs need not be equal. Queued, awaiting-keys, sending, acknowledged, failed and
+expired have distinct meanings. Acknowledged means recipient commit, never read.
+Acknowledged status and outbox retirement are one transaction. Failed ACK storage
+leaves the same ciphertext retryable. At most eight automatic attempts are made,
+with persisted backoff; explicit retry resets the budget, retaining ID, bytes and
+original expiry. Expiry is checked again immediately before transport emission.
+Old rows are migrated without inventing a history association or past ACK.
+
+`src/storage/delivery.rs` and `delivery_tests.rs` pin ID mismatch, sender/ACK
+write failure, expiry before sweep, restart, bounded retries and v3→v4 migration.
+Node/Tauri/webbridge expose status/retry APIs; visible UI integration remains P17.
+
+## §34. Group delivery commits its application state with outer DR and receipt
+
+With schema v5 and updated v3 peers, `queue_group_message` commits sender-chain
+advance, one local history row and per-recipient intents atomically. A fresh
+chain's signed SKD jobs are in that same commit. `group_fanout` relates recipient
+jobs to the group/history; sensitive bodies retain the existing at-rest AEAD.
+Queued keys/payloads recheck current sender/recipient membership before sending.
+
+`commit_received_group` verifies/applies on candidates and atomically saves the
+outer DR, recipient chain or control state, history, OTPK, receipt and required
+follow-up SKD jobs. A failed write or COMMIT does not install the RAM candidate,
+emit a group event or produce positive ACK. Receipt lookup handles retries before
+bootstrap/decrypt. Algorithms, AD/KDF, domain separators and v3 wire are unchanged.
+
+The per-peer queue cannot skip a backed-off initial invitation/bootstrap to give
+its sole first-message hello to a later SKD/payload. Cold three-node creation,
+partial/offline fan-out, receiver storage failure, lost ACK and both-node restart
+are covered by `tests/two_node_e2e.rs`; focused node/storage tests pin ordering and
+rollback at each significant write and deferred COMMIT.
+
+Boundaries: P04 signed onboarding into an existing group and P05 automatic
+missing-state recovery are not implemented by P03. Old v3 group receivers do not
+produce the new group commit ACK; updated senders retain pending/failure rather
+than claiming delivery. DHT keeper durability and physical Android remain open.
+
+## 35. Optional local IPC bridge requires shell authentication (P14)
+
+Default/Tauri builds do not expose the webbridge. When enabled, it binds only
+127.0.0.1 and fails closed without a private random 32-byte session token. The
+WebSocket handshake accepts exactly one `Origin: null` and `/` without a query;
+opaque origins alone do not establish trust. The first frame authenticates the
+token before any command or event is delivered. Four handshake slots, one
+authenticated client, bounded frames, command rate and authentication/dispatch
+timeouts limit resource use. Protocol error bodies and frames are not logged.
+
+The Ubuntu Touch launcher creates private runtime bootstrap/HTML with restrictive
+permissions. A new node session gets a new token; installed assets and URLs carry
+no credential. Same-user processes that can read the app sandbox/environment are
+outside this boundary. The shim rejects pending commands on disconnect/expiry
+and removes unsent frames, preventing ghost sends after reconnect. A lost reply
+still requires state reconciliation before the user retries a mutating command.
+Raw TCP WebSocket tests and a Node VM shim test verify these properties without
+starting a browser; Ubuntu Touch device runtime remains unverified.
+
+## 36. Full group onboarding binds founder, recipient and monotonic roster (P04)
+
+`MembershipSnapshot` signs its version, group ID, name, founder, recipient,
+epoch and sorted distinct full membership list under a new domain. Verification
+requires the outer DR sender to equal the founder and the recipient to equal
+this profile. An existing founder is write-once. Lower epochs and contradictory
+equal epochs fail without changes; identical equal epochs leave chains intact.
+Old CreateGroup/snapshot cannot erase a Leave/removal tombstone. A newer re-add
+must carry a founder signature and a greater epoch.
+
+Snapshot application, outer DR/OTPK, receipt and key distribution intents share
+one P03 transaction; positive ACK follows commit. A newer snapshot invalidates
+old receiver chains but retains watermarks, rotates our sender chain if still
+a member and deletes it otherwise. No old history or past sender chain is sent
+to a newcomer. The snapshot is enqueued before that recipient's SKD, so a cold
+recipient cannot block the invitation behind its own missing group key.
+
+P04 negotiated direct-message/4.0.0; P05 supersedes it with v5 (§38). Existing persisted
+ciphertext is not re-encrypted by this transition. New signing domain/layout
+and negotiation do not change existing ratchet/Megolm AD, KDF or key algorithms.
+Protocol/transaction fault tests and two existing-group onboarding TCP tests pin
+these properties. P05 supplies automatic missing-state recovery (§38); physical
+Android/old-client UI behavior is not proved by compilation or this test suite.
+
+## 37. Discovery, connections and relay reservations are separate (P09)
+
+mDNS records only addresses. Expiry does not remove an established connection.
+Connection IDs retain each live route and closing one of several links does not
+mark the peer offline. Relay reservation/listener availability is separate from
+contact connectivity; route classification uses ConnectedPoint::is_relayed()
+for both inbound and outbound links.
+
+Relay and TCP listener failures trigger bounded retries with positive jitter;
+stale ListenerIds cannot cancel replacement listeners. Pending durable intents
+drive recipient reconnection without another user send. One dial contains all
+relay candidates, rather than competing dials that suppress fallback. Defaults
+are shared by Windows/Android; isolated no-default test configs never dial public
+relays. Circuit-only TCP tests cover first-relay failure and relay restart;
+physical network switching/long reservation renewal remain P24 acceptance.
+
+## 38. Durable group dependencies are not application acknowledgements (P05)
+
+P05 introduced direct-message/5.0.0; P06 supersedes it with v6 (§39), without
+fallback. Applied means
+history/control, chains, outer DR, OTPK and receipt committed atomically.
+Deferred means only authenticated content in a DEK-encrypted dependency inbox,
+outer DR and OTPK committed; no history/event/applied receipt. A retransmission
+checks applied receipt or durable wait before decrypting the consumed DR key.
+Only Applied deletes the sender outbox or publishes a mailbox ACK. Deferred
+polls preserve exact wire/expiry and do not spend the transport failure budget.
+
+The inbox bounds all unexpired entries, including terminal tombstones: 256 /
+8 MiB globally and 32 / 1 MiB per authenticated peer. Bodies and peer/correlation
+data are encrypted, equality tags are purpose-separated DEK HMACs. Group IDs,
+expiry, size and chain watermark/job index metadata retain the existing metadata
+tradeoff. Overflow rolls back DR and OTPK too. Drain rechecks current membership,
+authority, epoch and keys; DB failure never produces an Applied response.
+
+Recovery requests on `/ME55/group-recovery/1.0.0` bind requester, Noise peer,
+responder, group, exact need, random nonce and <=120s expiry. Outstanding requests
+are durable (16 global / 4 per peer); request/reply frames are <=4 KiB/256 KiB.
+Inbound nonce/rate ledger is capped at 256 global / 16 per peer per live window.
+This channel never carries chain secrets. A forwarded signed creation/snapshot
+can prove a founder route, never install another recipient's roster. The founder
+independently requires current membership before replying.
+
+Actual state replies are pairwise-DR RecoveryResponse wrappers. Their separate
+signature binds nonce/group/epoch/signer/recipient/expiry and SHA256 of exact inner
+control bytes. A live expected request and the inner founder/SKD signature are
+both required. Request retirement, nonce receipt, state and outer DR share the
+application commit. Replays/foreign signatures/wrong context cannot repair keys.
+
+Recovery controls have a durable priority lane, with membership rechecked before
+send. They cannot steal the original X3DH hello: an original bootstrap is prepared
+first; Applied/Deferred confirms durable receive before priority bypass. Keys
+and future-epoch packets wait for founder-authorized state. A signed fresh-epoch
+SKD may continue an unchanged chain only above its durable index floor. Same-epoch
+missing-chain replacement requires nonce correlation and cannot rewind that floor.
+Normal rotations require both a fresh verification key and strictly larger
+generation; own generation persists after exclusion so re-add cannot reset it.
+
+Every accepted group payload updates epoch/gen/key/next-index watermark with its
+history commit. There is no past-chain-key archive. If original queued SKD is
+gone and current bundle is beyond a missing message, old content becomes explicit
+history_key_unavailable. A separate nonce may repair the current position for
+future traffic, never invent old history or re-encrypt an existing message ID.
+Migration v5->v6 preserves prepared legacy group bytes/history and marks those
+jobs protocol_upgrade_requires_resend; unchanged personal/control bytes survive.
+Legacy missing/corrupt receiver blobs keep an unknown index floor (-1), which
+cannot authorize a same-chain rewind. No new release artifact is implied.
+
+Enforcement: protocol/group_recovery, crypto/megolm v2 methods, network bounded
+codec, storage/group_dependencies + group_delivery, core/group_recovery. Tests
+cover permutations/restarts, fault/COMMIT rollback, quotas, nonce/signature/index
+negatives, queue migration and real TCP recovery/priority/founder routing.
+Physical Android, production networks and independent security review remain
+separate completion gates.
+
+## 39. Collision bursts and authenticated session repair (P06)
+
+P06 introduced direct-message/6.0.0 (superseded by P07 §40). Prepared ciphertext, hello and original
+expiry are immutable. No per-message interactive ACK gate prevents preparing an
+offline burst. The deterministic simultaneous-init winner keeps its active DR;
+an authenticated losing bootstrap commits a separate receive-only branch with
+the DM receipt/history or P05 dependency and OTPK. Failed AEAD/DB writes do not
+install either candidate. Deduplication precedes decryption.
+
+A collision branch has a fixed DH/PN, receiving chain and unconsumed skipped
+keys only: no root, sending chain or DH private key, no DH-ratchet/send API.
+Its opaque secret SID is retained solely for encrypted mailbox addressing.
+Limits: MAX_SKIP=1000, one branch/peer, 64 branches/16 MiB/profile, original
+bootstrap expiry capped at seven days, never extended. Expiry erases key material;
+at most 64 encrypted keyless DH/PN tombstones remain for up to seven further days
+to report session_replaced_requires_resend. There is no consumed-key archive.
+
+Automatic repair requires the same identity, a durable known-session anchor and
+an actually missing/unreadable local ratchet blob. BadAEAD, timeout or old hello
+against a healthy session never permits reset. A different identity has no
+inherited anchor/alias/trust. Total profile loss is not equivalent to blob loss.
+
+The bounded signed /ME55/session-repair/1.0.0 exchange binds Noise sender, both
+identities, old SID commitment (never raw SID), monotonic generation, coordinator
+nonce, responder nonce, expiry and all establishment inputs. Lower PeerId is
+coordinator. Shared prekey/capability/PQ-pin/mandatory validation applies; invalid
+DH and offered-PQ failure cannot fall back to classical repair. Each side
+contributes a fresh nonce. Offer/Challenge only persist pending state.
+
+Only a matching, live, key-confirmed Commit atomically replaces responder state,
+advances anchor/generation, consumes OTPK, records commit proof and fences old
+prepared jobs. Initiator persists its candidate/identical Commit before sending
+and activates only after matching signed ACK or nonce-bound committed Status.
+Commit also authenticates a DR initialization packet so either peer can speak
+first. A lost ACK/Commit replay cannot apply the replacement twice. Commit-sent
+candidates survive timeout/restart; negative/absent status is not permission to
+discard them. Pending limit is one/peer, 16/profile, 16 KiB/frame, retries 5–300s.
+
+Repaired payloads carry the exact transcript tag in repair-specific AD. Old
+receipts/dependencies still deduplicate before decrypt. Old prepared jobs keep
+their bytes/TTL and become session_replaced_requires_resend, with retry fenced;
+new plaintext intents wait for repair (awaiting_session_repair or
+awaiting_session_repair_confirmation). Existing delivery DTOs expose these codes
+through Tauri/webbridge; full UI lifecycle remains P17. Schema v7 uses existing
+DEK AEAD and purpose-separated ME55-session-repair-index-v1 equality tags.
+
+Enforcement: crypto/ratchet_receive + session_repair, protocol/session_repair,
+bounded network codec, storage/session_recovery, core/session_repair and the
+common DM/group receive commit. Evidence and remaining platform/security gates
+are recorded in COMPLETION_STATUS; this does not certify a stable release.
+
+## §40. Fixed prekey lifetime and exact establishment operands (P07)
+
+New traffic uses direct v7, prekey v2 and repair v2 only. Every newly prepared
+sealed envelope, including active-session traffic, requires an unexpired verified
+v2 bundle; legacy cache alone cannot authorize preparation or clear-sender
+fallback. Signed generation/public/issued/send lifetime is immutable per peer;
+a lower generation or changed same-generation locator cannot replace it.
+
+Hello carries the signed actual initiator operand and the exact responder key
+selector. The responder chooses only its corresponding acceptable own secret;
+newer cache data never substitutes DH2. DR AD authenticates authored timestamp,
+original expiry, kind, selector, both hello operands and OTPK/PQ presence/bytes,
+including deniable messages. Sealed AEAD binds recipient/selector separately.
+Invalid or low-order operands cannot establish a session or change healthy RAM.
+
+Keys have seven days for new sending and a further seven for delayed receipt.
+At most eight retained plus current. Extra early rotations fail before mutation;
+missed scheduler periods create only one generation. Key expiry is fixed, never
+extended by retry/load; retained deletion is persisted and secrets zeroize on
+drop. Atomic candidate replacement precedes RAM installation under ProfileLock;
+post-replace errors reconcile from the complete file. Ed25519 PeerId/ML-KEM key
+identity do not change. Scheduler runs at startup and every minute, after all
+bootstrap/sealed/collision/repair paths support retained selectors.
+
+V8 atomically migrates cache/queue state. Old hello remains immutable and fenced
+protocol_upgrade_requires_resend; legacy active ciphertext/receipts keep the old
+authentication layout. Pre-commit repair is discarded, commit-sent candidates
+are preserved. Legacy repair can retrieve an exact durable ACK or finish a saved
+candidate with matching key-confirmed ACK/fresh signed status, never create a
+new session. Repair uses saved Offer/Challenge own secrets across rotation; an
+older valid exchange cannot overwrite a newer cached locator. PQ cutover is P08.
+
+The selector reveals a recipient key window. Retained prekey compromise can
+reveal recorded sealed sender certificates; this layer does not promise forward
+secrecy against that compromise. Fixed deletion narrows this window; immutable
+message TTL is a processing limit, not a keeper retention/delivery guarantee.
+Enforcement: identity_prekeys, core/prekey_rotation, message_v2, sealed_v2,
+prekey/schema v8, session repair; test/source evidence in COMPLETION_STATUS.
+
+## §41. Proven hybrid suite and monotonic PQ policy (P08)
+
+Default mandatory rejects Classical/Unknown application traffic in every normal,
+offline, group, collision/receive-only, restored, repair and mailbox path. Explicit
+optional permits classical only without a known PQ pin. Offered valid PQ has no
+failure fallback. One verified bundle snapshot supplies all establishment operands;
+an unrelated RAM cache cannot supply older PQ/OTPK. Missing/invalid PQ fails before
+history/DR/private-OTPK mutation. Duplicate durable receipts resolve before gates.
+
+Suite is Unknown unless established by the actual authenticated crypto branch;
+setting/cache changes never promote it. It survives DR steps, branches and restart.
+SuiteRecord proofs use DEK AEAD and bind scope/id/recipient/wire hash/expiry/slot;
+neither transplanted proof nor altered submitted bytes authorize transport. SQL,
+decode and binding errors fail closed. Wire+suite+DR+anchor+PQ pin writes commit
+atomically. V9 preserves legacy bytes as Unknown and unresolved committed repair.
+Disallowed prepared jobs retain bytes/history/TTL and require explicit resend.
+
+PolicyUpgrade has a signed cause, two nonce contributions, exact saved prekeys,
+mandatory Hybrid and key confirmation; healthy old state stays until durable
+replacement. StateLoss keeps its genuine-loss precondition. BadAEAD/timeouts do
+not authorize either reset. New direct v8/repair v3 have no fallback. Legacy v1/v2
+can only resolve exact receipt/saved candidate proofs, never create fresh state;
+candidate without suite remains Unknown even when confirmation succeeds.
+
+This supersedes §27's historical default-off residual and extends §39/§40;
+P07 lifetime/AEAD domains and P06 KDFs remain unchanged. Enforcement: core/pq_policy,
+normal prepare/receive/transport, session repair, ratchet metadata, storage/pq_policy
+and shared durable transactions. Tests/source identity are in COMPLETION_STATUS.
+This does not imply PQ post-compromise recovery, PQ authentication, keeper delivery,
+physical acceptance or independent security review.
+
+## 42. P11 immutable offline transport foundation
+
+Each record addresses both peer identities and SHA256(exact original wire).
+Publisher signature binds the whole record; keeper RPC additionally binds Noise
+requester, keeper, operation, nonce and exact request hash. No hourly mutable head.
+Append-only sequence, unique record tag and record/index/storage receipt share one
+SQLite commit. Duplicate PUT returns the original receipt. Recipient ACK cannot be
+replaced by storage receipt and cannot change tuple, drop or original deadline.
+ACK tombstone survives until that deadline; duplicate PUT cannot resurrect payload.
+
+Client schema10 migration and encrypted job body bind source, row, exact wire and
+actual P08 suite. NULL stays Unknown. Shorter legacy stored deadline is retained;
+the outer envelope, DR and original ciphertext are never re-encrypted or extended.
+Invalid legacy source remains with requires_resend. New keeper DB reuses DEK AEAD
+and purpose-separated HMAC indices, with bounded private pagination and quotas.
+Tests cover concurrent duplicate publishers, page snapshots, restart, write/COMMIT
+failure, wrong Noise peer, forged ACK, schema/identity/DEK and row substitution.
+These are P11 storage/format tests; runtime cutover, two deployed keeper copies and
+application receive/ACK lifecycle require P12/P13. No full offline-delivery claim.
 
 ## End of invariants
 

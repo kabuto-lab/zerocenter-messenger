@@ -1,0 +1,62 @@
+[
+  {
+    "role": "Body",
+    "foreground": "#e5eee8",
+    "background": "#233d32",
+    "ratio": 9.93
+  },
+  {
+    "role": "Preview",
+    "foreground": "#b5c9bc",
+    "background": "#233d32",
+    "ratio": 6.75
+  },
+  {
+    "role": "Name",
+    "foreground": "#d7e5dc",
+    "background": "#233d32",
+    "ratio": 9.04
+  },
+  {
+    "role": "Time",
+    "foreground": "#90ab9c",
+    "background": "#233d32",
+    "ratio": 4.76
+  },
+  {
+    "role": "Navigation",
+    "foreground": "#94afa2",
+    "background": "#233d32",
+    "ratio": 4.99
+  },
+  {
+    "role": "Status",
+    "foreground": "#91ad9d",
+    "background": "#233d32",
+    "ratio": 4.86
+  },
+  {
+    "role": "Badge",
+    "foreground": "#eaf4e9",
+    "background": "#3d624d",
+    "ratio": 6.1
+  },
+  {
+    "role": "Primary action",
+    "foreground": "#10291b",
+    "background": "#9cbea6",
+    "ratio": 7.62
+  },
+  {
+    "role": "Avatar a",
+    "foreground": "#d3e1cf",
+    "background": "#304b39",
+    "ratio": 7.05
+  },
+  {
+    "role": "Avatar c",
+    "foreground": "#e0e3c7",
+    "background": "#424d32",
+    "ratio": 6.83
+  }
+]

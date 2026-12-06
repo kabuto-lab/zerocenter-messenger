@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "issued_at": 1761657600,
+  "expires_at": 1764249600,
+  "bootstraps": [
+    {
+      "multiaddr": "/dns4/bootstrap-1.me55.network/tcp/4001/p2p/12D3KooWQYhTKfcv2VyG6tBzqGUaTQbqM7sBJG9PsbcsW7BCsTvT",
+      "regions": ["RU"],
+      "added_at": 1761657600
+    }
+  ],
+  "min_client_version": "",
+  "https_endpoints": [
+    {
+      "peer_id": "12D3KooWQYhTKfcv2VyG6tBzqGUaTQbqM7sBJG9PsbcsW7BCsTvT",
+      "host": "ingress.example.test",
+      "port": 443,
+      "path": "/me55/transport/v1",
+      "roles": ["relay", "ingress"]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "purpose": "ME55 bootstrap manifest signing",
+  "public_key_ed25519_hex": "bb3a2bf77ac4b9c797ca0d1db5d17c8deacb479a0de5b3e467ff94f50963977b",
+  "created_date": "2026-10-27",
+  "generator": "me55-tools keygen / OsRng",
+  "authorization": "Owner explicitly requested creation in this Codex session",
+  "proof_nonce": "5434c0f0-1543-416a-ba70-1ea4911714c0",
+  "private_material": "outside repository, protected Windows ACL; not published"
+}

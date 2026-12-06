@@ -16,19 +16,33 @@
 //!   command, fills the reply channel, the Tauri command awaits the
 //!   receiver and returns the result to the webview's `invoke()`.
 //!
-//! This avoids any direct sharing of mutable node state with Tauri —
-//! all interaction goes through the existing async command channel.
+//! Messaging uses the existing async command channel. Non-secret transport
+//! settings go through the same process owner, even when its worker is Failed.
 
 use anyhow::Result;
 use libp2p::PeerId;
+use std::time::Duration;
 use tauri::{Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::core::transport_settings::{TransportControl, TransportSettings, TransportSettingsView};
 use crate::core::{GuiEvent, NodeCommand};
+
+/// Bounded lifetime for UI → node command send and oneshot reply.
+const UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// State held by Tauri and made available to every `#[tauri::command]`.
 struct AppState {
     cmd_tx: mpsc::Sender<NodeCommand>,
+    transport: Option<TransportControl>,
+    forwarder: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+#[derive(serde::Serialize)]
+struct TransportSettingsReply {
+    #[serde(flatten)]
+    view: TransportSettingsView,
+    load_error: Option<String>,
 }
 
 /// Build the fully-configured Tauri `Builder` shared by the desktop and
@@ -44,24 +58,24 @@ struct AppState {
 ///
 /// `R` is the Tauri runtime — generic so this works for both the default
 /// desktop `Wry` runtime and whatever runtime the mobile harness injects.
-/// `on_ready` runs ONCE at the end of the Tauri `setup` closure — i.e. AFTER
-/// the platform runtime is initialized. On Android this is the earliest point
-/// at which `ndk_context` (the JavaVM / Activity handle) is registered by the
-/// Tauri Android runtime, so the mobile entry point uses it to defer node
-/// bootstrap — which touches the Android Keystore via `ndk_context` — until the
-/// context is live. Bootstrapping the node BEFORE `.run()` (as M1 did) panics
-/// with "android context was not initialized" and aborts the process. Desktop
-/// passes a no-op because it bootstraps the node before `build_app`.
+/// `on_ready` runs once after Tauri setup. Android installs an Application
+/// context through `android_ctx` before Keystore access; this hook acquires the
+/// UI's lease on its existing process owner. Desktop passes a no-op.
 pub fn build_app<R, F>(
     cmd_tx: mpsc::Sender<NodeCommand>,
     gui_event_rx: mpsc::Receiver<GuiEvent>,
     on_ready: F,
+    transport: Option<TransportControl>,
 ) -> tauri::Builder<R>
 where
     R: tauri::Runtime,
     F: FnOnce() + Send + 'static,
 {
-    let state = AppState { cmd_tx };
+    let state = AppState {
+        cmd_tx,
+        transport,
+        forwarder: std::sync::Mutex::new(None),
+    };
     // The setup closure runs once at startup; it consumes `gui_event_rx`
     // into a forwarder task. Wrap in Mutex<Option<_>> so the FnMut
     // signature `setup` requires is satisfied even though we move out
@@ -76,6 +90,15 @@ where
             cmd::get_peer_id,
             cmd::get_contacts,
             cmd::get_messages,
+            cmd::get_message_page,
+            cmd::get_node_status,
+            cmd::get_runtime_status,
+            cmd::ensure_node,
+            cmd::get_transport_settings,
+            cmd::set_transport_settings,
+            cmd::retry_transport,
+            cmd::get_delivery_status,
+            cmd::retry_message,
             cmd::send_message,
             cmd::add_contact,
             cmd::delete_contact,
@@ -106,26 +129,16 @@ where
             // which is correct on both desktop and mobile.
             if let Some(mut rx) = rx_slot.lock().ok().and_then(|mut g| g.take()) {
                 let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
+                let forwarder = tauri::async_runtime::spawn(async move {
                     while let Some(ev) = rx.recv().await {
                         match ev {
                             GuiEvent::DmReceived { peer } => {
-                                // Surface as a system notification (M5). On
-                                // Android this posts via NotificationManager so
-                                // the user is alerted even when the webview is
-                                // backgrounded; the foreground ME55Service keeps
-                                // this forwarder's process alive to receive it.
-                                // Off-Android this is a compiled-in no-op.
-                                crate::gui::android_notify::post_message_notification(
-                                    "New message",
-                                    &format!("From {peer}"),
-                                );
+                                // System notifications are owned by the process
+                                // coordinator observer (Android), not each UI
+                                // forwarder — recreation must not double-notify.
                                 let _ = handle.emit("dm-received", peer);
                             }
                             GuiEvent::GroupMessageReceived { group_id, sender } => {
-                                // Frontend listener for "group-msg-received"
-                                // is wired in task #7. The forwarder arm is
-                                // here now so the variant compiles end-to-end.
                                 let _ = handle.emit(
                                     "group-msg-received",
                                     serde_json::json!({
@@ -137,16 +150,30 @@ where
                         }
                     }
                 });
+                *app.state::<AppState>()
+                    .forwarder
+                    .lock()
+                    .expect("UI forwarder mutex") = Some(forwarder);
             }
 
-            // Run the caller's post-init hook once, now that the platform
-            // runtime (and on Android, `ndk_context`) is live. The mobile
-            // entry point uses this to bootstrap the node + Android Keystore;
-            // desktop passes a no-op.
+            // Acquire the UI lease after platform setup; the Android process
+            // owner and Application context may already exist for the Service.
             if let Some(on_ready) = ready_slot.lock().ok().and_then(|mut g| g.take()) {
                 on_ready();
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                // A process-owned Android node may outlive this UI. Release the
+                // old AppHandle and its subscription when the window dies.
+                let state = window.state::<AppState>();
+                if let Ok(mut slot) = state.forwarder.lock() {
+                    if let Some(task) = slot.take() {
+                        task.abort();
+                    }
+                };
+            }
         })
 }
 
@@ -161,11 +188,22 @@ pub async fn run(
 ) -> Result<()> {
     // Desktop bootstraps the node before this call, so the post-init hook
     // is a no-op here.
-    build_app::<tauri::Wry, _>(cmd_tx, gui_event_rx, || {})
+    build_app::<tauri::Wry, _>(cmd_tx, gui_event_rx, || {}, None)
         .run(tauri::generate_context!())
         .map_err(|e| anyhow::anyhow!("tauri runtime error: {}", e))?;
 
     Ok(())
+}
+
+/// Desktop GUI backed by the same replaceable runtime owner as Android.
+pub async fn run_with_transport(
+    cmd_tx: mpsc::Sender<NodeCommand>,
+    gui_event_rx: mpsc::Receiver<GuiEvent>,
+    transport: TransportControl,
+) -> Result<()> {
+    build_app::<tauri::Wry, _>(cmd_tx, gui_event_rx, || {}, Some(transport))
+        .run(tauri::generate_context!())
+        .map_err(|e| anyhow::anyhow!("tauri runtime error: {e}"))
 }
 
 mod cmd {
@@ -182,18 +220,20 @@ mod cmd {
         e.to_string()
     }
 
-    /// Send a command and await a oneshot reply. Centralizes the
-    /// boilerplate so each command handler stays a 3-liner.
-    async fn round_trip<T, F>(
-        state: &AppState,
-        build: F,
-    ) -> Result<T, String>
+    /// Send a command and await a oneshot reply with bounded send/reply waits.
+    async fn round_trip<T, F>(state: &AppState, build: F) -> Result<T, String>
     where
         F: FnOnce(oneshot::Sender<T>) -> NodeCommand,
     {
         let (tx, rx) = oneshot::channel();
-        state.cmd_tx.send(build(tx)).await.map_err(err)?;
-        rx.await.map_err(err)
+        tokio::time::timeout(UI_COMMAND_TIMEOUT, state.cmd_tx.send(build(tx)))
+            .await
+            .map_err(|_| "node command send timed out".to_string())?
+            .map_err(err)?;
+        tokio::time::timeout(UI_COMMAND_TIMEOUT, rx)
+            .await
+            .map_err(|_| "node command reply timed out".to_string())?
+            .map_err(|_| "node command reply closed (node unavailable)".to_string())
     }
 
     #[tauri::command]
@@ -218,22 +258,167 @@ mod cmd {
     }
 
     #[tauri::command]
+    pub async fn get_node_status(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<crate::core::NodeStatusDto, String> {
+        round_trip(&state, NodeCommand::QueryStatus).await
+    }
+
+    /// Mobile diagnostics that do not require a Running command channel.
+    #[tauri::command]
+    pub async fn get_runtime_status(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<serde_json::Value, String> {
+        #[cfg(target_os = "android")]
+        {
+            let snap = crate::mobile::runtime_snapshot();
+            return serde_json::to_value(snap).map_err(err);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(control) = &state.transport {
+                return serde_json::to_value(control.runtime_status()).map_err(err);
+            }
+            Ok(serde_json::json!({
+                "phase": "desktop",
+                "generation": 0,
+                "error_code": null,
+                "last_error": null
+            }))
+        }
+    }
+
+    /// Re-acquire the Android Activity lease and wait for Running (or surface last_error).
+    #[tauri::command]
+    pub async fn ensure_node(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<serde_json::Value, String> {
+        #[cfg(target_os = "android")]
+        {
+            let snap = tokio::task::spawn_blocking(crate::mobile::ensure_activity_lease)
+                .await
+                .map_err(|e| format!("ensure_node join: {e}"))?
+                .map_err(err)?;
+            return serde_json::to_value(snap).map_err(err);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(control) = &state.transport {
+                return serde_json::to_value(control.runtime_status()).map_err(err);
+            }
+            Ok(serde_json::json!({
+                "phase": "desktop",
+                "generation": 0,
+                "error_code": null,
+                "last_error": null
+            }))
+        }
+    }
+
+    fn transport_control(state: &AppState) -> Result<TransportControl, String> {
+        state
+            .transport
+            .clone()
+            .ok_or_else(|| "Настройки соединения недоступны в этом режиме запуска.".into())
+    }
+
+    // These commands deliberately bypass the node command channel: settings
+    // and retry must remain available when a strict worker failed to start.
+    #[tauri::command]
+    pub async fn get_transport_settings(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<TransportSettingsReply, String> {
+        let control = transport_control(&state)?;
+        tokio::task::spawn_blocking(move || match control.get() {
+            Ok(view) => TransportSettingsReply {
+                view,
+                load_error: None,
+            },
+            Err(error) => TransportSettingsReply {
+                view: control.recovery_view(),
+                load_error: Some(format!(
+                    "Не удалось прочитать настройку соединения: {error:#}"
+                )),
+            },
+        })
+        .await
+        .map_err(err)
+    }
+
+    #[tauri::command]
+    pub async fn set_transport_settings(
+        state: tauri::State<'_, AppState>,
+        settings: TransportSettings,
+    ) -> Result<TransportSettingsView, String> {
+        let control = transport_control(&state)?;
+        tokio::task::spawn_blocking(move || control.apply(settings))
+            .await
+            .map_err(err)?
+            .map_err(err)
+    }
+
+    #[tauri::command]
+    pub async fn retry_transport(state: tauri::State<'_, AppState>) -> Result<(), String> {
+        let control = transport_control(&state)?;
+        tokio::task::spawn_blocking(move || control.retry())
+            .await
+            .map_err(err)?
+            .map_err(err)
+    }
+
+    #[tauri::command]
+    pub async fn get_message_page(
+        state: tauri::State<'_, AppState>,
+        contact: String,
+        before_timestamp: Option<i64>,
+        before_id: Option<i64>,
+    ) -> Result<Vec<crate::core::MessageDto>, String> {
+        let peer = contact.parse::<PeerId>().map_err(err)?;
+        if before_timestamp.is_some() != before_id.is_some() {
+            return Err("Incomplete history cursor".into());
+        }
+        round_trip(&state, |reply| {
+            NodeCommand::QueryMessagePage(peer, before_timestamp.zip(before_id), reply)
+        })
+        .await?
+    }
+
+    #[tauri::command]
+    pub async fn get_delivery_status(
+        state: tauri::State<'_, AppState>,
+        history_id: i64,
+    ) -> Result<Option<crate::storage::DeliverySnapshot>, String> {
+        if history_id <= 0 {
+            return Err("Invalid history ID".into());
+        }
+        round_trip(&state, |reply| {
+            NodeCommand::QueryDeliveryStatus(history_id, reply)
+        })
+        .await?
+    }
+
+    #[tauri::command]
+    pub async fn retry_message(
+        state: tauri::State<'_, AppState>,
+        history_id: i64,
+    ) -> Result<(), String> {
+        if history_id <= 0 {
+            return Err("Invalid history ID".into());
+        }
+        round_trip(&state, |reply| NodeCommand::RetryDm(history_id, reply)).await?
+    }
+
+    #[tauri::command]
     pub async fn send_message(
         state: tauri::State<'_, AppState>,
         recipient: String,
         content: String,
-    ) -> Result<(), String> {
+    ) -> Result<i64, String> {
         let peer = recipient.parse::<PeerId>().map_err(err)?;
-        // `Send` is fire-and-forget on the CLI path; for the GUI we
-        // mirror that for now and rely on a follow-up Query to refresh
-        // the conversation. A more responsive design would emit a
-        // Tauri event from the node once the message is actually on
-        // the wire — Phase 4 GUI v1.
-        state
-            .cmd_tx
-            .send(NodeCommand::Send(peer, content))
-            .await
-            .map_err(err)
+        round_trip(&state, |reply| {
+            NodeCommand::SendStored(peer, content, reply)
+        })
+        .await?
     }
 
     #[tauri::command]
@@ -263,9 +448,11 @@ mod cmd {
         peer_id: String,
     ) -> Result<(), String> {
         let peer = peer_id.parse::<PeerId>().map_err(err)?;
-        let result: Result<(), String> =
-            round_trip(&state, |reply| NodeCommand::DeleteContact { peer_id: peer, reply })
-                .await?;
+        let result: Result<(), String> = round_trip(&state, |reply| NodeCommand::DeleteContact {
+            peer_id: peer,
+            reply,
+        })
+        .await?;
         result
     }
 
@@ -274,8 +461,8 @@ mod cmd {
     /// Decode a 64-char hex group id into raw 32 bytes. Shared by all
     /// group commands that take a group id from the webview.
     fn parse_gid(s: &str) -> Result<crate::protocol::GroupId, String> {
-        let bytes = hex::decode(s.trim())
-            .map_err(|e| format!("group id must be 64 hex chars: {}", e))?;
+        let bytes =
+            hex::decode(s.trim()).map_err(|e| format!("group id must be 64 hex chars: {}", e))?;
         if bytes.len() != 32 {
             return Err(format!(
                 "group id must be exactly 32 bytes (64 hex chars); got {}",
@@ -309,8 +496,7 @@ mod cmd {
         name: String,
         members: Vec<String>,
     ) -> Result<(), String> {
-        let parsed: Result<Vec<PeerId>, _> =
-            members.iter().map(|s| s.parse::<PeerId>()).collect();
+        let parsed: Result<Vec<PeerId>, _> = members.iter().map(|s| s.parse::<PeerId>()).collect();
         let parsed = parsed.map_err(|e| format!("invalid member peer id: {}", e))?;
         state
             .cmd_tx
@@ -341,11 +527,13 @@ mod cmd {
     ) -> Result<(), String> {
         let gid = parse_gid(&group_id)?;
         let peer = peer_id.parse::<PeerId>().map_err(err)?;
-        state
-            .cmd_tx
-            .send(NodeCommand::GroupAdd(gid, peer))
-            .await
-            .map_err(err)
+        round_trip(&state, |reply| NodeCommand::GroupMembershipStored {
+            group_id: gid,
+            peer_id: peer,
+            adding: true,
+            reply,
+        })
+        .await?
     }
 
     #[tauri::command]
@@ -356,11 +544,13 @@ mod cmd {
     ) -> Result<(), String> {
         let gid = parse_gid(&group_id)?;
         let peer = peer_id.parse::<PeerId>().map_err(err)?;
-        state
-            .cmd_tx
-            .send(NodeCommand::GroupRemove(gid, peer))
-            .await
-            .map_err(err)
+        round_trip(&state, |reply| NodeCommand::GroupMembershipStored {
+            group_id: gid,
+            peer_id: peer,
+            adding: false,
+            reply,
+        })
+        .await?
     }
 
     #[tauri::command]

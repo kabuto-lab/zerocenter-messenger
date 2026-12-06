@@ -47,13 +47,15 @@ pub fn post_message_notification(title: &str, body: &str) {
 }
 
 /// No-op on non-Android targets (and Android-without-`gui`).
+/// Kept as a stable call site for mobile/process observers; unused on desktop.
 #[cfg(not(all(target_os = "android", feature = "gui")))]
+#[allow(dead_code)]
 pub fn post_message_notification(_title: &str, _body: &str) {}
 
 #[cfg(all(target_os = "android", feature = "gui"))]
 mod android {
     use super::MSG_CHANNEL_ID;
-    use anyhow::{anyhow, Context, Result};
+    use anyhow::{anyhow, Result};
     use jni::objects::{JObject, JValue};
     use jni::JNIEnv;
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -63,31 +65,14 @@ mod android {
     /// inbound messages as separate shade entries.
     static NEXT_NOTIFICATION_ID: AtomicI32 = AtomicI32::new(1000);
 
-    /// Adopt tao's process JavaVM + Activity Context and post a notification
-    /// into the `MSG_CHANNEL_ID` channel using `NotificationCompat`-equivalent
-    /// raw `Notification.Builder` JNI calls.
+    /// Post via the process Application context (never a long-lived Activity).
     pub fn post(title: &str, body: &str) -> Result<()> {
-        use tauri::tao::platform::android::prelude::main_android_context;
-        let ctx = main_android_context()
-            .ok_or_else(|| anyhow!("tao has not published the Android context yet"))?;
-
-        // SAFETY: the JavaVM pointer tao captured in onActivityCreate is valid
-        // for the process lifetime (mirrors `crate::crypto::keyring`).
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.java_vm.cast()) }
-            .context("failed to adopt the process JavaVM from tao")?;
-        let mut env = vm
-            .attach_current_thread()
-            .context("failed to attach JNIEnv to current thread")?;
-
-        // SAFETY: `context_jobject` is the Activity GlobalRef tao holds for the
-        // process lifetime; the Activity is a Context.
-        let context = unsafe { JObject::from_raw(ctx.context_jobject.cast()) };
-        if context.is_null() {
-            return Err(anyhow!("Android Context is null"));
+        if !crate::android_ctx::is_installed() {
+            let _ = crate::android_ctx::install_from_tao_activity();
         }
-
-        post_with_context(&mut env, &context, title, body)?;
-        Ok(())
+        crate::android_ctx::with_application(|env, context| {
+            post_with_context(env, context, title, body)
+        })
     }
 
     /// Build + post the notification. Uses the channel-aware

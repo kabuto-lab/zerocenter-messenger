@@ -1,0 +1,661 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-10-26T17:14:16.442320+00:00",
+  "title": "Design System: ME55 3921 prototype",
+  "extensions": {
+    "colorMeta": {
+      "lumen-canvas": {
+        "role": "neutral",
+        "displayName": "Lumen Canvas",
+        "tonalRamp": [
+          "oklch(15.00% 0.0100 267.36)",
+          "oklch(26.43% 0.0100 267.36)",
+          "oklch(37.86% 0.0100 267.36)",
+          "oklch(49.29% 0.0100 267.36)",
+          "oklch(60.71% 0.0100 267.36)",
+          "oklch(72.14% 0.0100 267.36)",
+          "oklch(83.57% 0.0100 267.36)",
+          "oklch(95.00% 0.0100 267.36)"
+        ]
+      },
+      "lumen-surface": {
+        "role": "neutral",
+        "displayName": "Lumen Surface",
+        "tonalRamp": [
+          "oklch(15.00% 0.0041 271.37)",
+          "oklch(26.43% 0.0041 271.37)",
+          "oklch(37.86% 0.0041 271.37)",
+          "oklch(49.29% 0.0041 271.37)",
+          "oklch(60.71% 0.0041 271.37)",
+          "oklch(72.14% 0.0041 271.37)",
+          "oklch(83.57% 0.0041 271.37)",
+          "oklch(95.00% 0.0041 271.37)"
+        ]
+      },
+      "lumen-side": {
+        "role": "neutral",
+        "displayName": "Lumen Side",
+        "tonalRamp": [
+          "oklch(15.00% 0.0070 268.55)",
+          "oklch(26.43% 0.0070 268.55)",
+          "oklch(37.86% 0.0070 268.55)",
+          "oklch(49.29% 0.0070 268.55)",
+          "oklch(60.71% 0.0070 268.55)",
+          "oklch(72.14% 0.0070 268.55)",
+          "oklch(83.57% 0.0070 268.55)",
+          "oklch(95.00% 0.0070 268.55)"
+        ]
+      },
+      "lumen-ink": {
+        "role": "neutral",
+        "displayName": "Lumen Ink",
+        "tonalRamp": [
+          "oklch(15.00% 0.0332 261.60)",
+          "oklch(26.43% 0.0332 261.60)",
+          "oklch(37.86% 0.0332 261.60)",
+          "oklch(49.29% 0.0332 261.60)",
+          "oklch(60.71% 0.0332 261.60)",
+          "oklch(72.14% 0.0332 261.60)",
+          "oklch(83.57% 0.0332 261.60)",
+          "oklch(95.00% 0.0332 261.60)"
+        ]
+      },
+      "lumen-muted": {
+        "role": "neutral",
+        "displayName": "Lumen Muted",
+        "tonalRamp": [
+          "oklch(15.00% 0.0333 261.37)",
+          "oklch(26.43% 0.0333 261.37)",
+          "oklch(37.86% 0.0333 261.37)",
+          "oklch(49.29% 0.0333 261.37)",
+          "oklch(60.71% 0.0333 261.37)",
+          "oklch(72.14% 0.0333 261.37)",
+          "oklch(83.57% 0.0333 261.37)",
+          "oklch(95.00% 0.0333 261.37)"
+        ]
+      },
+      "lumen-line": {
+        "role": "neutral",
+        "displayName": "Lumen Line",
+        "tonalRamp": [
+          "oklch(15.00% 0.0142 268.49)",
+          "oklch(26.43% 0.0142 268.49)",
+          "oklch(37.86% 0.0142 268.49)",
+          "oklch(49.29% 0.0142 268.49)",
+          "oklch(60.71% 0.0142 268.49)",
+          "oklch(72.14% 0.0142 268.49)",
+          "oklch(83.57% 0.0142 268.49)",
+          "oklch(95.00% 0.0142 268.49)"
+        ]
+      },
+      "lumen-accent": {
+        "role": "primary",
+        "displayName": "Lumen Accent",
+        "tonalRamp": [
+          "oklch(15.00% 0.2331 268.54)",
+          "oklch(26.43% 0.2331 268.54)",
+          "oklch(37.86% 0.2331 268.54)",
+          "oklch(49.29% 0.2331 268.54)",
+          "oklch(60.71% 0.2331 268.54)",
+          "oklch(72.14% 0.2331 268.54)",
+          "oklch(83.57% 0.2331 268.54)",
+          "oklch(95.00% 0.2331 268.54)"
+        ]
+      },
+      "lumen-accent-text": {
+        "role": "primary",
+        "displayName": "Lumen Accent Text",
+        "tonalRamp": [
+          "oklch(15.00% 0.0000 89.88)",
+          "oklch(26.43% 0.0000 89.88)",
+          "oklch(37.86% 0.0000 89.88)",
+          "oklch(49.29% 0.0000 89.88)",
+          "oklch(60.71% 0.0000 89.88)",
+          "oklch(72.14% 0.0000 89.88)",
+          "oklch(83.57% 0.0000 89.88)",
+          "oklch(95.00% 0.0000 89.88)"
+        ]
+      },
+      "lumen-selected": {
+        "role": "neutral",
+        "displayName": "Lumen Selected",
+        "tonalRamp": [
+          "oklch(15.00% 0.0223 272.05)",
+          "oklch(26.43% 0.0223 272.05)",
+          "oklch(37.86% 0.0223 272.05)",
+          "oklch(49.29% 0.0223 272.05)",
+          "oklch(60.71% 0.0223 272.05)",
+          "oklch(72.14% 0.0223 272.05)",
+          "oklch(83.57% 0.0223 272.05)",
+          "oklch(95.00% 0.0223 272.05)"
+        ]
+      },
+      "lumen-incoming": {
+        "role": "neutral",
+        "displayName": "Lumen Incoming",
+        "tonalRamp": [
+          "oklch(15.00% 0.0000 89.88)",
+          "oklch(26.43% 0.0000 89.88)",
+          "oklch(37.86% 0.0000 89.88)",
+          "oklch(49.29% 0.0000 89.88)",
+          "oklch(60.71% 0.0000 89.88)",
+          "oklch(72.14% 0.0000 89.88)",
+          "oklch(83.57% 0.0000 89.88)",
+          "oklch(95.00% 0.0000 89.88)"
+        ]
+      },
+      "lumen-outgoing": {
+        "role": "primary",
+        "displayName": "Lumen Outgoing",
+        "tonalRamp": [
+          "oklch(15.00% 0.2331 268.54)",
+          "oklch(26.43% 0.2331 268.54)",
+          "oklch(37.86% 0.2331 268.54)",
+          "oklch(49.29% 0.2331 268.54)",
+          "oklch(60.71% 0.2331 268.54)",
+          "oklch(72.14% 0.2331 268.54)",
+          "oklch(83.57% 0.2331 268.54)",
+          "oklch(95.00% 0.2331 268.54)"
+        ]
+      },
+      "lumen-outgoing-ink": {
+        "role": "primary",
+        "displayName": "Lumen Outgoing Ink",
+        "tonalRamp": [
+          "oklch(15.00% 0.0000 89.88)",
+          "oklch(26.43% 0.0000 89.88)",
+          "oklch(37.86% 0.0000 89.88)",
+          "oklch(49.29% 0.0000 89.88)",
+          "oklch(60.71% 0.0000 89.88)",
+          "oklch(72.14% 0.0000 89.88)",
+          "oklch(83.57% 0.0000 89.88)",
+          "oklch(95.00% 0.0000 89.88)"
+        ]
+      },
+      "lumen-warn": {
+        "role": "secondary",
+        "displayName": "Lumen Warn",
+        "tonalRamp": [
+          "oklch(15.00% 0.1082 62.01)",
+          "oklch(26.43% 0.1082 62.01)",
+          "oklch(37.86% 0.1082 62.01)",
+          "oklch(49.29% 0.1082 62.01)",
+          "oklch(60.71% 0.1082 62.01)",
+          "oklch(72.14% 0.1082 62.01)",
+          "oklch(83.57% 0.1082 62.01)",
+          "oklch(95.00% 0.1082 62.01)"
+        ]
+      },
+      "lumen-warn-bg": {
+        "role": "secondary",
+        "displayName": "Lumen Warn Bg",
+        "tonalRamp": [
+          "oklch(15.00% 0.0349 81.28)",
+          "oklch(26.43% 0.0349 81.28)",
+          "oklch(37.86% 0.0349 81.28)",
+          "oklch(49.29% 0.0349 81.28)",
+          "oklch(60.71% 0.0349 81.28)",
+          "oklch(72.14% 0.0349 81.28)",
+          "oklch(83.57% 0.0349 81.28)",
+          "oklch(95.00% 0.0349 81.28)"
+        ]
+      },
+      "lumen-error": {
+        "role": "secondary",
+        "displayName": "Lumen Error",
+        "tonalRamp": [
+          "oklch(15.00% 0.1563 17.84)",
+          "oklch(26.43% 0.1563 17.84)",
+          "oklch(37.86% 0.1563 17.84)",
+          "oklch(49.29% 0.1563 17.84)",
+          "oklch(60.71% 0.1563 17.84)",
+          "oklch(72.14% 0.1563 17.84)",
+          "oklch(83.57% 0.1563 17.84)",
+          "oklch(95.00% 0.1563 17.84)"
+        ]
+      },
+      "lumen-error-bg": {
+        "role": "secondary",
+        "displayName": "Lumen Error Bg",
+        "tonalRamp": [
+          "oklch(15.00% 0.0221 7.18)",
+          "oklch(26.43% 0.0221 7.18)",
+          "oklch(37.86% 0.0221 7.18)",
+          "oklch(49.29% 0.0221 7.18)",
+          "oklch(60.71% 0.0221 7.18)",
+          "oklch(72.14% 0.0221 7.18)",
+          "oklch(83.57% 0.0221 7.18)",
+          "oklch(95.00% 0.0221 7.18)"
+        ]
+      },
+      "lumen-good": {
+        "role": "secondary",
+        "displayName": "Lumen Good",
+        "tonalRamp": [
+          "oklch(15.00% 0.0788 177.58)",
+          "oklch(26.43% 0.0788 177.58)",
+          "oklch(37.86% 0.0788 177.58)",
+          "oklch(49.29% 0.0788 177.58)",
+          "oklch(60.71% 0.0788 177.58)",
+          "oklch(72.14% 0.0788 177.58)",
+          "oklch(83.57% 0.0788 177.58)",
+          "oklch(95.00% 0.0788 177.58)"
+        ]
+      },
+      "lumen-control": {
+        "role": "neutral",
+        "displayName": "Lumen Control",
+        "tonalRamp": [
+          "oklch(15.00% 0.0000 89.88)",
+          "oklch(26.43% 0.0000 89.88)",
+          "oklch(37.86% 0.0000 89.88)",
+          "oklch(49.29% 0.0000 89.88)",
+          "oklch(60.71% 0.0000 89.88)",
+          "oklch(72.14% 0.0000 89.88)",
+          "oklch(83.57% 0.0000 89.88)",
+          "oklch(95.00% 0.0000 89.88)"
+        ]
+      },
+      "orbit-canvas": {
+        "role": "neutral",
+        "displayName": "Orbit Canvas"
+      },
+      "orbit-surface": {
+        "role": "neutral",
+        "displayName": "Orbit Surface"
+      },
+      "orbit-side": {
+        "role": "neutral",
+        "displayName": "Orbit Side"
+      },
+      "orbit-ink": {
+        "role": "neutral",
+        "displayName": "Orbit Ink"
+      },
+      "orbit-muted": {
+        "role": "neutral",
+        "displayName": "Orbit Muted"
+      },
+      "orbit-line": {
+        "role": "neutral",
+        "displayName": "Orbit Line"
+      },
+      "orbit-accent": {
+        "role": "primary",
+        "displayName": "Orbit Accent"
+      },
+      "orbit-accent-text": {
+        "role": "primary",
+        "displayName": "Orbit Accent Text"
+      },
+      "orbit-selected": {
+        "role": "neutral",
+        "displayName": "Orbit Selected"
+      },
+      "orbit-incoming": {
+        "role": "neutral",
+        "displayName": "Orbit Incoming"
+      },
+      "orbit-outgoing": {
+        "role": "primary",
+        "displayName": "Orbit Outgoing"
+      },
+      "orbit-outgoing-ink": {
+        "role": "primary",
+        "displayName": "Orbit Outgoing Ink"
+      },
+      "orbit-warn": {
+        "role": "secondary",
+        "displayName": "Orbit Warn"
+      },
+      "orbit-warn-bg": {
+        "role": "secondary",
+        "displayName": "Orbit Warn Bg"
+      },
+      "orbit-error": {
+        "role": "secondary",
+        "displayName": "Orbit Error"
+      },
+      "orbit-error-bg": {
+        "role": "secondary",
+        "displayName": "Orbit Error Bg"
+      },
+      "orbit-good": {
+        "role": "secondary",
+        "displayName": "Orbit Good"
+      },
+      "orbit-control": {
+        "role": "neutral",
+        "displayName": "Orbit Control"
+      },
+      "orbit-name": {
+        "role": "neutral",
+        "displayName": "Orbit Identity Name"
+      },
+      "orbit-preview": {
+        "role": "neutral",
+        "displayName": "Orbit Preview"
+      },
+      "orbit-preview-unread": {
+        "role": "neutral",
+        "displayName": "Orbit Unread Preview"
+      },
+      "orbit-time": {
+        "role": "neutral",
+        "displayName": "Orbit Timestamp"
+      },
+      "orbit-counter": {
+        "role": "primary",
+        "displayName": "Orbit Subdued Counter"
+      },
+      "orbit-counter-ink": {
+        "role": "primary",
+        "displayName": "Orbit Counter Text"
+      },
+      "orbit-primary-ink": {
+        "role": "primary",
+        "displayName": "Orbit Primary Text"
+      },
+      "orbit-control-ink": {
+        "role": "neutral",
+        "displayName": "Orbit Control Icon"
+      },
+      "lumen-chat-row-light": {
+        "role": "neutral",
+        "displayName": "Lumen Chat Row Light"
+      },
+      "lumen-chat-row-dark": {
+        "role": "neutral",
+        "displayName": "Lumen Chat Row Dark"
+      },
+      "orbit-chat-row-light": {
+        "role": "neutral",
+        "displayName": "Orbit Chat Row Light"
+      },
+      "orbit-chat-row-dark": {
+        "role": "neutral",
+        "displayName": "Orbit Chat Row Dark"
+      }
+    },
+    "typographyMeta": {
+      "title-compact": {
+        "displayName": "Compact Chats title",
+        "purpose": "One-row phone Chats toolbar."
+      },
+      "title-list": {
+        "displayName": "Desktop list title",
+        "purpose": "Desktop list headings."
+      },
+      "body-message": {
+        "displayName": "Message body",
+        "purpose": "Conversation text."
+      },
+      "body-preview": {
+        "displayName": "Compact preview",
+        "purpose": "Lumen three-line phone Chats preview."
+      },
+      "label": {
+        "displayName": "Functional label",
+        "purpose": "Metadata, timestamps and navigation."
+      },
+      "label-button": {
+        "displayName": "Action label",
+        "purpose": "Primary and secondary buttons."
+      },
+      "label-identity": {
+        "displayName": "Compact identity name",
+        "purpose": "Lumen centered name above the phone chat avatar."
+      },
+      "identifier": {
+        "displayName": "Demo identifier",
+        "purpose": "Synthetic contact IDs."
+      },
+      "orbit-title-compact": {
+        "displayName": "Orbit Compact Title",
+        "purpose": "Phone Chats toolbar."
+      },
+      "orbit-label-identity": {
+        "displayName": "Orbit Identity Name",
+        "purpose": "Semibold name above the circular chat avatar."
+      },
+      "orbit-body-preview": {
+        "displayName": "Orbit Compact Preview",
+        "purpose": "Softer three-line phone chat preview."
+      },
+      "orbit-label-time": {
+        "displayName": "Orbit Timestamp",
+        "purpose": "Tabular timestamp beneath the avatar."
+      },
+      "orbit-label-navigation": {
+        "displayName": "Orbit Navigation Label",
+        "purpose": "Compact bottom navigation; active weight is 550."
+      }
+    },
+    "shadows": [
+      {
+        "name": "lumen-raised",
+        "value": "inset 1px 1px 1px #ffffffed, inset -1px -1px 1px #a7b6d324, 3px 4px 8px #6c7b9b28, -3px -3px 7px #ffffffb3",
+        "purpose": "Porcelain controls and navigation rise above their surface."
+      },
+      {
+        "name": "orbit-lift",
+        "value": "0 3px 10px #010c081a, inset 0 1px 0 #d8eee50a",
+        "purpose": "Slight elevation and a fine top reflection on quiet controls."
+      },
+      {
+        "name": "orbit-press",
+        "value": "inset 0 1px 2px #020f081a",
+        "purpose": "Subtle compression on press; never a deep carved well."
+      },
+      {
+        "name": "orbit-surface-depth",
+        "value": "0 26px 65px -24px #010b0880",
+        "purpose": "Diffuse app-shell cast shadow."
+      },
+      {
+        "name": "orbit-avatar",
+        "value": "inset 0 0 0 1px #d4e8d710, inset 0 3px 10px #cbe6ce05, 0 3px 9px #030e0817",
+        "purpose": "Fine inner edge and low soft shadow on circular avatars."
+      },
+      {
+        "name": "orbit-navigation",
+        "value": "0 -6px 22px #020d090a, inset 0 1px 0 #d3e9d911",
+        "purpose": "Compact translucent bottom bar edge."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease",
+        "value": "cubic-bezier(.16,1,.3,1)",
+        "purpose": "Search, entry and toast easing where specified."
+      },
+      {
+        "name": "button",
+        "value": "160ms",
+        "purpose": "General color/background/transform response."
+      },
+      {
+        "name": "lumen-material-press",
+        "value": "140ms",
+        "purpose": "Lumen compresses with 1px translation and scale(.97)."
+      },
+      {
+        "name": "search-reveal",
+        "value": "250ms",
+        "purpose": "Compact search clip reveal from the right edge."
+      },
+      {
+        "name": "thread-entry",
+        "value": "240ms",
+        "purpose": "Conversation entry movement."
+      },
+      {
+        "name": "message-entry",
+        "value": "220ms",
+        "purpose": "New message entry movement."
+      },
+      {
+        "name": "orbit-control-press",
+        "value": "160ms",
+        "purpose": "Icon/filter/secondary transforms: translateY(1px) scale(.985); navigation scale(.985); row scale(.997)."
+      },
+      {
+        "name": "orbit-shared-action-press",
+        "value": "140ms",
+        "purpose": "Primary/send retain shared transform timing, with translateY(1px) scale(.985)."
+      },
+      {
+        "name": "orbit-material-state",
+        "value": "180ms",
+        "purpose": "Overridden control background, color and shadow transitions."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "compact-app-container-max",
+        "value": "650px"
+      },
+      {
+        "name": "desktop-viewport-max",
+        "value": "1100px"
+      },
+      {
+        "name": "phone-viewport-max",
+        "value": "760px"
+      },
+      {
+        "name": "small-phone-viewport-max",
+        "value": "370px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Lumen Primary Action",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Raised cobalt Lumen action.",
+      "html": "<button class=\"ds-primary\">Добавить контакт</button>",
+      "css": ".ds-primary{font:600 13px \"JetBrains Mono\",ui-monospace,Consolas,monospace;display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:12px 18px;border:0;border-radius:12px;background:var(--accent,#334de8);color:var(--accent-text,#fff);cursor:pointer;transition:background .16s,transform .16s,box-shadow .16s}.ds-primary:hover:not(:disabled){filter:brightness(1.12)}.ds-primary:active:not(:disabled){transform:translateY(1px)}.ds-primary:disabled{opacity:.42;cursor:default}.ds-primary:focus-visible,.ds-secondary:focus-visible,.ds-orbit-button:focus-visible,.ds-filter:focus-visible,.ds-nav:focus-visible,.ds-chat:focus-visible,.ds-send:focus-visible{outline:3px solid var(--accent,#334de8);outline-offset:4px}@media(prefers-reduced-motion:reduce){button{transition:none!important;transform:none!important}}.ds-primary{background:linear-gradient(145deg,#5067f0,#3049d9);box-shadow:inset 1px 1px 1px #e1e7ff66,3px 5px 9px #334da333}"
+    },
+    {
+      "name": "Lumen Secondary Action",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Quiet supporting action in dialogs, profile and empty states.",
+      "html": "<button class=\"ds-secondary\">Подставить пример Ники</button>",
+      "css": ".ds-secondary{font:600 13px \"JetBrains Mono\",ui-monospace,Consolas,monospace;min-height:48px;padding:12px 18px;border:0;border-radius:12px;background:var(--selected,#e5eafa);color:var(--ink,#192232);cursor:pointer;transition:background .16s,transform .16s}.ds-secondary:hover:not(:disabled){background:var(--selected,#e5eafa)}.ds-secondary:active:not(:disabled){transform:translateY(1px)}.ds-secondary:disabled{opacity:.42;cursor:default}.ds-primary:focus-visible,.ds-secondary:focus-visible,.ds-orbit-button:focus-visible,.ds-filter:focus-visible,.ds-nav:focus-visible,.ds-chat:focus-visible,.ds-send:focus-visible{outline:3px solid var(--accent,#334de8);outline-offset:4px}@media(prefers-reduced-motion:reduce){button{transition:none!important;transform:none!important}}.ds-secondary{background:linear-gradient(145deg,#fff,#edf0f8);box-shadow:inset 1px 1px 1px #ffffffed, inset -1px -1px 1px #a7b6d324, 3px 4px 8px #6c7b9b28, -3px -3px 7px #ffffffb3}"
+    },
+    {
+      "name": "Orbit Elevated Control",
+      "kind": "button",
+      "refersTo": "orbit-button-icon",
+      "description": "Official VK icon on a softly elevated cool-green surface with a fine reflection and subtle press.",
+      "html": "<div class=\"ds-orbit-control-surface\"><button class=\"ds-orbit-button\" aria-label=\"Добавить контакт\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"28px\" height=\"28px\" viewBox=\"0 0 28 28\" class=\"vk-icon\" aria-hidden=\"true\" focusable=\"false\">\n    \n    <g stroke=\"none\" stroke-width=\"1\" fill=\"none\" fill-rule=\"evenodd\">\n        <g>\n            <rect x=\"0\" y=\"0\" width=\"28\" height=\"28\" />\n            <path d=\"M14,4 C14.5522847,4 15,4.44771525 15,5 L15,13 L23,13 C23.5522847,13 24,13.4477153 24,14 C24,14.5522847 23.5522847,15 23,15 L15,15 L15,23 C15,23.5522847 14.5522847,24 14,24 C13.4477153,24 13,23.5522847 13,23 L13,15 L5,15 C4.44771525,15 4,14.5522847 4,14 C4,13.4477153 4.44771525,13 5,13 L13,13 L13,5 C13,4.44771525 13.4477153,4 14,4 Z\" fill=\"currentColor\" fill-rule=\"nonzero\" />\n        </g>\n    </g>\n</svg></button></div>",
+      "css": ".ds-orbit-control-surface{padding:16px;background:var(--surface,#0a1d1a)}.ds-orbit-button{width:44px;height:44px;display:inline-grid;place-items:center;border:0;border-radius:12px;background:linear-gradient(180deg,#d9eee307,#b1d4bf03);box-shadow:var(--orbit-lift,0 3px 10px #010c081a,inset 0 1px 0 #d8eee50a);color:#b5cbbd;cursor:pointer;transition:background-color .18s ease,box-shadow .18s ease,color .18s ease,transform .16s var(--ease,cubic-bezier(.16,1,.3,1))}.ds-orbit-button:hover:not(:disabled){background:#c7e3d30e;color:#e5eee8;box-shadow:0 4px 12px #010c0821,inset 0 1px 0 #e0f0e710}.ds-orbit-button:active:not(:disabled){box-shadow:var(--orbit-press,inset 0 1px 2px #020f081a);transform:translateY(1px) scale(.985)}.ds-orbit-button:focus-visible{outline:3px solid var(--accent,#b7d6c3);outline-offset:4px}.ds-orbit-button:disabled{opacity:.42;cursor:default}.ds-orbit-button svg{width:22px;height:22px;fill:currentColor;stroke:none}@media(prefers-reduced-motion:reduce){.ds-orbit-button{transition:none!important}}"
+    },
+    {
+      "name": "Lumen Contact Field",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "Lumen contact/profile form field; Orbit uses a flat dark-green field with a restrained border.",
+      "html": "<label class=\"ds-field\">Имя<input placeholder=\"Как зовут человека\"></label>",
+      "css": ".ds-field{display:block;font:600 12px \"JetBrains Mono\",ui-monospace,Consolas,monospace;color:var(--ink,#192232);margin:17px 0}.ds-field input{display:block;width:100%;min-height:48px;padding:12px;margin-top:9px;border:1px solid var(--line,#dfe3ed);border-radius:10px;background:var(--side,#f2f4f9);color:var(--ink,#192232);font:400 14px \"JetBrains Mono\",ui-monospace,Consolas,monospace;box-shadow:var(--pressed,none);caret-color:var(--accent,#334de8)}.ds-field input::placeholder{color:var(--muted,#596477);opacity:1}.ds-field input:focus-visible{outline:2px solid var(--accent,#334de8);outline-offset:2px}"
+    },
+    {
+      "name": "Lumen Compact Active Filter",
+      "kind": "chip",
+      "refersTo": "filter-active",
+      "description": "Raised cobalt compact selection in Lumen.",
+      "html": "<button class=\"ds-filter\" aria-pressed=\"true\">Все</button>",
+      "css": ".ds-filter{height:44px;min-width:44px;padding:0;border:0;border-radius:12px;background:var(--selected,#e5eafa);color:var(--accent,#334de8);font:650 12px \"JetBrains Mono\",ui-monospace,Consolas,monospace;cursor:pointer;transition:background .16s,transform .16s}.ds-filter:hover{background:var(--selected,#e5eafa)}.ds-filter:active{transform:translateY(1px)}.ds-primary:focus-visible,.ds-secondary:focus-visible,.ds-orbit-button:focus-visible,.ds-filter:focus-visible,.ds-nav:focus-visible,.ds-chat:focus-visible,.ds-send:focus-visible{outline:3px solid var(--accent,#334de8);outline-offset:4px}@media(prefers-reduced-motion:reduce){button{transition:none!important;transform:none!important}}.ds-filter{background:linear-gradient(145deg,#5067f0,#3049d9);color:#fff;box-shadow:inset 1px 1px 1px #ffffffed, inset -1px -1px 1px #a7b6d324, 3px 4px 8px #6c7b9b28, -3px -3px 7px #ffffffb3}"
+    },
+    {
+      "name": "Lumen Desktop Active Navigation",
+      "kind": "nav",
+      "refersTo": "navigation-active",
+      "description": "Labeled current-section control in the desktop rail; mobile uses a bottom-row variant.",
+      "html": "<button class=\"ds-nav\" aria-current=\"page\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"28px\" height=\"28px\" viewBox=\"0 0 28 28\" class=\"vk-icon\" aria-hidden=\"true\" focusable=\"false\">\n    \n    <g stroke=\"none\" stroke-width=\"1\" fill=\"none\" fill-rule=\"evenodd\">\n        <g>\n            <rect x=\"0\" y=\"0\" width=\"28\" height=\"28\" />\n            <path d=\"M14,3.50000006 C20.3199997,3.50000006 25.4999999,7.94000025 25.4999999,13.5000001 C25.4999999,19.0599998 20.3199997,23.5000001 14,23.5000001 C12.6452635,23.5000001 11.321957,23.2962444 10.0757172,22.9034221 C8.67374672,24.2092411 6.61769639,24.8966312 3.95207331,25.001185 C3.72958929,25.0099115 3.5081301,24.9667038 3.3052433,24.8749856 C2.58373814,24.5488176 2.26323204,23.6995772 2.58929989,22.977804 C3.50005326,20.9631574 4.00232696,19.48012 4.10293424,18.5993963 C3.06166317,17.0730395 2.50000006,15.3231363 2.50000006,13.5000001 C2.50000006,7.94000025 7.68000028,3.50000006 14,3.50000006 Z M13.9999999,5.49999994 C8.72201998,5.49999994 4.49999994,9.11887426 4.49999994,13.4999999 C4.49999994,15.0077201 4.99683875,16.4549166 5.9262219,17.7132811 C6.05399475,17.8862827 6.12258756,18.0958685 6.12182181,18.310938 C6.11809371,19.3580171 5.67260458,20.8775879 4.79201143,22.9378299 C6.77867686,22.7297816 8.17968047,22.1065746 9.03658357,21.1014459 C9.30971963,20.7810632 9.75426496,20.6660655 10.1484987,20.8138089 C11.3498677,21.2640349 12.6542793,21.4999999 13.9999999,21.4999999 C19.27798,21.4999999 23.4999999,17.8811257 23.4999999,13.4999999 C23.4999999,9.11887426 19.27798,5.49999994 13.9999999,5.49999994 Z\" fill=\"currentColor\" fill-rule=\"nonzero\" />\n        </g>\n    </g>\n</svg><span>Чаты</span></button>",
+      "css": ".ds-nav{width:56px;min-height:56px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;border:0;border-radius:14px;background:var(--accent,#334de8);color:var(--accent-text,#fff);box-shadow:var(--depth,0 12px 30px -16px #3a486b55);cursor:pointer;transition:transform .16s}.ds-nav span{font:650 11px \"JetBrains Mono\",ui-monospace,Consolas,monospace}.ds-nav svg{width:22px;height:22px;stroke:currentColor;stroke-width:1.65;fill:none;stroke-linecap:round;stroke-linejoin:round}.ds-nav:hover{background:var(--accent,#334de8)}.ds-nav:active{transform:translateY(1px)}.ds-primary:focus-visible,.ds-secondary:focus-visible,.ds-orbit-button:focus-visible,.ds-filter:focus-visible,.ds-nav:focus-visible,.ds-chat:focus-visible,.ds-send:focus-visible{outline:3px solid var(--accent,#334de8);outline-offset:4px}@media(prefers-reduced-motion:reduce){button{transition:none!important;transform:none!important}}.ds-nav svg{fill:currentColor;stroke:none}.ds-nav{box-shadow:inset 1px 1px 0 #c1cdff59,3px 5px 9px #334da333}"
+    },
+    {
+      "name": "Lumen Compact Chat Row",
+      "kind": "custom",
+      "refersTo": "chat-row-compact",
+      "description": "Lumen phone identity stack and three-line preview. Example data is synthetic.",
+      "html": "<button class=\"ds-chat\" aria-label=\"Мира\"><span class=\"ds-identity\"><span class=\"ds-name\">Мира</span><span class=\"ds-avatar-wrap\"><span class=\"ds-avatar\">М</span><b class=\"ds-unread\">2</b></span><time class=\"ds-time\">12:40</time></span><span class=\"ds-preview\">Нашла тихое место у воды. Давай встретимся после работы и возьмём чай?</span></button>",
+      "css": ".ds-chat{width:100%;display:flex;align-items:center;gap:12px;min-height:96px;padding:9px 10px;margin:2px 0;border:0;border-radius:14px;background:var(--selected,#e5eafa);color:var(--ink,#192232);text-align:left;font-family:\"JetBrains Mono\",ui-monospace,Consolas,monospace;cursor:pointer;transition:background .16s,transform .16s}.ds-identity{display:flex;flex-direction:column;align-items:center;gap:5px;flex:0 0 60px;width:60px;min-width:0}.ds-name{width:100%;font-size:11px;font-weight:600;line-height:14px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted,#596477)}.ds-avatar{display:grid;place-items:center;width:42px;height:42px;border-radius:13px;font-size:14px;font-weight:600;background:#e1d4ee;color:#5e446a;box-shadow:inset 0 1px 0 #ffffff80,0 5px 10px -7px #00000040}.ds-time{font-size:11px;line-height:13px;color:var(--muted,#596477);font-variant-numeric:tabular-nums}.ds-preview{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-size:15px;line-height:1.46}.ds-chat:hover{background:var(--selected,#e5eafa)}.ds-chat:active{transform:translateY(1px)}.ds-primary:focus-visible,.ds-secondary:focus-visible,.ds-orbit-button:focus-visible,.ds-filter:focus-visible,.ds-nav:focus-visible,.ds-chat:focus-visible,.ds-send:focus-visible{outline:3px solid var(--accent,#334de8);outline-offset:4px}@media(prefers-reduced-motion:reduce){button{transition:none!important;transform:none!important}}.ds-avatar-wrap{position:relative}.ds-unread{position:absolute;left:-9px;top:7px;min-width:18px;height:18px;padding:0 5px;display:grid;place-items:center;border-radius:6px;background:#334de8;color:white;font:650 10px \"JetBrains Mono\",monospace;outline:2px solid #f2f4f9}"
+    },
+    {
+      "name": "Lumen Incoming Message",
+      "kind": "card",
+      "refersTo": "bubble-incoming",
+      "description": "Conversation surface with a directional lower corner, author and timestamp.",
+      "html": "<article class=\"ds-message\"><div class=\"ds-author\">Мира</div><div class=\"ds-bubble\">Я буду у воды через десять минут. Возьмёшь чай?</div><time class=\"ds-message-time\">12:40</time></article>",
+      "css": ".ds-message{max-width:77%;font-family:\"JetBrains Mono\",ui-monospace,Consolas,monospace;color:var(--ink,#192232)}.ds-author{font-size:11px;font-weight:650;color:var(--accent,#334de8);margin:0 0 5px 2px}.ds-bubble{padding:13px 17px;background:var(--incoming,#fff);box-shadow:0 3px 12px -8px #24305236;border-radius:16px 16px 16px 5px;font-size:14px;line-height:1.6;overflow-wrap:anywhere;white-space:pre-wrap}.ds-message-time{display:block;font-size:11px;color:var(--muted,#596477);margin-top:7px;padding:0 3px;line-height:1.4;font-variant-numeric:tabular-nums}.ds-bubble{box-shadow:inset 1px 1px 1px #fff,3px 5px 12px -3px #7482a122}"
+    },
+    {
+      "name": "Lumen Message Composer",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "Flexible textarea and explicit send control; sample is visual only and has no transport.",
+      "html": "<div class=\"ds-composer\"><textarea rows=\"1\" aria-label=\"Сообщение\" placeholder=\"Написать сообщение…\"></textarea><button class=\"ds-send\" aria-label=\"Отправить демо-сообщение\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"28px\" height=\"28px\" viewBox=\"0 0 28 28\" class=\"vk-icon\" aria-hidden=\"true\" focusable=\"false\">\n    \n    <g stroke=\"none\" stroke-width=\"1\" fill=\"none\" fill-rule=\"evenodd\">\n        <g>\n            <rect x=\"0\" y=\"0\" width=\"28\" height=\"28\" />\n            <path d=\"M6.93444324,18.122659 C6.17111854,20.1666508 5.69152938,21.602505 5.49567576,22.4302216 C4.88085257,25.0285873 4.43380151,25.6138572 6.72532205,24.378996 C9.01684259,23.1441348 20.1104179,17.0270573 22.5854748,15.6676078 C25.8118169,13.8955074 25.8549307,14.0339578 22.412382,12.1524069 C19.7904299,10.7193594 8.82689354,4.76182814 6.72532209,3.59206955 C4.62375064,2.42231096 4.88085262,2.94247803 5.49567577,5.54084394 C5.69406787,6.37928872 6.18062257,7.82796582 6.95533987,9.88687522 L6.95534708,9.88687251 C7.49471324,11.3203064 8.74065273,12.3701428 10.2447972,12.6585836 L16.6774552,13.8921361 C16.7376285,13.9040504 16.7766526,13.9620012 16.7646179,14.0215728 C16.755821,14.0651175 16.7214398,14.0991549 16.6774552,14.1078639 L10.2302867,15.3402412 C8.72124232,15.6286942 7.47193845,16.6833818 6.93444324,18.122659 Z\" fill=\"currentColor\" />\n        </g>\n    </g>\n</svg></button></div>",
+      "css": ".ds-composer{display:flex;align-items:flex-end;gap:12px;max-width:740px;padding:8px 8px 8px 18px;border-radius:18px;background:var(--control,#fff);box-shadow:var(--depth,0 12px 30px -16px #3a486b55)}.ds-composer:focus-within{box-shadow:var(--depth,0 12px 30px -16px #3a486b55),0 0 0 1px var(--accent,#334de8)}.ds-composer textarea{flex:1;width:100%;min-height:44px;max-height:126px;resize:none;overflow:auto;padding:12px 0;border:0;outline:0;background:transparent;color:var(--ink,#192232);font:14px/20px \"JetBrains Mono\",ui-monospace,Consolas,monospace;caret-color:var(--accent,#334de8)}.ds-composer textarea::placeholder{color:var(--muted,#596477);opacity:1}.ds-send{width:44px;height:44px;flex:none;border:0;border-radius:13px;display:grid;place-items:center;background:var(--accent,#334de8);color:var(--accent-text,#fff);cursor:pointer;transition:transform .16s}.ds-send svg{width:21px;height:21px;stroke:currentColor;stroke-width:1.65;fill:none;stroke-linecap:round;stroke-linejoin:round}.ds-send:hover:not(:disabled){filter:brightness(1.1)}.ds-send:active:not(:disabled){transform:translateY(1px)}.ds-send:disabled{opacity:.42;cursor:default}.ds-primary:focus-visible,.ds-secondary:focus-visible,.ds-orbit-button:focus-visible,.ds-filter:focus-visible,.ds-nav:focus-visible,.ds-chat:focus-visible,.ds-send:focus-visible{outline:3px solid var(--accent,#334de8);outline-offset:4px}@media(prefers-reduced-motion:reduce){button{transition:none!important;transform:none!important}}.ds-composer{box-shadow:inset 1px 1px 1px #ffffffed, inset -1px -1px 1px #a7b6d324, 3px 4px 8px #6c7b9b28, -3px -3px 7px #ffffffb3}.ds-send svg{fill:currentColor;stroke:none}"
+    },
+    {
+      "name": "Orbit Compact Chat Row",
+      "kind": "custom",
+      "refersTo": "orbit-chat-row-compact",
+      "description": "Unchanged identity/preview composition with a 48px circular avatar, subdued left counter and refined Orbit type. Synthetic example.",
+      "html": "<div class=\"ds-orbit-list\"><button class=\"ds-orbit-chat\" aria-label=\"Мира\"><span class=\"ds-orbit-identity\"><span class=\"ds-orbit-name\">Мира</span><span class=\"ds-orbit-avatar-wrap\"><span class=\"ds-orbit-avatar\">М</span><b class=\"ds-orbit-unread\">2</b></span><time class=\"ds-orbit-time\">12:40</time></span><span class=\"ds-orbit-preview\">Нашла тихое место у воды. Давай встретимся после работы и возьмём чай?</span></button></div>",
+      "css": ".ds-orbit-list{background:radial-gradient(circle 420px at 14% 24%,#47796a26 0,#315d5016 36%,#20483f08 66%,transparent 100%),var(--surface,#0a1d1a);padding:5px 10px 6px}.ds-orbit-chat{width:100%;display:flex;align-items:center;gap:14px;min-height:104px;padding:10px;margin:1px 0;border:0;border-radius:14px;background:transparent;color:var(--ink,#e5eee8);text-align:left;font-family:\"JetBrains Mono\",ui-monospace,Consolas,monospace;cursor:pointer;transition:background-color .18s ease,box-shadow .18s ease,transform .16s var(--ease,cubic-bezier(.16,1,.3,1))}.ds-orbit-identity{display:flex;flex-direction:column;align-items:center;gap:4px;flex:0 0 60px;width:60px;min-width:0}.ds-orbit-name{width:100%;font-size:11.5px;font-weight:600;line-height:15px;letter-spacing:-.02em;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#d7e5dc}.ds-orbit-avatar-wrap{position:relative;display:block}.ds-orbit-avatar{display:grid;place-items:center;width:48px;height:48px;border-radius:50%;font-size:15px;font-weight:500;letter-spacing:-.025em;background:linear-gradient(150deg,#304b39,#203429);color:#d3e1cf;box-shadow:inset 0 0 0 1px #d4e8d710,inset 0 3px 10px #cbe6ce05,0 3px 9px #030e0817}.ds-orbit-time{font-size:10.5px;line-height:13px;letter-spacing:-.02em;color:#90ab9c;font-variant-numeric:tabular-nums}.ds-orbit-preview{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-size:15px;font-weight:400;line-height:1.52;letter-spacing:-.015em;color:#b5c9bc}.ds-orbit-chat:has(.ds-orbit-unread) .ds-orbit-preview{color:#c5d7c9}.ds-orbit-unread{position:absolute;left:-7px;top:3px;min-width:18px;height:18px;padding:0 5px;display:grid;place-items:center;border-radius:999px;background:#3d624d;color:#eaf4e9;font-size:10px;font-weight:550;line-height:1;outline:2px solid #13291d;box-shadow:inset 0 1px 0 #e1f1dc1a}.ds-orbit-chat:hover{background:#c5e2d207}.ds-orbit-chat:active{background:#bfdcc00c;transform:scale(.997)}.ds-orbit-chat:focus-visible{outline:3px solid var(--accent,#b7d6c3);outline-offset:4px}@media(prefers-reduced-motion:reduce){.ds-orbit-chat{transition:none!important}}"
+    },
+    {
+      "name": "Orbit Compact Navigation",
+      "kind": "nav",
+      "refersTo": "orbit-navigation",
+      "description": "Translucent bottom navigation with 74px minimum bar height, quiet active tint and a fine upper reflection.",
+      "html": "<nav class=\"ds-orbit-navigation\" aria-label=\"Разделы\"><button class=\"ds-orbit-nav\" aria-current=\"page\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"28px\" height=\"28px\" viewBox=\"0 0 28 28\" class=\"vk-icon\" aria-hidden=\"true\" focusable=\"false\">\n    \n    <g stroke=\"none\" stroke-width=\"1\" fill=\"none\" fill-rule=\"evenodd\">\n        <g>\n            <rect x=\"0\" y=\"0\" width=\"28\" height=\"28\" />\n            <path d=\"M14,3.50000006 C20.3199997,3.50000006 25.4999999,7.94000025 25.4999999,13.5000001 C25.4999999,19.0599998 20.3199997,23.5000001 14,23.5000001 C12.6452635,23.5000001 11.321957,23.2962444 10.0757172,22.9034221 C8.67374672,24.2092411 6.61769639,24.8966312 3.95207331,25.001185 C3.72958929,25.0099115 3.5081301,24.9667038 3.3052433,24.8749856 C2.58373814,24.5488176 2.26323204,23.6995772 2.58929989,22.977804 C3.50005326,20.9631574 4.00232696,19.48012 4.10293424,18.5993963 C3.06166317,17.0730395 2.50000006,15.3231363 2.50000006,13.5000001 C2.50000006,7.94000025 7.68000028,3.50000006 14,3.50000006 Z M13.9999999,5.49999994 C8.72201998,5.49999994 4.49999994,9.11887426 4.49999994,13.4999999 C4.49999994,15.0077201 4.99683875,16.4549166 5.9262219,17.7132811 C6.05399475,17.8862827 6.12258756,18.0958685 6.12182181,18.310938 C6.11809371,19.3580171 5.67260458,20.8775879 4.79201143,22.9378299 C6.77867686,22.7297816 8.17968047,22.1065746 9.03658357,21.1014459 C9.30971963,20.7810632 9.75426496,20.6660655 10.1484987,20.8138089 C11.3498677,21.2640349 12.6542793,21.4999999 13.9999999,21.4999999 C19.27798,21.4999999 23.4999999,17.8811257 23.4999999,13.4999999 C23.4999999,9.11887426 19.27798,5.49999994 13.9999999,5.49999994 Z\" fill=\"currentColor\" fill-rule=\"nonzero\" />\n        </g>\n    </g>\n</svg><span>Чаты</span></button></nav>",
+      "css": ".ds-orbit-navigation{display:flex;align-items:center;gap:6px;min-height:74px;padding:8px 12px max(10px,env(safe-area-inset-bottom));background:linear-gradient(180deg,#18352ed9,#10261fe8);box-shadow:0 -6px 22px #020d090a,inset 0 1px 0 #d3e9d911}.ds-orbit-nav{display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;gap:5px;min-height:54px;min-width:0;padding:5px 4px;border:0;border-radius:14px;background:transparent;color:var(--muted,#94afa2);font-family:\"JetBrains Mono\",ui-monospace,Consolas,monospace;cursor:pointer;transition:color .18s ease,background-color .18s ease,transform .16s var(--ease,cubic-bezier(.16,1,.3,1))}.ds-orbit-nav svg{width:23px;height:23px;stroke:none;fill:currentColor}.ds-orbit-nav span{font-size:10.5px;line-height:14px;font-weight:450}.ds-orbit-nav:hover{background:#c8e5d307;color:#dbeadf}.ds-orbit-nav[aria-current=page]{background:linear-gradient(180deg,#bddcca13,#bddcca08);color:#c9e1d1;box-shadow:inset 0 1px 0 #e0f0e710}.ds-orbit-nav[aria-current=page] span{color:#dfede3;font-weight:550}.ds-orbit-nav:active{transform:scale(.985)}.ds-orbit-nav:focus-visible{outline:3px solid var(--accent,#b7d6c3);outline-offset:4px}@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.ds-orbit-navigation{-webkit-backdrop-filter:blur(12px) saturate(105%);backdrop-filter:blur(12px) saturate(105%)}}@media(prefers-reduced-motion:reduce){.ds-orbit-nav{transition:none!important}}"
+    }
+  ],
+  "narrative": {
+    "northStar": "One interface. Two lights.",
+    "overview": "One shared Russian messenger layout. Lumen is raised porcelain with cobalt actions; Orbit is nearly black cool-green forest glass, with diffuse light, soft shadows and slight elevation. Local JetBrains Mono and official VK icons give both themes the same voice. This record applies only to the standalone prototype.",
+    "keyCharacteristics": [
+      "Compact toolbar and three-line previews.",
+      "Local Cyrillic variable font and official VK geometry.",
+      "Unread counters overlap the avatar on its left.",
+      "Raised porcelain Lumen; softly elevated forest-glass Orbit."
+    ],
+    "rules": [
+      {
+        "name": "The Shared Structure Rule",
+        "body": "Theme changes preserve actions, content and state. Preserve the exact Russian text, conversation content, hierarchy and layout.",
+        "section": "overview"
+      },
+      {
+        "name": "The Light Touch Rule",
+        "body": "Use soft ambient light, hairline reflections and slight elevation in Orbit; avoid deep inset shadows and hard embossed edges.",
+        "section": "elevation"
+      },
+      {
+        "name": "Alternating conversation rows",
+        "body": "Both themes alternate light and dark green rows, beginning light. Section labels never shift parity; filters and search restart it. Selected and pointer states preserve the green base.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do preserve the exact Russian text, content, hierarchy and shared layout.",
+      "Do keep unread counters on the avatar's left edge.",
+      "Do respect reduced motion and visible focus.",
+      "Do keep third-party assets and licenses local."
+    ],
+    "donts": [
+      "Don't restore Vector.",
+      "Don't restore deep recessed shadows or harsh bevels in Orbit.",
+      "Don't open or manipulate a browser automatically; give the user a normal preview link.",
+      "Don't reuse old screenshots as current visual evidence."
+    ]
+  }
+}

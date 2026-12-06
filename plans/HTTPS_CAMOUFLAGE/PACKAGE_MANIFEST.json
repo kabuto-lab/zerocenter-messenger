@@ -1,0 +1,149 @@
+{
+  "files": [
+    {
+      "path": "00_START_HERE.md",
+      "bytes": 8486,
+      "sha256": "b8337ae18b1da4a8087428e3b8f6d820c23eea8754336dc710b0d636059d6f30"
+    },
+    {
+      "path": "01_EXECUTION_CONTRACT.md",
+      "bytes": 12838,
+      "sha256": "902a81aed5dc0e43621f265c68bb5be95ef31000ee7169a1ac1c4e01d750425e"
+    },
+    {
+      "path": "02_ARCHITECTURE_BRIEF.md",
+      "bytes": 28779,
+      "sha256": "791432f2cb373a1f63e7320a5bb9fed8ca0bbf24c3a496278b2fa43f565f609a"
+    },
+    {
+      "path": "03_DECISIONS_AND_WIRE_CONTRACT.md",
+      "bytes": 19669,
+      "sha256": "6f0f6916310a1a4df915dd97ef00dc0417e9e83bec77b9db995a8d968fafb473"
+    },
+    {
+      "path": "04_ACCEPTANCE_MATRIX.md",
+      "bytes": 10915,
+      "sha256": "89cbc56e4ef4d3e7bae8e93e5346d3467503624273a568e2aef9339c6bf708c2"
+    },
+    {
+      "path": "05_SOURCE_MAP.md",
+      "bytes": 9098,
+      "sha256": "a06045939d79971669af9a239b838e222ab433764a0d6566f9c447c3dbf44006"
+    },
+    {
+      "path": "06_PRIMARY_SOURCES.md",
+      "bytes": 5424,
+      "sha256": "f171f840102b01b114fe28e42e805fe8e2b5abb44ea83369dfd9a95afa5df7c3"
+    },
+    {
+      "path": "EXTERNAL_BLOCKERS.md",
+      "bytes": 2769,
+      "sha256": "a68de5cc9dfda6f5c02c88ff086601aac11cf21db6efd9ff8223142210b2bc88"
+    },
+    {
+      "path": "ORIGINAL_REQUEST.txt",
+      "bytes": 7932,
+      "sha256": "fac4ab0fcbaa19bf040bd76b5d1021b932901ac8f98c088c817ca081aa02cc5c"
+    },
+    {
+      "path": "PACKAGE_CHECK.json",
+      "bytes": 602,
+      "sha256": "532808a4e12f390705c39b43825be36984a3d722f822193b7649b31951086349"
+    },
+    {
+      "path": "prompts/HC00_BASELINE.md",
+      "bytes": 5484,
+      "sha256": "8a935c655c5415e8cf8a83457e0734f50da93e76dd42673ab2c5a303136bf333"
+    },
+    {
+      "path": "prompts/HC01_DESIGN_FREEZE.md",
+      "bytes": 5108,
+      "sha256": "31554aadd92481824f240364e255d2cc72028c1c88ea62bb5f5a59b92c9b519c"
+    },
+    {
+      "path": "prompts/HC02_CARRIER_SPIKE.md",
+      "bytes": 4936,
+      "sha256": "cfa5705c12f11f28e0dcd85b0e28d3eefe180b3b5234b2e97140b96dc9df2bb4"
+    },
+    {
+      "path": "prompts/HC03_TRANSPORT_POLICY.md",
+      "bytes": 4680,
+      "sha256": "8ba38f1bd8acb8e68aec8b8e8c6f0792919987d157c5c74d3aff4c23cb74c3ee"
+    },
+    {
+      "path": "prompts/HC04_SWARM_INTEGRATION.md",
+      "bytes": 4608,
+      "sha256": "7d8b1e0fc05c3626c717860617798bd9674ce4f65e5465aba4ba52678b4b054d"
+    },
+    {
+      "path": "prompts/HC05_INGRESS.md",
+      "bytes": 5035,
+      "sha256": "aac8d3beb4f9a94dbd90111edf3c58a27610d425d48c48fe22975079f84d23dc"
+    },
+    {
+      "path": "prompts/HC06_SIGNED_DISCOVERY.md",
+      "bytes": 4786,
+      "sha256": "88d384352de1ab0a41b1398a3e5e5b68fb762da98e356d8e341f5b83950b05ac"
+    },
+    {
+      "path": "prompts/HC07_RECOVERY.md",
+      "bytes": 4275,
+      "sha256": "e41ca1088e71cf46756642145909d46ae01fbc1c81400c2db7a805dc86a32c10"
+    },
+    {
+      "path": "prompts/HC08_WINDOWS_ANDROID.md",
+      "bytes": 5049,
+      "sha256": "9ca9fe200c9127a460502101df7e959bcbe0d9231ec0c3f554c8fe87025f226b"
+    },
+    {
+      "path": "prompts/HC09_FINGERPRINT_EVIDENCE.md",
+      "bytes": 4566,
+      "sha256": "4357d398b97e5707647713519220c16c1afdc08cb5219ed794439cea2413fead"
+    },
+    {
+      "path": "prompts/HC10_ADVERSARIAL_TESTS.md",
+      "bytes": 4264,
+      "sha256": "fc34f1e95ce9c1e6128a46ed530a2262f2ded7d2e29084bf17639678f3b3dd56"
+    },
+    {
+      "path": "prompts/HC11_INTEROP_MIGRATION.md",
+      "bytes": 4170,
+      "sha256": "4f628464ff153f8d09a048b4cbb1c27ecb34710979fd4e1309629ce974af376e"
+    },
+    {
+      "path": "prompts/HC12_SECURITY_REVIEW.md",
+      "bytes": 5316,
+      "sha256": "74108fa713692743c33ff2bf10e6ffa2a487b89bfce09dfe804875b46967050b"
+    },
+    {
+      "path": "prompts/HC13_ROLLOUT.md",
+      "bytes": 5653,
+      "sha256": "a05bab44bf54c551e80fe413098da27b9bce92098916308d03fc30f524bb5d2d"
+    },
+    {
+      "path": "prompts/HC14_BUILD_DELIVERY.md",
+      "bytes": 4801,
+      "sha256": "2b5993f72ede50af7f02cdf7a5a3917503b3d1567da89cacd295e5bc991c23a2"
+    },
+    {
+      "path": "prompts/HC15_FINAL_ACCEPTANCE.md",
+      "bytes": 5479,
+      "sha256": "e212b62dc2ecce521aa883c7c7866cb31a3d86a71bc12177725de077e066b71b"
+    },
+    {
+      "path": "RUN_IN_CURSOR.txt",
+      "bytes": 4267,
+      "sha256": "d7eb262e382c02f3ecdcda32cdc6776987a30001680abcf17fff0eecd8033c3f"
+    },
+    {
+      "path": "SOURCE_SNAPSHOT.json",
+      "bytes": 33485,
+      "sha256": "8f8211985d2d2ce54da22b932d60150d725c52f8d9dc8809edec6afa340afb4d"
+    },
+    {
+      "path": "STATUS.md",
+      "bytes": 3020,
+      "sha256": "407d611b700c2cdc9ccad900ccf7ffc6e48999e97bb3e6c83f354dc34329ff53"
+    }
+  ]
+}

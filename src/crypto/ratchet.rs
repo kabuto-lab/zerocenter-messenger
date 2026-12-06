@@ -35,7 +35,7 @@ use hkdf::Hkdf;
 // `HmacSha256::new_from_slice(...)` does not resolve in some toolchain
 // versions even though `Mac` is in scope, because `new_from_slice` lives
 // on `KeyInit` — a supertrait, not the same trait.
-use hmac::{Hmac, Mac, digest::KeyInit as HmacKeyInit};
+use hmac::{digest::KeyInit as HmacKeyInit, Hmac, Mac};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -43,6 +43,10 @@ use std::collections::VecDeque;
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+#[path = "ratchet_receive.rs"]
+mod receive_only;
+pub use receive_only::ReceiveOnlyChain;
 
 /// Domain separator for the root-key KDF.
 const RK_INFO: &[u8] = b"ME55-rk-v1";
@@ -62,6 +66,14 @@ const SESSION_ID_DOMAIN: &[u8] = b"ME55-session-id-v1";
 /// tolerates more out-of-order delivery.
 pub const MAX_SKIP: usize = 1000;
 
+/// Proven establishment algorithm, never inferred from a cache or setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EstablishmentSuite {
+    #[default]
+    Unknown,
+    ClassicalX25519,
+    HybridX25519MlKem768,
+}
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Error)]
@@ -72,6 +84,8 @@ pub enum RatchetError {
     TooManySkipped,
     #[error("ratchet state is not yet initialized for receiving")]
     NotInitializedForRecv,
+    #[error("message key has already been consumed or is no longer available")]
+    MessageKeyMissing,
 }
 
 /// Per-message ratchet header. Travels in the clear alongside the
@@ -123,14 +137,16 @@ struct SkippedKey {
 /// Per-peer session state. Holds all the secrets the Signal spec calls
 /// out: `DHs`, `DHr`, `RK`, `CKs`, `CKr`, `Ns`, `Nr`, `PN`, `MKSKIPPED`.
 ///
-/// Cloning is supported (needed for testing); in production you should
-/// own exactly one copy per peer and persist it after every send / receive.
+/// Decryption uses a temporary clone and commits it only after authentication.
+/// Own one committed copy per peer and persist it after every send / receive.
 ///
 /// Intentionally NOT `Debug`: contains `StaticSecret` (which doesn't impl
 /// Debug for safety reasons) plus root-key / chain-key bytes that we don't
 /// want accidentally leaking into a `{:?}` log.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RatchetState {
+    #[serde(default)]
+    establishment_suite: EstablishmentSuite,
     /// Our current DH ratchet keypair — private half, serialized as 32 bytes.
     #[serde(with = "serde_static_secret")]
     dhs_secret: StaticSecret,
@@ -180,6 +196,13 @@ pub struct RatchetState {
 }
 
 impl RatchetState {
+    pub fn establishment_suite(&self) -> EstablishmentSuite {
+        self.establishment_suite
+    }
+    pub(crate) fn with_establishment_suite(mut self, suite: EstablishmentSuite) -> Self {
+        self.establishment_suite = suite;
+        self
+    }
     /// Whether we created this session as the X3DH initiator. See the
     /// `initiator` field; only the simultaneous-init collision resolver
     /// in the node reads it.
@@ -216,6 +239,7 @@ impl RatchetState {
         let (rk, cks) = kdf_rk(&sk, dh_out.as_bytes());
 
         Self {
+            establishment_suite: EstablishmentSuite::Unknown,
             dhs_secret,
             dhs_public,
             dhr: Some(their_dh_pub),
@@ -240,6 +264,7 @@ impl RatchetState {
         let dhs_public = PublicKey::from(&my_dh_secret);
         let session_id = derive_session_id(&sk);
         Self {
+            establishment_suite: EstablishmentSuite::Unknown,
             dhs_secret: my_dh_secret,
             dhs_public,
             dhr: None,
@@ -267,7 +292,10 @@ impl RatchetState {
         plaintext: &[u8],
         associated_data: &[u8],
     ) -> Result<RatchetMessage, RatchetError> {
-        let cks = self.cks.as_mut().ok_or(RatchetError::NotInitializedForRecv)?;
+        let cks = self
+            .cks
+            .as_mut()
+            .ok_or(RatchetError::NotInitializedForRecv)?;
         let (next_cks, mk) = kdf_ck(cks);
         *cks = next_cks;
 
@@ -288,13 +316,27 @@ impl RatchetState {
     ///    (storing the keys we skipped in the *previous* receiving chain).
     /// 3. Skip forward in the current receiving chain if needed.
     /// 4. Derive `mk` and decrypt.
+    ///
+    /// Every error leaves the committed state unchanged, including skipped
+    /// keys and both DH chains. The temporary candidate is zeroized on drop.
     pub fn decrypt(
         &mut self,
         msg: &RatchetMessage,
         associated_data: &[u8],
     ) -> Result<Vec<u8>, RatchetError> {
+        let mut candidate = self.clone();
+        let plaintext = candidate.decrypt_candidate(msg, associated_data)?;
+        *self = candidate;
+        Ok(plaintext)
+    }
+
+    fn decrypt_candidate(
+        &mut self,
+        msg: &RatchetMessage,
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>, RatchetError> {
         // Step 1: skipped-key fast path.
-        if let Some(pt) = self.try_skipped(msg, associated_data) {
+        if let Some(pt) = self.try_skipped(msg, associated_data)? {
             return Ok(pt);
         }
 
@@ -307,13 +349,19 @@ impl RatchetState {
         if is_new_dh {
             self.skip_message_keys(msg.header.pn)?;
             self.dh_ratchet_step(incoming_dh);
+        } else if msg.header.n < self.nr {
+            // No skipped key matched: this index has already been consumed.
+            return Err(RatchetError::MessageKeyMissing);
         }
 
         // Step 3: catch up within the current receiving chain.
         self.skip_message_keys(msg.header.n)?;
 
         // Step 4: derive mk and decrypt.
-        let ckr = self.ckr.as_mut().ok_or(RatchetError::NotInitializedForRecv)?;
+        let ckr = self
+            .ckr
+            .as_mut()
+            .ok_or(RatchetError::NotInitializedForRecv)?;
         let (next_ckr, mk) = kdf_ck(ckr);
         *ckr = next_ckr;
         self.nr += 1;
@@ -340,19 +388,22 @@ impl RatchetState {
         &mut self,
         msg: &RatchetMessage,
         ad: &[u8],
-    ) -> Option<Vec<u8>> {
-        let pos = self
+    ) -> Result<Option<Vec<u8>>, RatchetError> {
+        let Some(pos) = self
             .skipped
             .iter()
-            .position(|s| s.dh_pub == msg.header.dh && s.n == msg.header.n)?;
+            .position(|s| s.dh_pub == msg.header.dh && s.n == msg.header.n)
+        else {
+            return Ok(None);
+        };
         // F15 (WP-R): decrypt against a BORROWED reference first; only remove the
         // cached one-shot key on AEAD success. A forged/garbage ciphertext with a
         // matching (dh, n) must NOT evict the legitimate key (a deniable-mode /
         // sealed-path single-message DoS) — it fails and leaves the cache intact
         // so the genuine message can still be decrypted later.
-        let pt = aead_decrypt(&self.skipped[pos].mk, &msg.ciphertext, ad, &msg.header).ok()?;
+        let pt = aead_decrypt(&self.skipped[pos].mk, &msg.ciphertext, ad, &msg.header)?;
         self.skipped.remove(pos);
-        Some(pt)
+        Ok(Some(pt))
     }
 
     /// Advance the current receiving chain to `until` (exclusive),
@@ -428,6 +479,18 @@ impl RatchetState {
     /// can no longer link a drop key to either party's PeerId.
     pub fn session_id(&self) -> [u8; 32] {
         self.session_id
+    }
+}
+
+impl Drop for RatchetState {
+    fn drop(&mut self) {
+        self.dhs_secret.zeroize();
+        self.rk.zeroize();
+        self.cks.zeroize();
+        self.ckr.zeroize();
+        self.session_id.zeroize();
+        // Each SkippedKey wipes its message key on drop.
+        self.skipped.clear();
     }
 }
 
@@ -576,16 +639,11 @@ mod serde_opt_pubkey {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use x25519_dalek::PublicKey;
 
-    pub fn serialize<S: Serializer>(
-        p: &Option<PublicKey>,
-        ser: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(p: &Option<PublicKey>, ser: S) -> Result<S::Ok, S::Error> {
         p.as_ref().map(|k| *k.as_bytes()).serialize(ser)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        de: D,
-    ) -> Result<Option<PublicKey>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<PublicKey>, D::Error> {
         let opt: Option<[u8; 32]> = Deserialize::deserialize(de)?;
         Ok(opt.map(PublicKey::from))
     }
@@ -617,6 +675,91 @@ mod tests {
     }
 
     const AD: &[u8] = b"alice->bob";
+
+    fn assert_rejected_unchanged(state: &mut RatchetState, msg: &RatchetMessage, ad: &[u8]) {
+        let before = state.to_json().unwrap();
+        assert!(state.decrypt(msg, ad).is_err());
+        // Do not print secret state in a failed assertion.
+        assert!(
+            state.to_json().unwrap() == before,
+            "rejected input changed ratchet state"
+        );
+        *state = RatchetState::from_json(&before).unwrap();
+    }
+
+    #[test]
+    fn rejected_first_message_preserves_state() {
+        let (mut alice, mut bob) = pair();
+        let valid = alice.encrypt(b"first", AD).unwrap();
+        let mut forged = valid.clone();
+        forged.ciphertext[0] ^= 1;
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        forged = valid.clone();
+        forged.header.dh = [0; 32];
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        forged = valid.clone();
+        forged.header.n = u32::MAX;
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        assert_rejected_unchanged(&mut bob, &valid, b"wrong AD");
+        assert_eq!(bob.decrypt(&valid, AD).unwrap(), b"first");
+    }
+
+    #[test]
+    fn rejected_current_chain_messages_preserve_next_key() {
+        let (mut alice, mut bob) = pair();
+        let first = alice.encrypt(b"first", AD).unwrap();
+        bob.decrypt(&first, AD).unwrap();
+        let second = alice.encrypt(b"second", AD).unwrap();
+        bob.decrypt(&second, AD).unwrap();
+        assert_rejected_unchanged(&mut bob, &second, AD);
+        let third = alice.encrypt(b"third", AD).unwrap();
+        let mut forged = third.clone();
+        forged.ciphertext[0] ^= 1;
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        forged = third.clone();
+        forged.header.n = u32::MAX;
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        assert_eq!(bob.decrypt(&third, AD).unwrap(), b"third");
+    }
+
+    #[test]
+    fn rejected_skipped_and_old_dh_messages_preserve_state() {
+        let (mut alice, mut bob) = pair();
+        let first = alice.encrypt(b"skipped", AD).unwrap();
+        let second = alice.encrypt(b"second", AD).unwrap();
+        bob.decrypt(&second, AD).unwrap();
+        let reply = bob.encrypt(b"reply", AD).unwrap();
+        alice.decrypt(&reply, AD).unwrap();
+        let third = alice.encrypt(b"new chain", AD).unwrap();
+        bob.decrypt(&third, AD).unwrap();
+        let mut forged = first.clone();
+        forged.ciphertext[0] ^= 1;
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        assert_eq!(bob.decrypt(&first, AD).unwrap(), b"skipped");
+        assert_rejected_unchanged(&mut bob, &first, AD);
+        assert_rejected_unchanged(&mut bob, &second, AD);
+        let fourth = alice.encrypt(b"still readable", AD).unwrap();
+        assert_eq!(bob.decrypt(&fourth, AD).unwrap(), b"still readable");
+    }
+
+    #[test]
+    fn rejected_dh_step_rolls_back_previous_chain_skips() {
+        let (mut alice, mut bob) = pair();
+        let first = alice.encrypt(b"first", AD).unwrap();
+        bob.decrypt(&first, AD).unwrap();
+        let skipped = alice.encrypt(b"old chain", AD).unwrap();
+        let reply = bob.encrypt(b"reply", AD).unwrap();
+        alice.decrypt(&reply, AD).unwrap();
+        let next = alice.encrypt(b"new chain", AD).unwrap();
+        let mut forged = next.clone();
+        forged.header.n = u32::MAX;
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        forged = next.clone();
+        forged.ciphertext[0] ^= 1;
+        assert_rejected_unchanged(&mut bob, &forged, AD);
+        assert_eq!(bob.decrypt(&next, AD).unwrap(), b"new chain");
+        assert_eq!(bob.decrypt(&skipped, AD).unwrap(), b"old chain");
+    }
 
     #[test]
     fn one_message_alice_to_bob() {
@@ -782,7 +925,11 @@ mod tests {
 
     #[test]
     fn header_aad_bytes_layout_is_stable() {
-        let h = Header { dh: [7u8; 32], pn: 0x01020304, n: 0xAABBCCDD };
+        let h = Header {
+            dh: [7u8; 32],
+            pn: 0x01020304,
+            n: 0xAABBCCDD,
+        };
         let bytes = h.to_aad_bytes();
         assert_eq!(&bytes[..32], &[7u8; 32]);
         assert_eq!(&bytes[32..36], &[0x01, 0x02, 0x03, 0x04]);

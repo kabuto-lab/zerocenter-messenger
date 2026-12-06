@@ -5,11 +5,32 @@ use chacha20poly1305::{
 };
 use hmac::{digest::KeyInit as HmacKeyInit, Hmac, Mac};
 use rand::RngCore;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::Path;
 use tracing::info;
+
+#[path = "delivery.rs"]
+pub mod delivery;
+#[path = "group_delivery.rs"]
+pub mod group_delivery;
+#[path = "mailbox_v2.rs"]
+pub mod mailbox_v2;
+#[path = "mailbox_receive.rs"]
+pub mod mailbox_receive;
+#[path = "keeper.rs"]
+pub mod keeper;
+#[path = "pq_policy.rs"]
+mod pq_policy;
+#[path = "prekey_rotation.rs"]
+mod prekey_rotation;
+#[path = "session_recovery.rs"]
+pub mod session_recovery;
+
+#[cfg(test)]
+#[path = "group_membership_tests.rs"]
+mod group_membership_tests;
 
 /// Version byte that prefixes every AEAD-encrypted blob stored at rest
 /// (ratchet session state, message content, etc). Bump if the AEAD
@@ -66,11 +87,19 @@ impl MessageStore {
         dek_source: crate::crypto::keyring::DekSource,
     ) -> Result<Self> {
         let db_path = data_dir.as_ref().join("messages.db");
-        
+
         info!("Opening message store: {:?}", db_path);
-        
+
         let conn = Connection::open(&db_path)?;
-        
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            schema_version <= 10,
+            "message database was created by a newer client"
+        );
+        // A delivery receipt must mean the transaction reached durable storage.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+
         // Create tables
         conn.execute(
             "CREATE TABLE IF NOT EXISTS messages (
@@ -128,10 +157,7 @@ impl MessageStore {
         )?;
         // Idempotent column-add migration for pre-Phase-2.B databases.
         // Same pattern as the outbox.is_wire_bytes migration above.
-        if let Err(e) = conn.execute(
-            "ALTER TABLE prekeys_seen ADD COLUMN ml_kem_ek BLOB",
-            [],
-        ) {
+        if let Err(e) = conn.execute("ALTER TABLE prekeys_seen ADD COLUMN ml_kem_ek BLOB", []) {
             let msg = format!("{}", e);
             if !msg.contains("duplicate column") {
                 return Err(e.into());
@@ -198,10 +224,7 @@ impl MessageStore {
         // stays set, which correctly keeps `load_otpk_private` gating
         // out that dead handshake. New databases get `served_at` at
         // CREATE time and the backfill matches nothing.
-        if let Err(e) = conn.execute(
-            "ALTER TABLE my_otpks ADD COLUMN served_at INTEGER",
-            [],
-        ) {
+        if let Err(e) = conn.execute("ALTER TABLE my_otpks ADD COLUMN served_at INTEGER", []) {
             let msg = format!("{}", e);
             if !msg.contains("duplicate column") {
                 return Err(e.into());
@@ -263,15 +286,12 @@ impl MessageStore {
         // any rows left over from a pre-F12 build exactly once. Gated
         // on `PRAGMA user_version` so a normal startup — and a fresh
         // database, which has no rows anyway — skips the table scan.
-        let schema_version: i64 =
-            conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if schema_version < 1 {
             let legacy_rows: Vec<(i64, Vec<u8>)> = {
                 let mut stmt = conn.prepare("SELECT id, peer_id FROM outbox")?;
                 let collected = stmt
-                    .query_map([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-                    })?
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 collected
             };
@@ -520,8 +540,7 @@ impl MessageStore {
         // tables exist (their_sender_keys is the SELECT source); the DDL above is
         // created unconditionally, and the version bump rides in ONE transaction
         // with the backfill for atomicity (the F18 lesson).
-        let wm_version: i64 =
-            conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let wm_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if wm_version < 2 {
             let tx = conn.unchecked_transaction()?;
             tx.execute(
@@ -562,6 +581,28 @@ impl MessageStore {
         // fingerprint on a fresh/legacy DB only after a trial-decrypt proves the
         // DEK is right.
         store.check_dek_fingerprint(dek_source)?;
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 3 {
+            let tx = store.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS dm_receipts (
+                    receipt_tag BLOB PRIMARY KEY NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_dm_receipts_expiry ON dm_receipts(expires_at);
+                PRAGMA user_version = 3;",
+            )?;
+            tx.commit()?;
+        }
+        store.migrate_delivery_state()?;
+        store.migrate_group_delivery()?;
+        store.migrate_group_dependencies()?;
+        store.migrate_session_recovery()?;
+        store.migrate_prekey_rotation()?;
+        store.migrate_pq_policy()?;
+        store.migrate_mailbox_v2()?;
         Ok(store)
     }
 
@@ -573,7 +614,9 @@ impl MessageStore {
         let fp = dek_fingerprint_tag(&self.dek);
         let stored: Option<Vec<u8>> = self
             .conn
-            .query_row("SELECT tag FROM dek_fingerprint WHERE id = 0", [], |r| r.get(0))
+            .query_row("SELECT tag FROM dek_fingerprint WHERE id = 0", [], |r| {
+                r.get(0)
+            })
             .ok();
         match stored {
             Some(tag) if tag == fp => Ok(()), // same DEK generation
@@ -652,7 +695,10 @@ impl MessageStore {
         let ct = cipher
             .encrypt(
                 Nonce::from_slice(&nonce[..]),
-                Payload { msg: plaintext, aad: &[] },
+                Payload {
+                    msg: plaintext,
+                    aad: &[],
+                },
             )
             .expect("ChaCha20-Poly1305 encryption is infallible for valid keys");
 
@@ -686,7 +732,10 @@ impl MessageStore {
         cipher
             .decrypt(
                 Nonce::from_slice(nonce_bytes),
-                Payload { msg: ciphertext, aad: &[] },
+                Payload {
+                    msg: ciphertext,
+                    aad: &[],
+                },
             )
             .map_err(|_| anyhow!("AEAD failed — DEK rotated or blob tampered"))
     }
@@ -720,6 +769,188 @@ impl MessageStore {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Durable user intent and local history are one commit, including when
+    /// the peer is online but its prekey has not arrived yet.
+    pub fn queue_dm(
+        &self,
+        sender: &[u8],
+        recipient: &[u8],
+        content: &[u8],
+        ttl: i64,
+    ) -> Result<i64> {
+        anyhow::ensure!(ttl > 0, "DM TTL must be positive");
+        let now = chrono_time();
+        let history = self.encrypt_at_rest(content);
+        let pending = self.encrypt_at_rest(content);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO messages (sender, recipient, ciphertext, timestamp, ttl) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![sender, recipient, history, now, ttl],
+        )?;
+        let history_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO outbox (peer_id, ciphertext, created_at, ttl, is_wire_bytes) VALUES (?1, ?2, ?3, ?4, 0)",
+            params![outbox_peer_tag(&self.dek, recipient), pending, now, ttl],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO dm_deliveries(outbox_id, history_id, state, expires_at)
+             VALUES (?1, ?2, 'queued', ?3)",
+            params![
+                id,
+                history_id,
+                now.checked_add(ttl)
+                    .ok_or_else(|| anyhow!("DM expiry overflow"))?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO contacts (peer_id, public_key, alias, created_at) VALUES (?1, ?1, NULL, ?2)
+             ON CONFLICT(peer_id) DO NOTHING",
+            params![recipient, now],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Replace plaintext intent with its immutable wire bytes and advance the
+    /// ratchet in the SAME transaction. No network I/O may precede this commit.
+    pub fn prepare_outbox_dm(&self, id: i64, peer: &[u8], wire: &[u8], state: &[u8]) -> Result<()> {
+        let wire_blob = self.encrypt_at_rest(wire);
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE outbox SET ciphertext = ?1, is_wire_bytes = 1, establishment_suite=?5
+             WHERE id = ?2 AND peer_id = ?3 AND is_wire_bytes = 0 AND created_at + ttl > ?4",
+            params![
+                wire_blob,
+                id,
+                outbox_peer_tag(&self.dek, peer),
+                chrono_time(),
+                self.outbox_suite_record(id, wire, state)?
+            ],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "outbox intent missing, expired, or already prepared"
+        );
+        self.save_session_in(&tx, peer, state)?;
+        if crate::protocol::ProtocolMessage::from_bytes(wire)
+            .ok()
+            .and_then(|m| crate::protocol::EncryptedPayload::from_bytes(&m.payload).ok())
+            .is_some_and(|p| p.x3dh_eph.is_some())
+        {
+            tx.execute(
+                "INSERT INTO group_bootstrap_lane(peer_tag,outbox_id,ready) VALUES(?1,?2,0)
+                ON CONFLICT(peer_tag) DO UPDATE SET outbox_id=excluded.outbox_id,ready=0",
+                params![outbox_peer_tag(&self.dek, peer), id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn outbox_expires_at(&self, id: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT created_at + ttl FROM outbox WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Receipt identity binds both peers and the complete canonical encrypted
+    /// payload. HMAC hides the association with observed ciphertext on disk.
+    fn dm_receipt_tag(&self, sender: &[u8], recipient: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&self.dek).expect("HMAC key");
+        mac.update(b"ME55-inbox-receipt-v1");
+        for field in [sender, recipient, payload] {
+            mac.update(&(field.len() as u64).to_be_bytes());
+            mac.update(field);
+        }
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    pub fn has_dm_receipt(&self, sender: &[u8], recipient: &[u8], payload: &[u8]) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dm_receipts WHERE receipt_tag = ?1)",
+            params![self.dm_receipt_tag(sender, recipient, payload)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Atomically commit the authenticated DM, replay receipt, ratchet state,
+    /// and optional first-message OTPK consumption. `state=None` is only the
+    /// simultaneous-init winner's throwaway responder: keep its winning state.
+    /// Returns false for a previously committed receipt, without changing state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_received_dm(
+        &self,
+        sender: &[u8],
+        recipient: &[u8],
+        payload: &[u8],
+        content: &[u8],
+        state: Option<&[u8]>,
+        otpk_id: Option<i64>,
+        expires_at: i64,
+    ) -> Result<bool> {
+        self.commit_received_dm_state(
+            sender,
+            recipient,
+            payload,
+            content,
+            state.map(session_recovery::ReceiveState::Active),
+            otpk_id,
+            expires_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_received_dm_state(
+        &self,
+        sender: &[u8],
+        recipient: &[u8],
+        payload: &[u8],
+        content: &[u8],
+        state: Option<session_recovery::ReceiveState<'_>>,
+        otpk_id: Option<i64>,
+        expires_at: i64,
+    ) -> Result<bool> {
+        let now = chrono_time();
+        anyhow::ensure!(expires_at > now, "received DM expired before commit");
+        let tag = self.dm_receipt_tag(sender, recipient, payload);
+        let content_blob = self.encrypt_at_rest(content);
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO dm_receipts (receipt_tag, expires_at) VALUES (?1, ?2)",
+            params![tag, expires_at],
+        )?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        if let Some(state) = state {
+            self.save_receive_state_in(&tx, sender, state, expires_at)?;
+        }
+        tx.execute(
+            "INSERT INTO messages (sender, recipient, ciphertext, timestamp, ttl) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![sender, recipient, content_blob, now, expires_at.saturating_sub(now)],
+        )?;
+        if let Some(id) = otpk_id {
+            let consumed = tx.execute(
+                "DELETE FROM my_otpks WHERE id = ?1 AND consumed_at IS NULL",
+                [id],
+            )?;
+            anyhow::ensure!(
+                consumed == 1,
+                "OTPK already consumed or missing during DM commit"
+            );
+        }
+        tx.execute(
+            "INSERT INTO contacts (peer_id, public_key, alias, created_at) VALUES (?1, ?1, NULL, ?2)
+             ON CONFLICT(peer_id) DO NOTHING",
+            params![sender, now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Get messages for a recipient. The `ciphertext` field in the
     /// returned [`StoredMessage`]s contains decrypted plaintext.
     /// Rows whose blob fails to decrypt (DEK rotation, corruption) are
@@ -730,7 +961,7 @@ impl MessageStore {
             "SELECT id, sender, recipient, ciphertext, timestamp, ttl
              FROM messages
              WHERE recipient = ?1
-             ORDER BY timestamp ASC"
+             ORDER BY timestamp ASC",
         )?;
 
         let messages = stmt
@@ -754,7 +985,17 @@ impl MessageStore {
     /// Delete expired messages
     pub fn cleanup_expired(&self) -> Result<usize> {
         let now = chrono_time();
-        
+        // Keep receipts past the envelope expiry to allow clock skew/retries;
+        // history deletion alone must never make an old ciphertext new again.
+        self.conn.execute(
+            "DELETE FROM dm_receipts WHERE expires_at < ?1",
+            [now - 24 * 3600],
+        )?;
+        self.conn.execute(
+            "DELETE FROM group_messages WHERE timestamp + ttl <= ?1",
+            [now],
+        )?;
+
         let deleted = self.conn.execute(
             "DELETE FROM messages WHERE timestamp + ttl < ?1",
             params![now],
@@ -802,14 +1043,12 @@ impl MessageStore {
 
     /// Get all contacts
     pub fn get_contacts(&self) -> Result<Vec<ContactRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT peer_id, public_key, alias FROM contacts ORDER BY alias"
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer_id, public_key, alias FROM contacts ORDER BY alias")?;
 
         let contacts = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(contacts)
@@ -822,7 +1061,7 @@ impl MessageStore {
             "SELECT id, sender, recipient, ciphertext, timestamp, ttl
              FROM messages
              ORDER BY timestamp DESC
-             LIMIT ?1"
+             LIMIT ?1",
         )?;
 
         let messages = stmt
@@ -890,9 +1129,9 @@ impl MessageStore {
     /// Phase 2.B. Load the cached ML-KEM-768 encapsulation key for a
     /// peer, if any was previously verified and stored.
     pub fn load_pq_prekey(&self, peer_id: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT ml_kem_ek FROM prekeys_seen WHERE peer_id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ml_kem_ek FROM prekeys_seen WHERE peer_id = ?1")?;
         let mut rows = stmt.query(params![peer_id])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -907,13 +1146,13 @@ impl MessageStore {
     /// Callers should invoke this after every successful encrypt or
     /// decrypt so a crash doesn't wedge the chain.
     pub fn save_session(&self, peer_id: &[u8], state_plaintext: &[u8]) -> Result<()> {
-        let blob = self.encrypt_at_rest(state_plaintext);
-        self.conn.execute(
-            "INSERT OR REPLACE INTO ratchet_sessions
-                 (peer_id, state_blob, updated_at)
-             VALUES (?1, ?2, ?3)",
-            params![peer_id, blob, chrono_time()],
-        )?;
+        // Group application already owns a transaction on this connection.
+        if !self.conn.is_autocommit() {
+            return self.save_session_in(&self.conn, peer_id, state_plaintext);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        self.save_session_in(&tx, peer_id, state_plaintext)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1103,7 +1342,8 @@ impl MessageStore {
     /// `consumed_at` marker already blocks re-load and `served_at` blocks
     /// re-pop, so a row that survives a failed delete is still safe.
     pub fn delete_otpk(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM my_otpks WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM my_otpks WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1117,7 +1357,12 @@ impl MessageStore {
         self.conn.execute(
             "INSERT INTO outbox (peer_id, ciphertext, created_at, ttl, is_wire_bytes)
              VALUES (?1, ?2, ?3, ?4, 0)",
-            params![outbox_peer_tag(&self.dek, peer_id), enc, chrono_time(), ttl_secs],
+            params![
+                outbox_peer_tag(&self.dek, peer_id),
+                enc,
+                chrono_time(),
+                ttl_secs
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -1130,17 +1375,17 @@ impl MessageStore {
     /// via `request_response::send_request` without re-encrypting,
     /// guaranteeing that the recipient sees identical ciphertext for
     /// the direct-delivery and mailbox-fetch paths.
-    pub fn outbox_add_wire(
-        &self,
-        peer_id: &[u8],
-        wire_bytes: &[u8],
-        ttl_secs: i64,
-    ) -> Result<i64> {
+    pub fn outbox_add_wire(&self, peer_id: &[u8], wire_bytes: &[u8], ttl_secs: i64) -> Result<i64> {
         let enc = self.encrypt_at_rest(wire_bytes);
         self.conn.execute(
             "INSERT INTO outbox (peer_id, ciphertext, created_at, ttl, is_wire_bytes)
              VALUES (?1, ?2, ?3, ?4, 1)",
-            params![outbox_peer_tag(&self.dek, peer_id), enc, chrono_time(), ttl_secs],
+            params![
+                outbox_peer_tag(&self.dek, peer_id),
+                enc,
+                chrono_time(),
+                ttl_secs
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -1158,16 +1403,19 @@ impl MessageStore {
     pub fn outbox_get_for(&self, peer_id: &[u8]) -> Result<Vec<(i64, Vec<u8>, bool)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ciphertext, is_wire_bytes
-             FROM outbox WHERE peer_id = ?1 ORDER BY id ASC",
+             FROM outbox WHERE peer_id = ?1 AND created_at + ttl > ?2 ORDER BY id ASC",
         )?;
         let rows: Vec<(i64, Vec<u8>, bool)> = stmt
-            .query_map(params![outbox_peer_tag(&self.dek, peer_id)], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                ))
-            })?
+            .query_map(
+                params![outbox_peer_tag(&self.dek, peer_id), chrono_time()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )?
             .filter_map(|r| r.ok())
             .filter_map(|(id, enc, is_wire)| match self.decrypt_at_rest(&enc) {
                 Ok(content) => Some((id, content, is_wire)),
@@ -1191,10 +1439,28 @@ impl MessageStore {
     /// the same hourly tick that prunes expired stored messages.
     pub fn outbox_cleanup_expired(&self) -> Result<usize> {
         let now = chrono_time();
-        let deleted = self.conn.execute(
-            "DELETE FROM outbox WHERE created_at + ttl < ?1",
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE dm_deliveries SET state = 'expired', error_code = NULL, next_attempt_at = 0
+             WHERE expires_at <= ?1 AND state != 'acknowledged'",
+            [now],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM outbox WHERE created_at + ttl <= ?1",
             params![now],
         )?;
+        tx.execute(
+            "DELETE FROM dm_deliveries WHERE NOT EXISTS(SELECT 1 FROM outbox WHERE id = outbox_id)
+             AND NOT EXISTS(SELECT 1 FROM messages WHERE id = dm_deliveries.history_id)
+             AND NOT EXISTS(SELECT 1 FROM group_fanout f JOIN group_messages m ON m.id = f.history_id
+                            WHERE f.outbox_id = dm_deliveries.outbox_id)", [],
+        )?;
+        tx.execute(
+            "DELETE FROM group_fanout WHERE NOT EXISTS(SELECT 1 FROM outbox WHERE id = outbox_id)
+             AND NOT EXISTS(SELECT 1 FROM dm_deliveries WHERE outbox_id = group_fanout.outbox_id)",
+            [],
+        )?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -1302,13 +1568,15 @@ impl MessageStore {
                 ))
             })?
             .filter_map(|r| r.ok())
-            .filter_map(|(id, recipient, slot, enc)| match self.decrypt_at_rest(&enc) {
-                Ok(plain) => Some((id, recipient, slot, plain)),
-                Err(e) => {
-                    tracing::warn!("Skipping mailbox_drops row id={}: {}", id, e);
-                    None
-                }
-            })
+            .filter_map(
+                |(id, recipient, slot, enc)| match self.decrypt_at_rest(&enc) {
+                    Ok(plain) => Some((id, recipient, slot, plain)),
+                    Err(e) => {
+                        tracing::warn!("Skipping mailbox_drops row id={}: {}", id, e);
+                        None
+                    }
+                },
+            )
             .collect();
         Ok(rows)
     }
@@ -1354,9 +1622,9 @@ impl MessageStore {
     /// Load the cached prekey for a peer if present. Returns
     /// `(x25519_pub, signature)`.
     pub fn load_prekey(&self, peer_id: &[u8]) -> Result<Option<([u8; 32], [u8; 64])>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT x25519_pub, signature FROM prekeys_seen WHERE peer_id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT x25519_pub, signature FROM prekeys_seen WHERE peer_id = ?1")?;
 
         let mut rows = stmt.query(params![peer_id])?;
         let Some(row) = rows.next()? else {
@@ -1379,30 +1647,66 @@ impl MessageStore {
     }
 
     /// Get messages between two peers. Returns plaintext content.
-    pub fn get_conversation(&self, peer1: &[u8], peer2: &[u8], limit: usize) -> Result<Vec<StoredMessage>> {
+    pub fn get_conversation(
+        &self,
+        peer1: &[u8],
+        peer2: &[u8],
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        self.get_conversation_before(peer1, peer2, limit, None)
+    }
+
+    pub fn last_incoming_message_id(&self, me: &[u8], peer: &[u8]) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE sender = ?1 AND recipient = ?2 AND timestamp + ttl > ?3",
+            params![peer, me, chrono_time()], |r| r.get(0),
+        )?)
+    }
+
+    /// Latest live rows, returned oldest first. The timestamp/id cursor is
+    /// exclusive so equal timestamps cannot duplicate or skip page boundaries.
+    pub fn get_conversation_before(
+        &self,
+        peer1: &[u8],
+        peer2: &[u8],
+        limit: usize,
+        before: Option<(i64, i64)>,
+    ) -> Result<Vec<StoredMessage>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, sender, recipient, ciphertext, timestamp, ttl
              FROM messages
-             WHERE (sender = ?1 AND recipient = ?2) OR (sender = ?2 AND recipient = ?1)
-             ORDER BY timestamp ASC
-             LIMIT ?3"
+             WHERE ((sender = ?1 AND recipient = ?2) OR (sender = ?2 AND recipient = ?1))
+               AND timestamp + ttl > ?6
+               AND (?4 IS NULL OR timestamp < ?4 OR (timestamp = ?4 AND id < ?5))
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?3",
         )?;
 
-        let messages = stmt
-            .query_map(params![peer1, peer2, limit as i64], |row| {
-                Ok(StoredMessage {
-                    id: row.get(0)?,
-                    sender: row.get(1)?,
-                    recipient: row.get(2)?,
-                    ciphertext: row.get(3)?,
-                    timestamp: row.get(4)?,
-                    ttl: row.get(5)?,
-                })
-            })?
+        let mut messages: Vec<_> = stmt
+            .query_map(
+                params![
+                    peer1,
+                    peer2,
+                    limit.min(500) as i64,
+                    before.map(|v| v.0),
+                    before.map(|v| v.1),
+                    chrono_time()
+                ],
+                |row| {
+                    Ok(StoredMessage {
+                        id: row.get(0)?,
+                        sender: row.get(1)?,
+                        recipient: row.get(2)?,
+                        ciphertext: row.get(3)?,
+                        timestamp: row.get(4)?,
+                        ttl: row.get(5)?,
+                    })
+                },
+            )?
             .filter_map(|r| r.ok())
             .filter_map(|m| self.decrypt_message_row(m))
             .collect();
-
+        messages.reverse();
         Ok(messages)
     }
 
@@ -1422,6 +1726,271 @@ impl MessageStore {
     }
 
     // ───────────────────────── Phase 5 group chats ─────────────────────────
+
+    /// Install a verified CreateGroup and its complete initial member set in
+    /// one commit. An existing group is immutable here: replaying a bootstrap
+    /// must not re-add members removed by a later MembershipUpdate.
+    pub fn group_create_atomic(
+        &self,
+        group_id: &crate::protocol::GroupId,
+        name: &str,
+        founder_pid: &[u8],
+        members: &[Vec<u8>],
+        epoch: u64,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = self.group_create_in(&tx, group_id, name, founder_pid, members, epoch)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn group_create_in(
+        &self,
+        tx: &Connection,
+        group_id: &crate::protocol::GroupId,
+        name: &str,
+        founder_pid: &[u8],
+        members: &[Vec<u8>],
+        epoch: u64,
+    ) -> Result<bool> {
+        let epoch = i64::try_from(epoch)?;
+        let existing: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT founder_pid FROM groups WHERE group_id = ?1",
+                params![&group_id[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing != founder_pid {
+                anyhow::bail!("CreateGroup conflicts with the stored founder");
+            }
+            return Ok(false);
+        }
+        let now = chrono_time();
+        tx.execute(
+            "INSERT INTO groups (group_id, name, founder_pid, epoch, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![&group_id[..], name, founder_pid, epoch, now],
+        )?;
+        for member in members {
+            tx.execute(
+                "INSERT INTO group_members (group_id, peer_id, joined_at)
+                 VALUES (?1, ?2, ?3) ON CONFLICT(group_id, peer_id) DO NOTHING",
+                params![&group_id[..], member, now],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Verify and apply exactly the next founder-signed delta. Members, epoch,
+    /// evicted receiver keys and our replacement sender chain share a commit.
+    /// A future epoch fails without mutation; durable gap recovery is separate.
+    pub fn group_apply_membership_update_atomic(
+        &self,
+        ctrl: &crate::protocol::GroupControl,
+        my_pid: &[u8],
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = self.group_apply_membership_in(&tx, ctrl, my_pid)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn group_apply_membership_in(
+        &self,
+        tx: &Connection,
+        ctrl: &crate::protocol::GroupControl,
+        my_pid: &[u8],
+    ) -> Result<bool> {
+        let crate::protocol::GroupControl::MembershipUpdate {
+            group_id,
+            added,
+            removed,
+            epoch,
+            ..
+        } = ctrl
+        else {
+            anyhow::bail!("expected MembershipUpdate");
+        };
+        let (founder, current): (Vec<u8>, i64) = tx.query_row(
+            "SELECT founder_pid, epoch FROM groups WHERE group_id = ?1",
+            params![&group_id[..]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ctrl.verify_membership_update(&founder)?;
+        let next = i64::try_from(*epoch)?;
+        if current < 0 {
+            anyhow::bail!("invalid stored group epoch");
+        }
+        if next <= current {
+            return Ok(false);
+        }
+        if current.checked_add(1) != Some(next) {
+            anyhow::bail!(
+                "missing membership epochs: stored {}, received {}",
+                current,
+                next
+            );
+        }
+        if added.iter().any(|m| removed.contains(m)) {
+            anyhow::bail!("membership delta both adds and removes the same member");
+        }
+        for member in added {
+            tx.execute(
+                "INSERT INTO group_members (group_id, peer_id, joined_at)
+                 VALUES (?1, ?2, ?3) ON CONFLICT(group_id, peer_id) DO NOTHING",
+                params![&group_id[..], member, chrono_time()],
+            )?;
+        }
+        for member in removed {
+            tx.execute(
+                "DELETE FROM group_members WHERE group_id = ?1 AND peer_id = ?2",
+                params![&group_id[..], member],
+            )?;
+            tx.execute(
+                "DELETE FROM their_sender_keys WHERE group_id = ?1 AND peer_id = ?2",
+                params![&group_id[..], member],
+            )?;
+        }
+        if !removed.is_empty() {
+            self.group_rotate_sender_in_transaction(tx, group_id, my_pid)?;
+        }
+        tx.execute(
+            "UPDATE groups SET epoch = ?1 WHERE group_id = ?2",
+            params![next, &group_id[..]],
+        )?;
+        Ok(true)
+    }
+
+    /// A Leave is valid only in the currently installed membership epoch.
+    /// In particular, an old, previously unseen Leave cannot evict a rejoiner.
+    pub fn group_apply_leave_atomic(
+        &self,
+        ctrl: &crate::protocol::GroupControl,
+        my_pid: &[u8],
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = self.group_apply_leave_in(&tx, ctrl, my_pid)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn group_apply_leave_in(
+        &self,
+        tx: &Connection,
+        ctrl: &crate::protocol::GroupControl,
+        my_pid: &[u8],
+    ) -> Result<bool> {
+        let crate::protocol::GroupControl::Leave {
+            group_id,
+            leaver_pid,
+            epoch,
+            ..
+        } = ctrl
+        else {
+            anyhow::bail!("expected Leave");
+        };
+        ctrl.verify_signature()?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT epoch FROM groups WHERE group_id = ?1",
+                params![&group_id[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        let epoch = i64::try_from(*epoch)?;
+        if current != epoch {
+            anyhow::bail!("Leave epoch differs from the stored group epoch");
+        }
+        let last: Option<i64> = tx.query_row(
+            "SELECT leave_epoch FROM group_leave_watermark WHERE group_id = ?1 AND member_pid = ?2",
+            params![&group_id[..], leaver_pid], |r| r.get(0),
+        ).optional()?;
+        if last.is_some_and(|last| epoch <= last) {
+            return Ok(false);
+        }
+        let removed = tx.execute(
+            "DELETE FROM group_members WHERE group_id = ?1 AND peer_id = ?2",
+            params![&group_id[..], leaver_pid],
+        )?;
+        if removed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM their_sender_keys WHERE group_id = ?1 AND peer_id = ?2",
+            params![&group_id[..], leaver_pid],
+        )?;
+        tx.execute(
+            "INSERT INTO group_leave_watermark (group_id, member_pid, leave_epoch, applied_at)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(group_id, member_pid) DO UPDATE SET
+             leave_epoch = MAX(leave_epoch, excluded.leave_epoch), applied_at = excluded.applied_at",
+            params![&group_id[..], leaver_pid, epoch, chrono_time()],
+        )?;
+        self.group_rotate_sender_in_transaction(tx, group_id, my_pid)?;
+        Ok(true)
+    }
+
+    fn group_rotate_sender_in_transaction(
+        &self,
+        tx: &Connection,
+        group_id: &crate::protocol::GroupId,
+        my_pid: &[u8],
+    ) -> Result<()> {
+        let still_member: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_members WHERE group_id = ?1 AND peer_id = ?2)",
+            params![&group_id[..], my_pid],
+            |r| r.get(0),
+        )?;
+        if !still_member {
+            tx.execute(
+                "DELETE FROM my_sender_keys WHERE group_id = ?1",
+                params![&group_id[..]],
+            )?;
+            return Ok(());
+        }
+        let previous: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT state_blob FROM my_sender_keys WHERE group_id = ?1",
+                params![&group_id[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let previous_generation = match previous {
+            Some(blob) => {
+                crate::crypto::megolm::SenderChain::from_json(&self.decrypt_at_rest(&blob)?)?.gen()
+            }
+            None => 0,
+        };
+        let floor: Option<i64> = tx
+            .query_row(
+                "SELECT gen FROM group_own_generation WHERE group_id=?1",
+                params![&group_id[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let generation = previous_generation.max(floor.unwrap_or(0).max(0) as u64);
+        anyhow::ensure!(
+            generation < i64::MAX as u64,
+            "group chain generation exhausted"
+        );
+        let chain = crate::crypto::megolm::SenderChain::rotated(generation);
+        let blob = self.encrypt_at_rest(&chain.to_json()?);
+        tx.execute(
+            "INSERT INTO my_sender_keys (group_id, state_blob, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(group_id) DO UPDATE SET state_blob = excluded.state_blob, updated_at = excluded.updated_at",
+            params![&group_id[..], blob, chrono_time()],
+        )?;
+        tx.execute(
+            "INSERT INTO group_own_generation(group_id,gen) VALUES(?1,?2)
+            ON CONFLICT(group_id) DO UPDATE SET gen=MAX(gen,excluded.gen)",
+            params![&group_id[..], chain.gen() as i64],
+        )?;
+        Ok(())
+    }
 
     /// Insert or replace a `groups` row. `epoch=0` on initial create;
     /// callers bump it themselves on accepted MembershipUpdates.
@@ -1461,8 +2030,9 @@ impl MessageStore {
         )?;
         let row = stmt
             .query_row(params![&group_id[..]], group_row_from_db)
-            .ok();
-        Ok(row.and_then(|r| r.ok()))
+            .optional()?;
+        row.map(|r| r.map_err(|_| anyhow!("invalid stored group row")))
+            .transpose()
     }
 
     /// List all groups, oldest first.
@@ -1521,13 +2091,10 @@ impl MessageStore {
     }
 
     /// List a group's members as PeerId byte strings.
-    pub fn group_members(
-        &self,
-        group_id: &crate::protocol::GroupId,
-    ) -> Result<Vec<Vec<u8>>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT peer_id FROM group_members WHERE group_id = ?1 ORDER BY joined_at ASC")?;
+    pub fn group_members(&self, group_id: &crate::protocol::GroupId) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id FROM group_members WHERE group_id = ?1 ORDER BY joined_at ASC",
+        )?;
         let rows = stmt
             .query_map(params![&group_id[..]], |r| r.get::<_, Vec<u8>>(0))?
             .filter_map(|r| r.ok())
@@ -1601,7 +2168,7 @@ impl MessageStore {
             .prepare("SELECT state_blob FROM my_sender_keys WHERE group_id = ?1")?;
         let blob: Option<Vec<u8>> = stmt
             .query_row(params![&group_id[..]], |r| r.get(0))
-            .ok();
+            .optional()?;
         match blob {
             Some(b) => match self.decrypt_at_rest(&b) {
                 Ok(pt) => Ok(Some(pt)),
@@ -1643,7 +2210,7 @@ impl MessageStore {
         )?;
         let blob: Option<Vec<u8>> = stmt
             .query_row(params![&group_id[..], peer_id], |r| r.get(0))
-            .ok();
+            .optional()?;
         match blob {
             Some(b) => match self.decrypt_at_rest(&b) {
                 Ok(pt) => Ok(Some(pt)),
@@ -1692,13 +2259,20 @@ impl MessageStore {
         let row = stmt
             .query_row(params![&group_id[..], peer_id], |r| {
                 Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
                 ))
             })
-            .ok();
-        Ok(row.unwrap_or((0, 0, Vec::new())))
+            .optional()?;
+        let Some((epoch, generation, key)) = row else {
+            return Ok((0, 0, Vec::new()));
+        };
+        anyhow::ensure!(
+            epoch >= 0 && generation >= 0 && (key.is_empty() || key.len() == 32),
+            "invalid stored group watermark"
+        );
+        Ok((epoch as u64, generation as u64, key))
     }
 
     /// F21/F22 (WP-G): install a peer's verified sender-chain bundle AND advance
@@ -1716,9 +2290,29 @@ impl MessageStore {
         gen: u64,
         verify_pub: &[u8],
     ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.their_sender_key_install_in(
+            &tx,
+            group_id,
+            peer_id,
+            state_plaintext,
+            (epoch, gen, verify_pub),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn their_sender_key_install_in(
+        &self,
+        tx: &Connection,
+        group_id: &crate::protocol::GroupId,
+        peer_id: &[u8],
+        state_plaintext: &[u8],
+        watermark: (u64, u64, &[u8]),
+    ) -> Result<()> {
+        let (epoch, gen, verify_pub) = watermark;
         let blob = self.encrypt_at_rest(state_plaintext);
         let now = chrono_time();
-        let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO their_sender_keys
              (group_id, peer_id, state_blob, updated_at)
@@ -1734,9 +2328,20 @@ impl MessageStore {
                  gen = excluded.gen,
                  verify_pub = excluded.verify_pub,
                  updated_at = excluded.updated_at",
-            params![&group_id[..], peer_id, epoch as i64, gen as i64, verify_pub, now],
+            params![
+                &group_id[..],
+                peer_id,
+                epoch as i64,
+                gen as i64,
+                verify_pub,
+                now
+            ],
         )?;
-        tx.commit()?;
+        let index = crate::crypto::megolm::ReceiverChain::from_json(state_plaintext)?.next_index();
+        tx.execute(
+            "UPDATE their_sender_watermarks SET next_index=?3 WHERE group_id=?1 AND peer_id=?2",
+            params![&group_id[..], peer_id, index],
+        )?;
         Ok(())
     }
 
@@ -1794,7 +2399,7 @@ impl MessageStore {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Load all messages in a group, oldest first. Rows whose at-rest
+    /// Load the latest 500 live messages in a group, oldest first. Rows whose at-rest
     /// blob fails to decrypt are silently skipped (same policy as
     /// `get_messages`).
     pub fn group_messages_get(
@@ -1804,11 +2409,11 @@ impl MessageStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, group_id, sender, ciphertext, timestamp, ttl
              FROM group_messages
-             WHERE group_id = ?1
-             ORDER BY timestamp ASC",
+             WHERE group_id = ?1 AND timestamp + ttl > ?2
+             ORDER BY timestamp DESC, id DESC LIMIT 500",
         )?;
-        let rows: Vec<_> = stmt
-            .query_map(params![&group_id[..]], |r| {
+        let mut rows: Vec<_> = stmt
+            .query_map(params![&group_id[..], chrono_time()], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -1842,6 +2447,7 @@ impl MessageStore {
                 })
             })
             .collect();
+        rows.reverse();
         Ok(rows)
     }
 
@@ -1967,15 +2573,13 @@ fn subnet24_of(multiaddr: &str) -> Option<String> {
 /// Inflate a `groups` row from SQL. Outer `Result` is sqlite's; inner
 /// `Result` flags a bad-shape `group_id` blob length so the caller can
 /// drop the row instead of panicking.
-fn group_row_from_db(
-    r: &rusqlite::Row,
-) -> rusqlite::Result<Result<crate::protocol::GroupRow, ()>> {
+fn group_row_from_db(r: &rusqlite::Row) -> rusqlite::Result<Result<crate::protocol::GroupRow, ()>> {
     let gid_bytes: Vec<u8> = r.get(0)?;
     let name: String = r.get(1)?;
     let founder_pid: Vec<u8> = r.get(2)?;
     let epoch: i64 = r.get(3)?;
     let created_at: i64 = r.get(4)?;
-    if gid_bytes.len() != 32 {
+    if gid_bytes.len() != 32 || epoch < 0 {
         return Ok(Err(()));
     }
     let mut group_id = [0u8; 32];
@@ -2040,6 +2644,311 @@ fn dek_fingerprint_tag(dek: &[u8; 32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_tail_and_cursor_keep_equal_timestamps_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let now = chrono_time();
+        for i in 0..521 {
+            store
+                .store_message(b"alice", b"bob", i.to_string().as_bytes(), 3600)
+                .unwrap();
+        }
+        store
+            .conn
+            .execute("UPDATE messages SET timestamp = ?1", [now])
+            .unwrap();
+        let tail = store.get_conversation(b"alice", b"bob", 500).unwrap();
+        assert_eq!(tail.len(), 500);
+        assert_eq!(tail.first().unwrap().id, 22);
+        assert_eq!(tail.last().unwrap().id, 521);
+        let mut ids = Vec::new();
+        let mut before = None;
+        loop {
+            let page = store
+                .get_conversation_before(b"alice", b"bob", 60, before)
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            before = page.first().map(|m| (m.timestamp, m.id));
+            ids.extend(page.into_iter().map(|m| m.id));
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=521).collect::<Vec<_>>());
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET timestamp = ?1, ttl = 1 WHERE id = 521",
+                [now - 2],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_conversation(b"alice", b"bob", 1).unwrap()[0].id,
+            520
+        );
+        assert_eq!(
+            store.last_incoming_message_id(b"bob", b"alice").unwrap(),
+            520
+        );
+    }
+
+    #[test]
+    fn group_history_is_bounded_live_and_stably_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        let group = [9; 32];
+        for i in 0..503 {
+            store
+                .group_message_store(&group, b"alice", i.to_string().as_bytes(), 3600)
+                .unwrap();
+        }
+        store
+            .conn
+            .execute("UPDATE group_messages SET timestamp = ?1", [chrono_time()])
+            .unwrap();
+        let rows = store.group_messages_get(&group).unwrap();
+        assert_eq!(rows.len(), 500);
+        assert_eq!(rows.first().unwrap().id, 4);
+        assert_eq!(rows.last().unwrap().id, 503);
+        store
+            .conn
+            .execute(
+                "UPDATE group_messages SET timestamp = ?1, ttl = 1 WHERE id = 503",
+                [chrono_time() - 2],
+            )
+            .unwrap();
+        assert_eq!(
+            store.group_messages_get(&group).unwrap().last().unwrap().id,
+            502
+        );
+        store.cleanup_expired().unwrap();
+        let expired: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM group_messages WHERE id = 503",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired, 0);
+    }
+
+    #[test]
+    fn dm_receive_transaction_rolls_back_at_every_write_and_reopens() {
+        for table in [
+            "dm_receipts",
+            "ratchet_sessions",
+            "messages",
+            "my_otpks",
+            "contacts",
+            "commit",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+            store.save_session(b"alice", b"old-state").unwrap();
+            let otpk = store.add_my_otpk(&[5; 32], &[6; 32], &[7; 64]).unwrap();
+            store.pop_unused_otpk().unwrap().unwrap();
+            if table == "commit" {
+                store.conn.execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     CREATE TABLE fault_parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE fault_child (id INTEGER REFERENCES fault_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER reject_write AFTER INSERT ON messages BEGIN INSERT INTO fault_child VALUES (1); END;",
+                ).unwrap();
+            } else {
+                let op = if table == "my_otpks" {
+                    "DELETE"
+                } else {
+                    "INSERT"
+                };
+                store.conn.execute_batch(&format!(
+                    "CREATE TRIGGER reject_write BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                )).unwrap();
+            }
+            assert!(
+                store
+                    .commit_received_dm(
+                        b"alice",
+                        b"bob",
+                        b"payload",
+                        b"hello",
+                        Some(b"new-state"),
+                        Some(otpk),
+                        chrono_time() + 600
+                    )
+                    .is_err(),
+                "{table}"
+            );
+            assert_eq!(
+                store.load_session(b"alice").unwrap().unwrap(),
+                b"old-state",
+                "{table}"
+            );
+            assert!(store.get_messages(b"bob").unwrap().is_empty(), "{table}");
+            assert!(
+                !store.has_dm_receipt(b"alice", b"bob", b"payload").unwrap(),
+                "{table}"
+            );
+            assert!(store.load_otpk_private(otpk).unwrap().is_some(), "{table}");
+            store
+                .conn
+                .execute_batch("DROP TRIGGER reject_write;")
+                .unwrap();
+            drop(store);
+            let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+            assert!(
+                store
+                    .commit_received_dm(
+                        b"alice",
+                        b"bob",
+                        b"payload",
+                        b"hello",
+                        Some(b"new-state"),
+                        Some(otpk),
+                        chrono_time() + 600
+                    )
+                    .unwrap(),
+                "{table}"
+            );
+            drop(store);
+            let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+            assert!(store.has_dm_receipt(b"alice", b"bob", b"payload").unwrap());
+            assert!(!store.has_dm_receipt(b"eve", b"bob", b"payload").unwrap());
+            assert!(!store.has_dm_receipt(b"alice", b"eve", b"payload").unwrap());
+            assert!(!store
+                .has_dm_receipt(b"alice", b"bob", b"other-payload")
+                .unwrap());
+            assert!(!store
+                .commit_received_dm(
+                    b"alice",
+                    b"bob",
+                    b"payload",
+                    b"duplicate",
+                    Some(b"stale-state"),
+                    Some(otpk),
+                    chrono_time() + 600
+                )
+                .unwrap());
+            assert_eq!(store.load_session(b"alice").unwrap().unwrap(), b"new-state");
+            let messages = store.get_messages(b"bob").unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].ciphertext, b"hello");
+            assert!(store.load_otpk_private(otpk).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn dm_send_transactions_keep_original_intent_and_expiry_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_queue BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(store.queue_dm(b"alice", b"bob", b"hello", 600).is_err());
+        assert!(store.get_messages(b"bob").unwrap().is_empty());
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_queue;")
+            .unwrap();
+        let id = store.queue_dm(b"alice", b"bob", b"hello", 600).unwrap();
+        let expiry = store.outbox_expires_at(id).unwrap();
+        store.save_session(b"bob", b"old-state").unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_prepare BEFORE INSERT ON ratchet_sessions BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(store
+            .prepare_outbox_dm(id, b"bob", b"immutable-wire", b"new-state")
+            .is_err());
+        assert_eq!(store.load_session(b"bob").unwrap().unwrap(), b"old-state");
+        assert_eq!(
+            store.outbox_get_for(b"bob").unwrap(),
+            [(id, b"hello".to_vec(), false)]
+        );
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_prepare;")
+            .unwrap();
+        store
+            .prepare_outbox_dm(id, b"bob", b"immutable-wire", b"new-state")
+            .unwrap();
+        assert_eq!(store.outbox_expires_at(id).unwrap(), expiry);
+        assert!(store
+            .prepare_outbox_dm(id, b"bob", b"different-wire", b"other-state")
+            .is_err());
+        drop(store);
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        assert_eq!(
+            store.outbox_get_for(b"bob").unwrap(),
+            [(id, b"immutable-wire".to_vec(), true)]
+        );
+        assert_eq!(store.get_messages(b"bob").unwrap().len(), 1);
+        let blob: Vec<u8> = store
+            .conn
+            .query_row("SELECT ciphertext FROM outbox WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!contains_subslice(&blob, b"immutable-wire"));
+    }
+
+    #[test]
+    fn dm_receipts_migrate_v2_preserve_alias_and_reject_expired_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        store
+            .add_contact(b"alice", b"key", Some("My friend"))
+            .unwrap();
+        store.save_session(b"alice", b"winning-session").unwrap();
+        store
+            .conn
+            .execute_batch("DROP TABLE dm_receipts; PRAGMA user_version = 2;")
+            .unwrap();
+        drop(store);
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            10
+        );
+        assert!(store
+            .commit_received_dm(
+                b"alice",
+                b"bob",
+                b"expired",
+                b"hello",
+                None,
+                None,
+                chrono_time() - 1
+            )
+            .is_err());
+        assert!(!store.has_dm_receipt(b"alice", b"bob", b"expired").unwrap());
+        // A simultaneous-init throwaway message commits without replacing the winner's session.
+        store
+            .commit_received_dm(
+                b"alice",
+                b"bob",
+                b"payload",
+                b"hello",
+                None,
+                None,
+                chrono_time() + 600,
+            )
+            .unwrap();
+        assert_eq!(
+            store.load_session(b"alice").unwrap().unwrap(),
+            b"winning-session"
+        );
+        assert_eq!(
+            store.get_contacts().unwrap()[0].2.as_deref(),
+            Some("My friend")
+        );
+        store.delete_contact(b"alice").unwrap();
+        assert!(
+            store.has_dm_receipt(b"alice", b"bob", b"payload").unwrap(),
+            "deleted history must not resurrect on retry"
+        );
+    }
+
     use tempfile::tempdir;
 
     fn test_dek() -> [u8; 32] {
@@ -2092,18 +3001,27 @@ mod tests {
         // Set, read back.
         let ek = vec![42u8; 1184];
         store.save_pq_prekey(&peer, &ek).unwrap();
-        assert_eq!(store.load_pq_prekey(&peer).unwrap().as_deref(), Some(&ek[..]));
+        assert_eq!(
+            store.load_pq_prekey(&peer).unwrap().as_deref(),
+            Some(&ek[..])
+        );
 
         // X25519 rotation must preserve the PQ key (UPSERT semantics).
         let pubkey2 = [4u8; 32];
         let sig2 = [5u8; 64];
         store.save_prekey(&peer, &pubkey2, &sig2).unwrap();
-        assert_eq!(store.load_pq_prekey(&peer).unwrap().as_deref(), Some(&ek[..]));
+        assert_eq!(
+            store.load_pq_prekey(&peer).unwrap().as_deref(),
+            Some(&ek[..])
+        );
 
         // PQ rotation: latest wins.
         let ek2 = vec![99u8; 1184];
         store.save_pq_prekey(&peer, &ek2).unwrap();
-        assert_eq!(store.load_pq_prekey(&peer).unwrap().as_deref(), Some(&ek2[..]));
+        assert_eq!(
+            store.load_pq_prekey(&peer).unwrap().as_deref(),
+            Some(&ek2[..])
+        );
     }
 
     #[test]
@@ -2236,7 +3154,9 @@ mod tests {
             .conn
             .prepare("SELECT state_blob FROM ratchet_sessions WHERE peer_id = ?1")
             .unwrap();
-        let raw: Vec<u8> = stmt.query_row(params![&peer[..]], |row| row.get(0)).unwrap();
+        let raw: Vec<u8> = stmt
+            .query_row(params![&peer[..]], |row| row.get(0))
+            .unwrap();
         assert!(
             !contains_subslice(&raw, secret_text),
             "ratchet_sessions.state_blob still contains plaintext — encryption-at-rest broken"
@@ -2274,7 +3194,9 @@ mod tests {
         let sender = [1u8; 38];
         let recipient = [2u8; 38];
         let marker = b"unique-plaintext-marker-blorbo";
-        store.store_message(&sender, &recipient, marker, 60).unwrap();
+        store
+            .store_message(&sender, &recipient, marker, 60)
+            .unwrap();
 
         // Raw row must not contain the marker.
         let mut stmt = store
@@ -2340,7 +3262,10 @@ mod tests {
         let (got_wire_id, got_wire, got_wire_wire) = &queued[1];
         assert_eq!(*got_plain_id, plain_id);
         assert_eq!(got_plain.as_slice(), b"plaintext one");
-        assert!(!got_plain_wire, "plaintext rows must report is_wire_bytes=false");
+        assert!(
+            !got_plain_wire,
+            "plaintext rows must report is_wire_bytes=false"
+        );
         assert_eq!(*got_wire_id, wire_id);
         assert_eq!(got_wire.as_slice(), b"opaque-protocol-message-bytes");
         assert!(got_wire_wire, "wire rows must report is_wire_bytes=true");
@@ -2356,12 +3281,12 @@ mod tests {
 
         // peer_id is HMAC-tagged at rest (F12), so a by-peer filter on
         // the raw peer would no longer match; the single row is enough.
-        let mut stmt = store
-            .conn
-            .prepare("SELECT ciphertext FROM outbox")
-            .unwrap();
+        let mut stmt = store.conn.prepare("SELECT ciphertext FROM outbox").unwrap();
         let raw: Vec<u8> = stmt.query_row([], |row| row.get(0)).unwrap();
-        assert!(!contains_subslice(&raw, marker), "outbox ciphertext leaks plaintext");
+        assert!(
+            !contains_subslice(&raw, marker),
+            "outbox ciphertext leaks plaintext"
+        );
         assert_eq!(raw[0], AT_REST_VERSION);
     }
 
@@ -2381,6 +3306,11 @@ mod tests {
             .execute("UPDATE outbox SET created_at = 0", [])
             .unwrap();
 
+        // Selection must exclude expired work before the hourly sweep runs.
+        assert!(store.outbox_get_for(&peer).unwrap().is_empty());
+        let live_id = store.outbox_add(&peer, b"live", 60).unwrap();
+        assert_eq!(store.outbox_get_for(&peer).unwrap()[0].0, live_id);
+        store.outbox_delete(live_id).unwrap();
         let deleted = store.outbox_cleanup_expired().unwrap();
         assert_eq!(deleted, 1);
         assert!(store.outbox_get_for(&peer).unwrap().is_empty());
@@ -2480,23 +3410,22 @@ mod tests {
             .mailbox_drop_record(&recip, 12345, b"ciphertext-bytes", now + 86400)
             .unwrap();
 
-        // Initially the row is its own most-recent publish — not due for
-        // republish if threshold is 0 seconds (last_published_at == now).
-        let due = store.mailbox_drops_due_for_republish(0).unwrap();
+        // A fresh row is not due within the republish interval. Do not rely
+        // on the wall clock staying in the same second during this test.
+        let due = store.mailbox_drops_due_for_republish(3600).unwrap();
         assert!(due.iter().all(|(rid, ..)| *rid != id));
 
         // After a long-enough threshold it shows up.
         let due = store.mailbox_drops_due_for_republish(-10).unwrap();
         assert!(due.iter().any(|(rid, ..)| *rid == id));
-        let (_, got_recip, got_slot, got_ct) =
-            due.iter().find(|(rid, ..)| *rid == id).unwrap();
+        let (_, got_recip, got_slot, got_ct) = due.iter().find(|(rid, ..)| *rid == id).unwrap();
         assert_eq!(got_recip, &recip[..]);
         assert_eq!(*got_slot, 12345);
         assert_eq!(got_ct, b"ciphertext-bytes");
 
         // Mark republished — last_published_at advances.
         store.mailbox_drop_touch(id).unwrap();
-        let due = store.mailbox_drops_due_for_republish(0).unwrap();
+        let due = store.mailbox_drops_due_for_republish(3600).unwrap();
         assert!(due.iter().all(|(rid, ..)| *rid != id));
 
         // ACK removes from due-list.
@@ -2590,7 +3519,10 @@ mod tests {
             .execute("UPDATE messages SET ciphertext = X'00010203'", [])
             .unwrap();
         let history = store.get_recent_messages(10).unwrap();
-        assert!(history.is_empty(), "corrupted row must be filtered, not error");
+        assert!(
+            history.is_empty(),
+            "corrupted row must be filtered, not error"
+        );
     }
 
     #[test]
@@ -2615,7 +3547,10 @@ mod tests {
         {
             let store = MessageStore::open(dir.path(), [1u8; 32]).unwrap();
             store.save_session(&[7u8; 38], b"data").unwrap();
-            store.conn.execute("DELETE FROM dek_fingerprint", []).unwrap(); // simulate pre-F14
+            store
+                .conn
+                .execute("DELETE FROM dek_fingerprint", [])
+                .unwrap(); // simulate pre-F14
         }
         // Wrong DEK: trial-decrypt fails → refuse to seed (fail closed).
         assert!(
@@ -2631,8 +3566,14 @@ mod tests {
 
     #[test]
     fn subnet24_of_buckets_ipv4_and_skips_dns() {
-        assert_eq!(subnet24_of("/ip4/1.2.3.4/tcp/4001").as_deref(), Some("1.2.3"));
-        assert_eq!(subnet24_of("/ip4/10.0.0.99/udp/1").as_deref(), Some("10.0.0"));
+        assert_eq!(
+            subnet24_of("/ip4/1.2.3.4/tcp/4001").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            subnet24_of("/ip4/10.0.0.99/udp/1").as_deref(),
+            Some("10.0.0")
+        );
         assert_eq!(subnet24_of("/dns4/relay.example/tcp/443"), None);
         assert_eq!(
             subnet24_of("/ip6/2001:db8:abcd::1/tcp/4001").as_deref(),
@@ -2717,11 +3658,16 @@ mod tests {
         assert_eq!(row.epoch, 0);
 
         // Upsert with new epoch + name; row is updated in place.
-        store.group_upsert(&g, "team-alpha-v2", &[1u8; 38], 3).unwrap();
+        store
+            .group_upsert(&g, "team-alpha-v2", &[1u8; 38], 3)
+            .unwrap();
         let row2 = store.group_get(&g).unwrap().expect("present");
         assert_eq!(row2.name, "team-alpha-v2");
         assert_eq!(row2.epoch, 3);
-        assert_eq!(row2.created_at, row.created_at, "created_at preserved on upsert");
+        assert_eq!(
+            row2.created_at, row.created_at,
+            "created_at preserved on upsert"
+        );
     }
 
     #[test]
@@ -2742,7 +3688,11 @@ mod tests {
         store.group_upsert(&g, "hijacked", &attacker, 0).unwrap();
 
         let row = store.group_get(&g).unwrap().expect("present");
-        assert_eq!(row.founder_pid, real_founder.to_vec(), "founder must be write-once");
+        assert_eq!(
+            row.founder_pid,
+            real_founder.to_vec(),
+            "founder must be write-once"
+        );
         assert_eq!(row.epoch, 5, "epoch must never be lowered by a re-create");
     }
 
@@ -2751,8 +3701,9 @@ mod tests {
         // F21/F22: a peer with no prior SKD returns the floor, never panics.
         let dir = tempdir().unwrap();
         let store = MessageStore::open(dir.path(), test_dek()).unwrap();
-        let (epoch, gen, vp) =
-            store.their_sender_watermark_get(&gid(0x5A), &[7u8; 38]).unwrap();
+        let (epoch, gen, vp) = store
+            .their_sender_watermark_get(&gid(0x5A), &[7u8; 38])
+            .unwrap();
         assert_eq!((epoch, gen), (0, 0));
         assert!(vp.is_empty());
     }
@@ -2763,17 +3714,21 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = MessageStore::open(dir.path(), test_dek()).unwrap();
         let g = gid(0x5B);
+        let state = crate::crypto::megolm::ReceiverChain::from_bundle(
+            &crate::crypto::megolm::SenderChain::new().current_bundle(),
+        )
+        .to_json()
+        .unwrap();
         let peer = [8u8; 38];
         let vp = [0xABu8; 32];
         store
-            .their_sender_key_install_atomic(&g, &peer, b"chain-json", 3, 5, &vp)
+            .their_sender_key_install_atomic(&g, &peer, &state, 3, 5, &vp)
             .unwrap();
         assert_eq!(
             store.their_sender_key_load(&g, &peer).unwrap().unwrap(),
-            b"chain-json".to_vec()
+            state.clone()
         );
-        let (epoch, gen, got_vp) =
-            store.their_sender_watermark_get(&g, &peer).unwrap();
+        let (epoch, gen, got_vp) = store.their_sender_watermark_get(&g, &peer).unwrap();
         assert_eq!((epoch, gen), (3, 5));
         assert_eq!(got_vp, vp.to_vec());
     }
@@ -2785,14 +3740,23 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = MessageStore::open(dir.path(), test_dek()).unwrap();
         let g = gid(0x5E);
+        let state = crate::crypto::megolm::ReceiverChain::from_bundle(
+            &crate::crypto::megolm::SenderChain::new().current_bundle(),
+        )
+        .to_json()
+        .unwrap();
         let peer = [11u8; 38];
         store
-            .their_sender_key_install_atomic(&g, &peer, b"c", 2, 3, &[2u8; 32])
+            .their_sender_key_install_atomic(&g, &peer, &state, 2, 3, &[2u8; 32])
             .unwrap();
         store.their_sender_key_delete(&g, &peer).unwrap();
         assert!(store.their_sender_key_load(&g, &peer).unwrap().is_none());
         let (e, gn, _) = store.their_sender_watermark_get(&g, &peer).unwrap();
-        assert_eq!((e, gn), (2, 3), "watermark retained across per-member delete");
+        assert_eq!(
+            (e, gn),
+            (2, 3),
+            "watermark retained across per-member delete"
+        );
     }
 
     #[test]
@@ -2814,10 +3778,15 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = MessageStore::open(dir.path(), test_dek()).unwrap();
         let g = gid(0x5D);
+        let state = crate::crypto::megolm::ReceiverChain::from_bundle(
+            &crate::crypto::megolm::SenderChain::new().current_bundle(),
+        )
+        .to_json()
+        .unwrap();
         let peer = [10u8; 38];
         store.group_upsert(&g, "g", &[1u8; 38], 0).unwrap();
         store
-            .their_sender_key_install_atomic(&g, &peer, b"c", 1, 1, &[1u8; 32])
+            .their_sender_key_install_atomic(&g, &peer, &state, 1, 1, &[1u8; 32])
             .unwrap();
         store.group_leave_epoch_record(&g, &peer, 1).unwrap();
         store.group_forget(&g).unwrap();
@@ -2835,7 +3804,9 @@ mod tests {
         let peer = [12u8; 38];
         {
             let store = MessageStore::open(dir.path(), test_dek()).unwrap();
-            store.their_sender_key_save(&g, &peer, b"legacy-chain").unwrap();
+            store
+                .their_sender_key_save(&g, &peer, b"legacy-chain")
+                .unwrap();
             // Force the WP-G backfill to re-run on next open (simulate pre-WP-G db).
             store.conn.execute("PRAGMA user_version = 1", []).unwrap();
             // Remove the watermark the install path would have created, leaving a
@@ -2846,10 +3817,12 @@ mod tests {
                 .unwrap();
         }
         let store = MessageStore::open(dir.path(), test_dek()).unwrap();
-        let (epoch, gen, vp) =
-            store.their_sender_watermark_get(&g, &peer).unwrap();
+        let (epoch, gen, vp) = store.their_sender_watermark_get(&g, &peer).unwrap();
         assert_eq!((epoch, gen), (0, 0));
-        assert!(vp.is_empty(), "legacy backfill seeds empty verify_pub (accept-and-seed)");
+        assert!(
+            vp.is_empty(),
+            "legacy backfill seeds empty verify_pub (accept-and-seed)"
+        );
     }
 
     #[test]
@@ -2857,7 +3830,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = MessageStore::open(dir.path(), test_dek()).unwrap();
         store.group_upsert(&gid(1), "first", &[1u8; 38], 0).unwrap();
-        store.group_upsert(&gid(2), "second", &[2u8; 38], 0).unwrap();
+        store
+            .group_upsert(&gid(2), "second", &[2u8; 38], 0)
+            .unwrap();
         let list = store.group_list().unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "first");
@@ -2925,7 +3900,10 @@ mod tests {
             )
             .unwrap();
         assert_ne!(raw, plaintext, "state_blob must be ciphertext on disk");
-        assert!(raw.len() > plaintext.len(), "AEAD adds nonce + tag overhead");
+        assert!(
+            raw.len() > plaintext.len(),
+            "AEAD adds nonce + tag overhead"
+        );
     }
 
     #[test]
@@ -2936,7 +3914,9 @@ mod tests {
         let alice = [0xAAu8; 38];
         let bob = [0xBBu8; 38];
 
-        store.their_sender_key_save(&g, &alice, b"alice-chain").unwrap();
+        store
+            .their_sender_key_save(&g, &alice, b"alice-chain")
+            .unwrap();
         store.their_sender_key_save(&g, &bob, b"bob-chain").unwrap();
         assert_eq!(
             store.their_sender_key_load(&g, &alice).unwrap().as_deref(),
@@ -2982,7 +3962,9 @@ mod tests {
         let g = gid(0xEF);
         let alice = [0xAAu8; 38];
         let plaintext = b"sensitive group chat content";
-        store.group_message_store(&g, &alice, plaintext, 60).unwrap();
+        store
+            .group_message_store(&g, &alice, plaintext, 60)
+            .unwrap();
 
         let raw: Vec<u8> = store
             .conn
@@ -3010,8 +3992,12 @@ mod tests {
         store.group_upsert(&g, "g", &me, 0).unwrap();
         store.group_member_add(&g, &me).unwrap();
         store.my_sender_key_save(&g, b"my-chain").unwrap();
-        store.their_sender_key_save(&g, &[0xBBu8; 38], b"their-chain").unwrap();
-        store.group_message_store(&g, &me, b"historical msg", 60).unwrap();
+        store
+            .their_sender_key_save(&g, &[0xBBu8; 38], b"their-chain")
+            .unwrap();
+        store
+            .group_message_store(&g, &me, b"historical msg", 60)
+            .unwrap();
 
         store.group_forget(&g).unwrap();
 

@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ME55 — кратко</title>
+<style>
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    max-width: 760px;
+    margin: 40px auto;
+    padding: 0 20px;
+    line-height: 1.55;
+    color: #1c1c1e;
+    background: #fff;
+  }
+  h1 { font-size: 26px; margin-bottom: 4px; }
+  h2 { font-size: 19px; margin-top: 32px; border-bottom: 1px solid #e5e5ea; padding-bottom: 6px; }
+  .lead { color: #555; font-size: 16px; margin-top: 0; }
+  ul { padding-left: 0; list-style: none; }
+  li { margin: 10px 0; }
+  li b { color: #000; }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; font-size: 14px; }
+  th, td { border: 1px solid #e0e0e0; padding: 8px 10px; text-align: left; }
+  th { background: #f5f5f7; }
+  td.c { text-align: center; }
+  .yes { color: #1a8c3c; font-weight: 600; }
+  .no  { color: #c0392b; }
+  .part { color: #b8860b; }
+  .note {
+    background: #fff8e6;
+    border: 1px solid #f0e0a0;
+    border-radius: 8px;
+    padding: 12px 14px;
+    font-size: 14px;
+    color: #5a4a00;
+    margin-top: 28px;
+  }
+  footer { color: #888; font-size: 13px; margin-top: 24px; }
+</style>
+</head>
+<body>
+
+<h1>ME55 — что это</h1>
+<p class="lead">Мессенджер без серверов и без регистрации. Сообщения идут напрямую от тебя к собеседнику.</p>
+
+<h2>Чем отличается</h2>
+<ul>
+  <li><b>Нет аккаунта.</b> Ни номера телефона, ни email. Твоя личность — это файл на устройстве. Блокировать нечего.</li>
+  <li><b>Нет компании посередине.</b> Сообщения не проходят через чужой сервер. Некому отдать переписку или отключить тебя.</li>
+  <li><b>Шифрование по умолчанию.</b> Тот же протокол, что и в Signal (Double Ratchet). Читать переписку может только собеседник.</li>
+  <li><b>Защита от квантовых компьютеров.</b> Добавлен алгоритм ML-KEM-768. Перехваченное сегодня не расшифруют и в будущем.</li>
+  <li><b>Прячется не только текст, но и кто кому пишет</b> (sealed sender).</li>
+  <li><b>Трафик можно замаскировать.</b> Со стороны не видно, что это мессенджер — помогает обходить блокировки.</li>
+  <li><b>Работает, когда собеседник офлайн.</b> Сообщение ждёт его зашифрованным и приходит, когда он появится в сети.</li>
+  <li><b>Группы тоже зашифрованы.</b></li>
+  <li><b>Данные на диске зашифрованы</b> ключом из системного хранилища (Windows / macOS).</li>
+  <li><b>Открытый код, лицензия MIT.</b> Любой может проверить, что внутри.</li>
+</ul>
+
+<h2>Сравнение</h2>
+<table>
+  <tr>
+    <th>Возможность</th><th>ME55</th><th>WhatsApp</th><th>Telegram</th><th>Signal</th>
+  </tr>
+  <tr>
+    <td>Работает без серверов компании</td>
+    <td class="c yes">да</td><td class="c no">нет</td><td class="c no">нет</td><td class="c no">нет</td>
+  </tr>
+  <tr>
+    <td>Без номера телефона / email</td>
+    <td class="c yes">да</td><td class="c no">номер</td><td class="c no">номер</td><td class="c no">номер</td>
+  </tr>
+  <tr>
+    <td>Шифрование по умолчанию</td>
+    <td class="c yes">да</td><td class="c yes">да</td><td class="c part">только «секретные»</td><td class="c yes">да</td>
+  </tr>
+  <tr>
+    <td>Аккаунт можно заблокировать</td>
+    <td class="c yes">нечего</td><td class="c no">да</td><td class="c no">да</td><td class="c no">да</td>
+  </tr>
+  <tr>
+    <td>Защита от квантовых компьютеров</td>
+    <td class="c yes">да</td><td class="c no">нет</td><td class="c no">нет</td><td class="c yes">да</td>
+  </tr>
+  <tr>
+    <td>Скрывает, кто кому пишет</td>
+    <td class="c yes">да</td><td class="c part">частично</td><td class="c no">нет</td><td class="c yes">да</td>
+  </tr>
+  <tr>
+    <td>Маскировка трафика / обход блокировок</td>
+    <td class="c yes">да</td><td class="c no">нет</td><td class="c part">частично</td><td class="c part">частично</td>
+  </tr>
+  <tr>
+    <td>Зашифрованные группы</td>
+    <td class="c yes">да</td><td class="c yes">да</td><td class="c part">только «секретные»</td><td class="c yes">да</td>
+  </tr>
+  <tr>
+    <td>Полностью открытый код</td>
+    <td class="c yes">да</td><td class="c no">нет</td><td class="c part">только клиент</td><td class="c yes">да</td>
+  </tr>
+</table>
+
+<div class="note">
+  ⚠️ Проект ещё не проходил внешний аудит безопасности. Криптоядро готово и работает (десктоп — Windows; Android — в процессе). Для критичных задач полагаться рано.
+</div>
+
+<footer>Open-source · лицензия MIT</footer>
+
+</body>
+</html>

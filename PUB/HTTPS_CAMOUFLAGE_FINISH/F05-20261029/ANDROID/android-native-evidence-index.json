@@ -1,0 +1,552 @@
+[
+  {
+    "file": "android-activity-events.txt",
+    "sha256": "d631da28e425538cea2e0fc4b7f57fef4bf9d90b98474ee33d8028c8890a9ab9",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-activity-recreate.exit",
+    "sha256": "13bf7b3039c63bf5a50491fa3cfd8eb4e699d1ba1436315aef9cbe5711530354",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-activity-recreate.log",
+    "sha256": "e24ec99dab728bce4bf52149afe7a583e9d177e2225eb33d0e695ae047206c2c",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-activity-recreated.json",
+    "sha256": "8e37fa81258d28a1fe361be938b8e380bd229c35877a86a4caf6fabe0c64079e",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-activity-recreated.xml",
+    "sha256": "65b9884bfef31eb3b8aabe017ce6095d7967a405bb236cabd0ea71ec7b61e552",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-after-code.json",
+    "sha256": "d7d9da054390b53527905650abd666d2e536d8f97b2bbb29c142660c20fc359d",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-after-code.xml",
+    "sha256": "5fc800a20ebf9e0609cb7bf2ff81a078bf77fac1d256f5738f987f77d1bda8e5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-after-install.json",
+    "sha256": "77222f5e104017c284fc75354c2955f9f64ce281ecbd966813a6d1dc3a07627e",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-after-install.png",
+    "sha256": "3a64d8477506a4540d37246dab9d444da4578b41d2cac768947848077ae60c8b",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-after-install.xml",
+    "sha256": "d20939c94e8c0c5d64fafeb8f5697ff79a426a7585055896e295dc2898ed2c2f",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-artifacts.json",
+    "sha256": "4562cfe0c5b78cc37bdf6727fe8b01952cea9a48af8d328d837dfdfbf267fefe",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-background-budget.exit",
+    "sha256": "13bf7b3039c63bf5a50491fa3cfd8eb4e699d1ba1436315aef9cbe5711530354",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-budget.json",
+    "sha256": "3b61071451a5b98f670f902808693ac0a9d1e6f6a9ae722a800ca9fb38509b87",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-budget.log",
+    "sha256": "2672141a9f48804be16646f2b3420416665f68facbc89d9acb70252b54bcc03f",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-budget.ps1",
+    "sha256": "a4fc54ad18bf430e063304ebb4b73f99f082401ebdbad8c41743eb1be9635b33",
+    "classification": "REPRODUCTION_SCRIPT"
+  },
+  {
+    "file": "android-background-services-00.txt",
+    "sha256": "eb8883daf4e983376ad2b83d27bf3d9a8e890de00bb9680cc84335175acac72e",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-01.txt",
+    "sha256": "69a08942edee0228da13e5b46a18de8213112c118803ef5d7e445ba5eaf1ec1e",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-02.txt",
+    "sha256": "e7b9e7934ac57547bf45ffb9b1eef6f56ff21b776b97674ad38dc6d9899e8e35",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-03.txt",
+    "sha256": "54344380da4230e598f2b58929a3e809050bc670ccd200c525a26ab379b752fb",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-04.txt",
+    "sha256": "985764f6c93ea2b5033b54a78f38e0a662e5cb072c8df083ea02c519d47c1081",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-05.txt",
+    "sha256": "3a808efeca119a9a840f4a50b482e56392f94206815ca2d6e1632047a44b073b",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-06.txt",
+    "sha256": "bf1e2c59aceaaf8dc0c268c809a58a611a7add84ae3c74bfb52153eae03447b2",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-07.txt",
+    "sha256": "001d31b12269537a921af14a5f601ad5219ed746932a4fb2d1e338d85ae22624",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-08.txt",
+    "sha256": "05ea2b08ed6469332e75656c48e9fba3ebc4e4f3b019f2607962ce564a50881e",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-09.txt",
+    "sha256": "d93754b319f1f956ce997f7c2e88da96221794f70941b7621a3e0a13fa40d8d7",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-10.txt",
+    "sha256": "b1709085f6861b0696586c53ad5403c2ca799342b35685b16a57d70846549c55",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-11.txt",
+    "sha256": "1654eee09d2bbbdbc1b009351225529554742fad7d7f9af8ce82a7981530b7c3",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-12.txt",
+    "sha256": "c6c9da3577d74633f6721e31cdf184aad16c3d0f36b5fbfa1ca4b177c71d3944",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-13.txt",
+    "sha256": "a00dabc9b3be2c64907465a4fef85cf1420acbc06a6acc241926d7ad1d7cd298",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-14.txt",
+    "sha256": "32235e4dfe2e88b6ec604c39698db993f621b1577c76209794f93d97386b8f09",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-15.txt",
+    "sha256": "583b1215fa415e6d9f6f05b9b832f7a112f56f4d0a70c236a0b6150843d48cbc",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-16.txt",
+    "sha256": "7bbb82ed5ada3cebab93f8f05ab9a59871bbb5e05b465ef2ec2985f784db8a65",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-17.txt",
+    "sha256": "909b516b5c040968347909f8995858449d2465a5587ceef6015b47205661fb54",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-18.txt",
+    "sha256": "5e64c4586ae81a4fd681c61937d8adcd59dd458279ff53cb2e380b8b78a5bd90",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-19.txt",
+    "sha256": "b50162fbeb78a4a7e17cc2b737d9f2b393f84c324515e26a5507d13722618d2a",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-20.txt",
+    "sha256": "f729ec42b2d72e5b5ae4517269949d7304d75793884c5b2b704899aba43dc2a4",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-background-services-21.txt",
+    "sha256": "f468ebc843b78e3efa23bb2b6f53e025a2b3775295b4ef6b70aa3a54865e2162",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-before-code.xml",
+    "sha256": "5fc800a20ebf9e0609cb7bf2ff81a078bf77fac1d256f5738f987f77d1bda8e5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-before-ui.xml",
+    "sha256": "33a154a77149ce2cbb7a8910525f3e69717bb1f46ba516c46f254551c4c43aa8",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-dry-run-1.exit",
+    "sha256": "13bf7b3039c63bf5a50491fa3cfd8eb4e699d1ba1436315aef9cbe5711530354",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-dry-run-1.log",
+    "sha256": "dca80cc7318508f26870a2d3d765bdff8f26342e7bb228001515bf6d2099c90e",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-sources.json",
+    "sha256": "7723191b15b7e0e4b23b18f97f34934245b72d29a34bc2be12923e4ba2e1d178",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-unit-1.exit",
+    "sha256": "f1b2f662800122bed0ff255693df89c4487fbdcf453d3524a42d4ec20c3d9c04",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-unit-1.log",
+    "sha256": "bea620e80894e5d798efc70d8b940e98fa3f1a7e3d03401dd9892a0359521ec5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-unit-2.exit",
+    "sha256": "13bf7b3039c63bf5a50491fa3cfd8eb4e699d1ba1436315aef9cbe5711530354",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-unit-2.log",
+    "sha256": "8a749068e79e0a50dcbeb1a02d8f65b73c65224d625e28558ef16cd492f21a5a",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-budget-unit-2.xml",
+    "sha256": "5419a1757e84301d51e0e0a5343a740bf4717a7c0aa136f70c6dc97560c8b23f",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-candidate-badging.txt",
+    "sha256": "2e33ad743aef54216f0ec82a7471f7c9f0ce629cf7a050cabaab433a3dea78ab",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-candidate-libs.json",
+    "sha256": "5d9faaaf3d373e6647da7617533b0ccf3a05f8ff114df0b45738c200a9f7dccc",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-candidate-manifest.txt",
+    "sha256": "0d30acf2c74805732209cefd36919e41409717638fddc8e412480755379111c1",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-candidate-signature.txt",
+    "sha256": "b9c95bf9b3792ed8e1489d1f6c5bd23f95313dc4c4783893f5733f42ae297a52",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-capture.ps1",
+    "sha256": "484352467a8a961445fcdd572e809fab9819b2f5228e0bbf166651e3e529bddd",
+    "classification": "REPRODUCTION_SCRIPT"
+  },
+  {
+    "file": "android-code-resumed.json",
+    "sha256": "c71456a152846a6006967feadffcb47da720e878cee22817d8e0769cad7f103f",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-code-resumed.xml",
+    "sha256": "5fc800a20ebf9e0609cb7bf2ff81a078bf77fac1d256f5738f987f77d1bda8e5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-elf-proof.json",
+    "sha256": "9dbea66e91de7a0473ba3d33fb6c96ef697463e1307ff461a23f396f8a56f3c4",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-exit-info.txt",
+    "sha256": "defc9485a9c8f7c30d6f315a30360b09db1e7d574621f50d3d0df4ab21eb36ac",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-external-service-denied.txt",
+    "sha256": "2702042cbba936d203b0729427bec14e2ce5e42fb94aabfc029a960bc0f14ed0",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-code.json",
+    "sha256": "05acdd8d7c07caef1d7e375da57d772cba485f3cdad7f1c41f3671fbe06ede0a",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-code.xml",
+    "sha256": "5fc800a20ebf9e0609cb7bf2ff81a078bf77fac1d256f5738f987f77d1bda8e5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-https.json",
+    "sha256": "6e036651be99af768025ffd5c5a9441135fae6fb740b86d91bf3d3adbec82c29",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-https.png",
+    "sha256": "ca1637eb47d48c8ae1a6f656f5e8ef4e9229798ae6a7577a7e857f49c0529ed2",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-https.xml",
+    "sha256": "1fc73a5cc29b629b02dc507b213aa0599da901d5207dbe603bf380feace976ac",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-profile.json",
+    "sha256": "b5a8d99da4950acf05f592e5d44c5016129a2f81413cf96bf425f4532e81fa64",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-profile.xml",
+    "sha256": "8ef1d3543bcf01e3417276fa3ede96809ae4352f3bfe588d524b370bf4d23362",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-ready.json",
+    "sha256": "fe4a4223e77edbfb4721a99851041d21b2335c74cbba9631bd9ca5b37849c76b",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-ready.png",
+    "sha256": "21d97a98bebd85db187c467e64363366790f8fb170f84ca51b80113a4b819596",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-final-ready.xml",
+    "sha256": "5b6cfc4709aa8cf02af0141595f9cc522f97a0fb7abd211ba657885de7f1aa5c",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-applied.json",
+    "sha256": "f8c820066abaa25f5420006268aa9a3c71d921f489b08e735fd9ff99d0583f41",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-applied.png",
+    "sha256": "447eb02b232fd8c21fe52e0daffefb3039e5b9023b0429786cf76051ae2f91f5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-applied.xml",
+    "sha256": "fdf99864a2cc8d4be225b3de97f83da2c51d791d6dbad373717d12017173cdda",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-degraded.json",
+    "sha256": "362e6d6141e47cf47f1a0913165652db1b3461e6903fad67e4b6ffcb1fd30572",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-degraded.png",
+    "sha256": "447eb02b232fd8c21fe52e0daffefb3039e5b9023b0429786cf76051ae2f91f5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-degraded.xml",
+    "sha256": "1fc73a5cc29b629b02dc507b213aa0599da901d5207dbe603bf380feace976ac",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-persisted.json",
+    "sha256": "7b558ea4736d21d914ed1a945a33215309694cdfa5f9e8362954f96d095e3de9",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-persisted.png",
+    "sha256": "1c8372756a944bd0fd2f886dd52ebe0008fcb6091214675329aa10559974f07b",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-https-persisted.xml",
+    "sha256": "1fc73a5cc29b629b02dc507b213aa0599da901d5207dbe603bf380feace976ac",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-identity-comparison.json",
+    "sha256": "e7c8a671c594de40dc449f9c5820deeee81c14e1a03c2cefaf5cf62c5c991ee8",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-install-1.exit",
+    "sha256": "13bf7b3039c63bf5a50491fa3cfd8eb4e699d1ba1436315aef9cbe5711530354",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-install-1.log",
+    "sha256": "c4aa470acafcf8576c15b0f0b5ae7e852d1ec5413372d0e6a9272e788e1306d3",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-native-before.json",
+    "sha256": "bf53d727086bba0c8538d1f7a6d54a57cf2bcd758e8d302cf9095580da91be9f",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-native-summary.json",
+    "sha256": "15eb27f978faaa17314c96bdad98031b90d31cc32a5a3b83d6fee1506b93eb49",
+    "classification": "SANITIZED_EXPORTABLE"
+  },
+  {
+    "file": "android-package-after.txt",
+    "sha256": "28c9946096254e4e16032256510cc6ee16bd62407e48234906aebce60fd9cd74",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-profile-after.json",
+    "sha256": "98c3fa1b82f78320cc5c9dedb4da22862d081807c091baf667eeb632ec0cdef0",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-profile-after.xml",
+    "sha256": "f873e0734b14c2c828c71e2c8234477ba874509470fc695b21dd804483b25abc",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-profile-restarted.json",
+    "sha256": "c39ae8918ce938865950bb99bdc7fb3926b88eb1344d83609d3ffddc009b2ab3",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-profile-restarted.xml",
+    "sha256": "8ef1d3543bcf01e3417276fa3ede96809ae4352f3bfe588d524b370bf4d23362",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-recreation-activities.txt",
+    "sha256": "0df2500e9c0a48e18b4d0e62466b740bd5fa902ab1daa36b834ca10a8f6d678c",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-recreation-crash.txt",
+    "sha256": "5dbe99314105037ee8e5eb3ad6cc1ae1431defb62b419ed5e08c6b12d2db9e8e",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-recreation-diagnostics.txt",
+    "sha256": "ba94b6d74cd79bc4f760088a99d5eed794d6b32b6d2806331303f9d083e85c81",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-recreation-events.txt",
+    "sha256": "d37aafb878e21658ac43b0562d7f78246782fcaf792301190ca0ac71bebe775c",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-release-1.exit",
+    "sha256": "13bf7b3039c63bf5a50491fa3cfd8eb4e699d1ba1436315aef9cbe5711530354",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-release-1.log",
+    "sha256": "a8ceb19e59633e9c497588b75b23cc86cfeb37dd5ca16b90636f2ec70bd58d35",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-restart-ready.json",
+    "sha256": "a5cd3c597ab89a3c7b24752ffe4eb01f841991b847ccf958c2a629def1d663c5",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-restart-ready.png",
+    "sha256": "65630bd76c48217603d2502153c00b9a0838e474c12a56126e21d61c2f67d7b7",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-restart-ready.xml",
+    "sha256": "5b6cfc4709aa8cf02af0141595f9cc522f97a0fb7abd211ba657885de7f1aa5c",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-resume-1.log",
+    "sha256": "fe4e3664c525e5e7ac33794dbea598cabb2ab2be71035a03d5658c5033f42715",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-resumed-https.json",
+    "sha256": "c0fde92816650d87e6a099b788a003034142484ddd495a1430db723a8ab75540",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-resumed-https.png",
+    "sha256": "ec515427404880f9e5fe9bac4237cd4a7461b14c13c8fbfdc0e5d080ce0f197f",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-resumed-https.xml",
+    "sha256": "1fc73a5cc29b629b02dc507b213aa0599da901d5207dbe603bf380feace976ac",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-return-after-recreation-exit.log",
+    "sha256": "fda869a306665e6849a742e263d065225ed15d879097f07186073722abe7a676",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-service-logcat.txt",
+    "sha256": "e1fe879f112f00ccef98295c5978e7672dee09707a8ed18539fbf5729ff45440",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-service-only-restarted.txt",
+    "sha256": "227700e3ca3dca0e46d79a9ae284bc7624bba36aadb0d4da315f5d812dfeb6eb",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-services-after-activity-exit.txt",
+    "sha256": "1be8d0076d4432df81b158ee9f34f89eac42c1bc5f62fe4fe17cbd08c7ede177",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-services-cold-restart.txt",
+    "sha256": "44009d1664d1b66d17ec4859a9e03642b0125d242c05eac9c101806e2397fb7c",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-services-resumed.txt",
+    "sha256": "9ef1f039bccfbe7b3c889f7412f01bcc0ca357c5c3d2c2cb16f49d87eea67e07",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-transport-legacy.json",
+    "sha256": "e501a4c79edeea684567e1098098eba519ef0953c1e70478849aad4a9f5b8108",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-transport-legacy.png",
+    "sha256": "36b75c63b745bcf727526d64fac095ba5a8616306409c640453a7fff75cbee9a",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-transport-legacy.xml",
+    "sha256": "8dd05b4836b92fc2bb92989c4c387049bc2710c07babfc4a866d6f2704a91c48",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-worker-after-resume.txt",
+    "sha256": "0d1dc48cae5cd2a1dc5db92d4098d675e25221e0920c0cc95ccee22cc3eeb8ab",
+    "classification": "PRIVATE_LOCAL"
+  },
+  {
+    "file": "android-worker-before-expiry.txt",
+    "sha256": "36464267f2ba472c96cce78419cb033ea60e5d88e9074f649455dab93a23aed0",
+    "classification": "PRIVATE_LOCAL"
+  }
+]

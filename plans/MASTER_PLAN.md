@@ -1,5 +1,13 @@
 # ME55 — мастер-план: от текущего состояния до подписанного APK
 
+> Продолжение от 27.10.2026: [25 промптов до первой стабильной версии](COMPLETION_PROMPTS.md).
+> Очередь учитывает октябрьский аудит M01–M37, пакеты из `RELIABILITY_WAVE0.md`,
+> рабочие Lumen/Orbit, испытания Windows/Android и выпуск. Исторические статусы
+> ниже не заменяют актуальную проверку; создание очереди не означает выполнение этапов.
+
+> Исполнение очереди: [COMPLETION_STATUS.md](COMPLETION_STATUS.md). На 27.10.2026
+> P01–P14 подтверждены в описанном объёме. Оба public relay/keeper обновлены; signed manifest и live restart проверены. P13: 40 actual offline DM в обе стороны, группа, recipient ACK и controlled-clock 48h passed. P15–P16 разрешены единым пакетом и выполняются. Физический Android и новый stable EXE/APK ещё не приняты.
+
 > Сквозной план «harden → ship Android», объединяющий результаты swarm-аудита
 > (3 раунда, 24 подтв. находки) и Android-трек (`plans/APK_PLAN.md` / `plans/ANDROID.md`).
 > Создан 2026-06-08. Источник истины по статусу — этот файл + `audit/SELF_AUDIT.md`.

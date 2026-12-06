@@ -1,0 +1,653 @@
+use super::pending_delivery_tests::established_pair;
+use super::*;
+use crate::crypto::ratchet::EstablishmentSuite;
+use crate::protocol::session_repair::{nonce, RepairBody as B, RepairContext, RepairFrame as F};
+
+struct Fixture {
+    _ld: tempfile::TempDir,
+    lower: P2PNode,
+    ud: tempfile::TempDir,
+    upper: P2PNode,
+    offer: F,
+    challenge: F,
+    commit: F,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let (ad, a, bd, b) = established_pair().await;
+        let (ld, mut lower, ud, mut upper) = if a.peer_id().to_bytes() < b.peer_id().to_bytes() {
+            (ad, a, bd, b)
+        } else {
+            (bd, b, ad, a)
+        };
+        lower.sessions.remove(&upper.peer_id());
+        lower
+            .message_store
+            .as_ref()
+            .unwrap()
+            .delete_session(&upper.peer_id().to_bytes())
+            .unwrap();
+        lower.start_session_repair(upper.peer_id()).unwrap();
+        let offer = lower
+            .message_store
+            .as_ref()
+            .unwrap()
+            .pending_repair(&upper.peer_id().to_bytes())
+            .unwrap()
+            .unwrap()
+            .outgoing
+            .clone();
+        let challenge = upper
+            .process_session_repair(lower.peer_id(), &offer)
+            .unwrap()
+            .unwrap();
+        let commit = lower
+            .process_session_repair(upper.peer_id(), &challenge)
+            .unwrap()
+            .unwrap();
+        Self {
+            _ld: ld,
+            lower,
+            ud,
+            upper,
+            offer,
+            challenge,
+            commit,
+        }
+    }
+}
+fn resign(frame: &F, key: &libp2p::identity::Keypair) -> F {
+    F::new(
+        RepairContext {
+            cause: crate::protocol::session_repair::RepairCause::StateLoss,
+            recipient: frame.recipient.clone(),
+            old_commitment: frame.old_commitment,
+            generation: frame.generation,
+            nonce_a: frame.nonce_a,
+            nonce_b: frame.nonce_b,
+            expires_at: frame.expires_at,
+        },
+        frame.body.clone(),
+        key,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn legacy_commit_sent_candidate_only_finishes_with_matching_status_proof() {
+    legacy_unknown_candidate_status_fixture(1).await;
+}
+
+#[tokio::test]
+async fn legacy_v2_commit_sent_candidate_remains_unknown_after_matching_status_proof() {
+    legacy_unknown_candidate_status_fixture(2).await;
+}
+
+async fn legacy_unknown_candidate_status_fixture(version: u32) {
+    let mut f = Fixture::new().await;
+    let lp = f.lower.peer_id();
+    let up = f.upper.peer_id();
+    let mut pending = f
+        .lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&up.to_bytes())
+        .unwrap()
+        .unwrap();
+    let mut legacy = f.commit.clone();
+    if let B::Commit {
+        offer, challenge, ..
+    } = &mut legacy.body
+    {
+        for (frame, key) in [
+            (&mut **offer, f.lower.identity.keypair()),
+            (&mut **challenge, f.upper.identity.keypair()),
+        ] {
+            let bundle = match &mut frame.body {
+                B::Offer { bundle } | B::Challenge { bundle, .. } => bundle,
+                _ => unreachable!(),
+            };
+            if version == 1 {
+                bundle.prekey = None;
+            }
+            frame.sign_legacy_fixture(key, version);
+        }
+    }
+    legacy.sign_legacy_fixture(f.lower.identity.keypair(), version);
+    assert!(
+        f.upper.process_session_repair(lp, &legacy).is_err(),
+        "legacy Commit cannot establish anything"
+    );
+    let mut candidate: serde_json::Value =
+        serde_json::from_slice(pending.candidate.as_ref().unwrap()).unwrap();
+    candidate
+        .as_object_mut()
+        .unwrap()
+        .remove("establishment_suite");
+    let original_candidate = serde_json::to_vec(&candidate).unwrap();
+    let original_state =
+        RatchetState::from_json(std::str::from_utf8(&original_candidate).unwrap()).unwrap();
+    assert_eq!(
+        original_state.establishment_suite(),
+        EstablishmentSuite::Unknown
+    );
+    pending.candidate = Some(original_candidate.clone());
+    let transcript = match legacy.body {
+        B::Commit { transcript, .. } => transcript,
+        _ => unreachable!(),
+    };
+    let mut status = resign(&legacy, f.lower.identity.keypair());
+    status.nonce_b = nonce();
+    status.body = B::Status {
+        commit_hash: legacy.hash().unwrap(),
+    };
+    status = resign(&status, f.lower.identity.keypair());
+    pending.commit = Some(legacy.clone());
+    pending.outgoing = status.clone();
+    // Install a prior-version fixture, rather than rewriting an existing
+    // production commit (save_pending_repair correctly forbids that).
+    let db = rusqlite::Connection::open(f._ld.path().join("messages.db")).unwrap();
+    db.execute("DELETE FROM session_repair_pending", [])
+        .unwrap();
+    drop(db);
+    f.lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .save_pending_repair(&pending)
+        .unwrap();
+    let proof = crate::crypto::session_repair::confirmation(
+        pending.confirmation_key.as_ref().unwrap(),
+        &transcript,
+        1,
+    );
+    let reply = F::new(
+        RepairContext {
+            cause: crate::protocol::session_repair::RepairCause::StateLoss,
+            recipient: lp.to_bytes(),
+            old_commitment: status.old_commitment,
+            generation: status.generation,
+            nonce_a: status.nonce_a,
+            nonce_b: status.nonce_b,
+            expires_at: status.expires_at,
+        },
+        B::StatusResult {
+            query_nonce: status.nonce_b,
+            commit_hash: legacy.hash().unwrap(),
+            transcript: Some(transcript),
+            confirmation: Some(proof),
+        },
+        f.upper.identity.keypair(),
+    )
+    .unwrap();
+    let mut bad = reply.clone();
+    if let B::StatusResult {
+        confirmation: Some(p),
+        ..
+    } = &mut bad.body
+    {
+        p[0] ^= 1;
+    }
+    bad = resign(&bad, f.upper.identity.keypair());
+    assert!(f.lower.process_session_repair(up, &bad).is_err());
+    assert_eq!(
+        f.lower
+            .message_store
+            .as_ref()
+            .unwrap()
+            .pending_repair(&up.to_bytes())
+            .unwrap()
+            .unwrap()
+            .candidate
+            .as_ref()
+            .unwrap(),
+        &original_candidate
+    );
+    f.lower.process_session_repair(up, &reply).unwrap();
+    assert!(f
+        .lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&up.to_bytes())
+        .unwrap()
+        .is_none());
+    let activated = f.lower.sessions.get(&up).unwrap();
+    assert_eq!(activated.session_id(), original_state.session_id());
+    assert_eq!(activated.establishment_suite(), EstablishmentSuite::Unknown);
+    let stored = f
+        .lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .load_session(&up.to_bytes())
+        .unwrap()
+        .unwrap();
+    let restored = RatchetState::from_json(std::str::from_utf8(&stored).unwrap()).unwrap();
+    assert_eq!(restored.session_id(), original_state.session_id());
+    assert_eq!(restored.establishment_suite(), EstablishmentSuite::Unknown);
+}
+
+#[tokio::test]
+async fn session_repair_valid_signature_tampering_cannot_replace_healthy_state() {
+    let mut f = Fixture::new().await;
+    let peer = f.lower.peer_id();
+    let before = f
+        .upper
+        .message_store
+        .as_ref()
+        .unwrap()
+        .load_session(&peer.to_bytes())
+        .unwrap()
+        .unwrap();
+    let pending = f
+        .upper
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&peer.to_bytes())
+        .unwrap()
+        .unwrap()
+        .outgoing
+        .hash()
+        .unwrap();
+    for case in 0..13 {
+        let mut forged = f.commit.clone();
+        match case {
+            0 => forged.nonce_a[0] ^= 1,
+            1 => forged.nonce_b[0] ^= 1,
+            2 => forged.generation += 1,
+            3 => forged.old_commitment[0] ^= 1,
+            4 => forged.expires_at = unix_seconds_now() - 1,
+            _ => {
+                if let B::Commit {
+                    ephemeral,
+                    otpk_id,
+                    pq_ciphertext,
+                    transcript,
+                    confirmation,
+                    ratchet_init,
+                    offer,
+                    ..
+                } = &mut forged.body
+                {
+                    match case {
+                        5 => *ephemeral = [0; 32],
+                        6 => *otpk_id = None,
+                        7 => *pq_ciphertext = None,
+                        8 => transcript[0] ^= 1,
+                        9 => confirmation[0] ^= 1,
+                        10 => ratchet_init.header.dh = [0; 32],
+                        11 => ratchet_init.ciphertext[0] ^= 1,
+                        _ => offer.nonce_a[0] ^= 1,
+                    }
+                }
+            }
+        }
+        let forged = resign(&forged, f.lower.identity.keypair());
+        assert!(
+            f.upper.process_session_repair(peer, &forged).is_err(),
+            "case {case}"
+        );
+        assert_eq!(
+            f.upper
+                .message_store
+                .as_ref()
+                .unwrap()
+                .load_session(&peer.to_bytes())
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            f.upper
+                .message_store
+                .as_ref()
+                .unwrap()
+                .pending_repair(&peer.to_bytes())
+                .unwrap()
+                .unwrap()
+                .outgoing
+                .hash()
+                .unwrap(),
+            pending
+        );
+        assert!(f
+            .upper
+            .message_store
+            .as_ref()
+            .unwrap()
+            .repair_receipt(&peer.to_bytes())
+            .unwrap()
+            .is_none());
+    }
+    let stranger = Identity::generate();
+    assert!(f
+        .upper
+        .process_session_repair(stranger.peer_id(), &f.commit)
+        .is_err());
+    assert!(f
+        .upper
+        .process_session_repair(peer, &resign(&f.commit, stranger.keypair()))
+        .is_err());
+    assert!(f
+        .upper
+        .process_session_repair(peer, &f.commit)
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn session_repair_commit_sent_survives_deadline_restart_and_fresh_status_nonce() {
+    let mut f = Fixture::new().await;
+    let upper_peer = f.upper.peer_id();
+    let lower_peer = f.lower.peer_id();
+    // Responder committed, ACK lost; expiry metadata alone must never erase candidate.
+    f.upper
+        .process_session_repair(lower_peer, &f.commit)
+        .unwrap()
+        .unwrap();
+    f.upper.sessions.clear();
+    f.upper.message_store.take();
+    f.upper.message_store = Some(MessageStore::open(f.ud.path(), [0; 32]).unwrap());
+    let db = rusqlite::Connection::open(f._ld.path().join("messages.db")).unwrap();
+    db.execute("UPDATE session_repair_pending SET expires_at=0", [])
+        .unwrap();
+    drop(db);
+    f.lower.message_store.take();
+    f.lower.message_store = Some(MessageStore::open(f._ld.path(), [0; 32]).unwrap());
+    let mut pending = f
+        .lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&upper_peer.to_bytes())
+        .unwrap()
+        .unwrap();
+    assert!(pending.commit.is_some());
+    assert_eq!(
+        f.lower
+            .message_store
+            .as_ref()
+            .unwrap()
+            .due_session_repairs()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut status = f.commit.clone();
+    status.nonce_b = nonce();
+    status.expires_at = unix_seconds_now() + 120;
+    status.body = B::Status {
+        commit_hash: f.commit.hash().unwrap(),
+    };
+    status = resign(&status, f.lower.identity.keypair());
+    pending.outgoing = status.clone();
+    f.lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .save_pending_repair(&pending)
+        .unwrap();
+    let reply = f
+        .upper
+        .process_session_repair(lower_peer, &status)
+        .unwrap()
+        .unwrap();
+    let mut stale = reply.clone();
+    if let B::StatusResult { query_nonce, .. } = &mut stale.body {
+        query_nonce[0] ^= 1;
+    }
+    stale = resign(&stale, f.upper.identity.keypair());
+    assert!(f.lower.process_session_repair(upper_peer, &stale).is_err());
+    assert!(f
+        .lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&upper_peer.to_bytes())
+        .unwrap()
+        .is_some());
+    assert!(f
+        .lower
+        .process_session_repair(upper_peer, &reply)
+        .unwrap()
+        .is_none());
+    assert!(f
+        .lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&upper_peer.to_bytes())
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        f.lower
+            .message_store
+            .as_ref()
+            .unwrap()
+            .session_anchor(&upper_peer.to_bytes())
+            .unwrap()
+            .unwrap()
+            .generation,
+        1
+    );
+}
+
+#[tokio::test]
+async fn session_repair_simultaneous_loss_has_one_coordinator_and_generation_never_rewinds() {
+    let mut f = Fixture::new().await;
+    let lower_peer = f.lower.peer_id();
+    let upper_peer = f.upper.peer_id();
+    let ack = f
+        .upper
+        .process_session_repair(lower_peer, &f.commit)
+        .unwrap()
+        .unwrap();
+    f.lower.process_session_repair(upper_peer, &ack).unwrap();
+    for (client, peer) in [(&mut f.lower, upper_peer), (&mut f.upper, lower_peer)] {
+        client.sessions.remove(&peer);
+        client
+            .message_store
+            .as_ref()
+            .unwrap()
+            .delete_session(&peer.to_bytes())
+            .unwrap();
+        client.start_session_repair(peer).unwrap();
+    }
+    let probe = f
+        .upper
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&lower_peer.to_bytes())
+        .unwrap()
+        .unwrap()
+        .outgoing
+        .clone();
+    let offer = f
+        .lower
+        .process_session_repair(upper_peer, &probe)
+        .unwrap()
+        .unwrap();
+    let challenge = f
+        .upper
+        .process_session_repair(lower_peer, &offer)
+        .unwrap()
+        .unwrap();
+    let commit = f
+        .lower
+        .process_session_repair(upper_peer, &challenge)
+        .unwrap()
+        .unwrap();
+    assert_ne!(offer.nonce_a, f.offer.nonce_a);
+    assert_ne!(challenge.nonce_b, f.challenge.nonce_b);
+    let ack = f
+        .upper
+        .process_session_repair(lower_peer, &commit)
+        .unwrap()
+        .unwrap();
+    f.lower.process_session_repair(upper_peer, &ack).unwrap();
+    assert_eq!(
+        f.upper
+            .message_store
+            .as_ref()
+            .unwrap()
+            .session_anchor(&lower_peer.to_bytes())
+            .unwrap()
+            .unwrap()
+            .generation,
+        2
+    );
+    let state = f
+        .upper
+        .message_store
+        .as_ref()
+        .unwrap()
+        .load_session(&lower_peer.to_bytes())
+        .unwrap()
+        .unwrap();
+    assert!(f
+        .upper
+        .process_session_repair(lower_peer, &f.commit)
+        .is_err());
+    assert_eq!(
+        f.upper
+            .message_store
+            .as_ref()
+            .unwrap()
+            .load_session(&lower_peer.to_bytes())
+            .unwrap()
+            .unwrap(),
+        state
+    );
+}
+
+#[tokio::test]
+async fn session_repair_bad_aead_and_old_hello_never_create_reset_or_pending() {
+    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let peer = a.peer_id();
+    let before = b
+        .message_store
+        .as_ref()
+        .unwrap()
+        .load_session(&peer.to_bytes())
+        .unwrap()
+        .unwrap();
+    assert!(b.start_session_repair(peer).is_err());
+    let mut sw = b.swarm.take().unwrap();
+    for hello in [None, Some([5; 32])] {
+        let payload = EncryptedPayload {
+            ad_ver: 1,
+            authored_at: None,
+            recipient_prekey: None,
+            x3dh_identity: None,
+            x3dh_responder: None,
+            dh: [7; 32],
+            pn: 0,
+            n: 0,
+            ct: vec![9; 64],
+            x3dh_eph: hello,
+            otpk_id: None,
+            kind: 0,
+            ml_kem_ct: None,
+            repair_tag: None,
+        };
+        let frame = ProtocolMessage::new_dm_expiring(
+            b.peer_id().to_bytes(),
+            peer.to_bytes(),
+            payload.to_bytes().unwrap(),
+            a.identity.keypair(),
+            None,
+            false,
+            unix_seconds_now() + 600,
+        )
+        .unwrap();
+        assert!(!b
+            .process_incoming_dm(&mut sw, peer, &frame.to_bytes().unwrap())
+            .is_applied());
+        assert_eq!(
+            b.message_store
+                .as_ref()
+                .unwrap()
+                .load_session(&peer.to_bytes())
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert!(b
+            .message_store
+            .as_ref()
+            .unwrap()
+            .pending_repair(&peer.to_bytes())
+            .unwrap()
+            .is_none());
+    }
+    // A changed identity is a different contact, with no anchor or inherited trust.
+    let stranger = Identity::generate();
+    assert!(b
+        .message_store
+        .as_ref()
+        .unwrap()
+        .session_anchor(&stranger.peer_id().to_bytes())
+        .unwrap()
+        .is_none());
+    a.config.pq_mandatory = true;
+    let bundle = PrekeyResponse {
+        prekey: None,
+        x25519_public: *b.identity.x25519_public().as_bytes(),
+        signature: b.identity.x25519_signature().to_bytes(),
+        otpk: None,
+        pq_prekey: None,
+        suites: crate::core::identity::SUITE_CLASSICAL,
+        capability_sig: Some(
+            b.identity
+                .sign_prekey_capability(crate::core::identity::SUITE_CLASSICAL, None, None)
+                .to_bytes(),
+        ),
+    };
+    assert!(a.validate_prekey_bundle(b.peer_id(), &bundle).is_err());
+}
+
+#[tokio::test]
+async fn session_repair_failed_commit_never_installs_ram_candidate() {
+    let mut f = Fixture::new().await;
+    let lp = f.lower.peer_id();
+    let up = f.upper.peer_id();
+    let before = f.upper.sessions.get(&lp).unwrap().to_json().unwrap();
+    let db = rusqlite::Connection::open(f.ud.path().join("messages.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fault BEFORE INSERT ON session_repair_commits BEGIN SELECT RAISE(ABORT,'fault'); END").unwrap();
+    assert!(f.upper.process_session_repair(lp, &f.commit).is_err());
+    assert_eq!(
+        f.upper.sessions.get(&lp).unwrap().to_json().unwrap(),
+        before
+    );
+    db.execute_batch("DROP TRIGGER fault").unwrap();
+    drop(db);
+    let ack = f
+        .upper
+        .process_session_repair(lp, &f.commit)
+        .unwrap()
+        .unwrap();
+    let db = rusqlite::Connection::open(f._ld.path().join("messages.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fault BEFORE INSERT ON session_repair_commits BEGIN SELECT RAISE(ABORT,'fault'); END").unwrap();
+    assert!(f.lower.process_session_repair(up, &ack).is_err());
+    assert!(!f.lower.sessions.contains_key(&up));
+    assert!(f
+        .lower
+        .message_store
+        .as_ref()
+        .unwrap()
+        .pending_repair(&up.to_bytes())
+        .unwrap()
+        .unwrap()
+        .commit
+        .is_some());
+    db.execute_batch("DROP TRIGGER fault").unwrap();
+    drop(db);
+    f.lower.message_store.take();
+    f.lower.message_store = Some(MessageStore::open(f._ld.path(), [0; 32]).unwrap());
+    f.lower.process_session_repair(up, &ack).unwrap();
+    assert!(f.lower.sessions.contains_key(&up));
+}

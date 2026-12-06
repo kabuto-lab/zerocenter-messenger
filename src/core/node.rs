@@ -1,36 +1,122 @@
 use anyhow::Result;
-use libp2p::{
-    kad,
-    noise,
-    swarm::Swarm,
-    tcp, yamux, PeerId, SwarmBuilder, Multiaddr,
-    request_response,
-};
 use libp2p::futures::StreamExt;
-use std::time::Duration;
+use libp2p::{
+    kad, noise, request_response, swarm::Swarm, yamux, Multiaddr, PeerId, SwarmBuilder,
+};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn, error};
+use tracing::{debug, error, info, warn};
 
-use crate::core::{Config, Identity};
 use crate::core::identity::prekey_signing_bytes;
+use crate::core::{Config, Identity, ProfileLock};
 use crate::crypto::{ratchet::RatchetState, x3dh};
 use crate::network::{
-    mailbox, Behaviour, DirectMessageRequest, OneTimePrekey, PrekeyRequest, PrekeyResponse,
+    Behaviour, DirectMessageRequest, DirectMessageResponse, OneTimePrekey, PrekeyRequest,
+    PrekeyResponse,
 };
 use crate::protocol::{EncryptedPayload, ProtocolMessage};
 use crate::storage::MessageStore;
+
+fn filter_addrs_for_policy(
+    policy: crate::network::TransportPolicy,
+    lab_ports: bool,
+    addrs: Vec<String>,
+    kind: &str,
+) -> Vec<String> {
+    if !policy.rejects_raw_p2p() {
+        return addrs;
+    }
+    let opts = crate::network::admission::AdmitOpts {
+        allow_non_443: lab_ports,
+        privileged_ingress: false,
+    };
+    let mut out = Vec::new();
+    for s in addrs {
+        match s.parse::<Multiaddr>() {
+            Ok(ma) if crate::network::admission::admit_dial(policy, &ma, opts).is_ok() => {
+                out.push(s);
+            }
+            Ok(_) => {
+                warn!("HttpsOnly: dropping {kind} address (policy): {s}");
+            }
+            Err(e) => {
+                warn!("HttpsOnly: dropping malformed {kind} address {s}: {e}");
+            }
+        }
+    }
+    out
+}
+#[cfg(test)]
+use crate::network::mailbox;
 use ed25519_dalek::{Signature as Ed25519Sig, Signer, VerifyingKey};
 use x25519_dalek::PublicKey as X25519Pub;
 
+#[path = "group_delivery.rs"]
+mod group_delivery;
+#[path = "group_recovery.rs"]
+mod group_recovery;
+#[path = "mailbox_v2.rs"]
+mod mailbox_v2;
+#[path = "mailbox_receive.rs"]
+mod mailbox_receive;
+#[path = "pq_policy.rs"]
+mod pq_policy;
+#[path = "prekey_rotation.rs"]
+mod prekey_rotation;
+use crate::crypto::ratchet::EstablishmentSuite as Suite;
+use pq_policy::PqPolicyError;
+#[cfg(test)]
+#[path = "prekey_rotation_tests.rs"]
+mod prekey_rotation_tests;
+#[path = "relay_recovery.rs"]
+mod relay_recovery;
+#[cfg(all(test, feature = "https-transport"))]
+#[path = "https_ingress_tests.rs"]
+mod https_ingress_tests;
+#[cfg(all(test, feature = "https-transport"))]
+#[path = "https_discovery_tests.rs"]
+mod https_discovery_tests;
+#[cfg(all(test, feature = "https-transport"))]
+#[path = "https_recovery_tests.rs"]
+mod https_recovery_tests;
+#[path = "seed_recovery.rs"]
+mod seed_recovery;
+#[path = "session_repair.rs"]
+mod session_repair;
+#[cfg(test)]
+#[path = "session_repair_tests.rs"]
+mod session_repair_tests;
+
+struct PendingReceive {
+    payload: EncryptedPayload,
+    expires_at: i64,
+    buffered_until: i64,
+}
+
 /// P2P Node - the core networking engine
 pub struct P2PNode {
+    #[cfg(test)]
+    force_pq_encapsulation_failure: bool,
     config: Config,
     identity: Identity,
     swarm: Option<Swarm<Behaviour>>,
+    transport_started: bool,
+    transport_error: Option<crate::network::TransportFailureKind>,
     message_store: Option<MessageStore>,
+    mailbox_keeper: Option<crate::storage::KeeperStore>,
+    /// Effective routes preserve signed provenance outside persisted config.
+    mailbox_routes: Vec<String>,
+    #[cfg(feature = "https-transport")]
+    https_authority: crate::network::https_transport::HttpsAuthority,
+    inflight_mailbox: HashMap<request_response::OutboundRequestId,mailbox_v2::PendingRpc>,
+    mailbox_next_list:HashMap<PeerId,i64>,
     /// Connected peers cache: PeerId -> Multiaddr
     connected_peers: HashMap<PeerId, Multiaddr>,
+    connections: HashMap<libp2p::swarm::ConnectionId, (PeerId, Multiaddr, bool)>,
+    relay_recovery: relay_recovery::RelayRecovery,
+    seed_recovery: seed_recovery::SeedRecovery,
     /// In-memory ratchet sessions, one per remote peer. Loaded lazily
     /// from `MessageStore::load_session` on first use; saved back on
     /// every successful encrypt or decrypt.
@@ -39,13 +125,19 @@ pub struct P2PNode {
     /// the network when the user fires `send` repeatedly before the
     /// response arrives.
     inflight_prekey_fetches: HashSet<PeerId>,
-    /// Plaintext messages waiting on a prekey fetch / X3DH bootstrap.
-    /// Drained when the corresponding `PrekeyResponse` arrives.
-    pending_sends: HashMap<PeerId, Vec<String>>,
+    /// Request IDs are bound to the authenticated transport peer and a durable
+    /// outbox row. Transport failure/timeout never deletes that row.
+    inflight_dms: HashMap<request_response::OutboundRequestId, (PeerId, i64)>,
+    inflight_group_recovery: HashMap<
+        request_response::OutboundRequestId,
+        crate::protocol::group_recovery::RecoveryRequest,
+    >,
+    inflight_session_repair:
+        HashMap<request_response::OutboundRequestId, crate::protocol::session_repair::RepairFrame>,
     /// Inbound encrypted payloads whose sender we don't yet have an
     /// X3DH-able prekey for (responder bootstrap requires the initiator's
     /// long-term X25519 prekey to verify the X3DH derivation).
-    pending_recvs: HashMap<PeerId, Vec<EncryptedPayload>>,
+    pending_recvs: HashMap<PeerId, Vec<PendingReceive>>,
     /// In-memory cache of one-time prekey bundles received from peers.
     /// Each OTPK is consumed (removed) on the next outbound session
     /// bootstrap to that peer. A miss falls back to the 2-DH variant.
@@ -53,22 +145,6 @@ pub struct P2PNode {
     /// Our own listen addresses, tracked from `NewListenAddr` events
     /// so the `addr` CLI command can print shareable multiaddrs.
     listen_addrs: Vec<Multiaddr>,
-    /// Phase-4-mailbox: Kad `get_providers` queries we issued, keyed by
-    /// the Kademlia QueryId so we can correlate the result back to the
-    /// slot we polled. On result we kick off `get_record` for each
-    /// provider, tracked in `pending_record_queries`.
-    pending_provider_queries: HashMap<kad::QueryId, i64>,
-    /// Phase-4-mailbox: Kad `get_record` queries we issued, keyed by
-    /// the Kademlia QueryId. The value is `(slot_id, sender_pid)` so
-    /// we can verify decryption attribution.
-    pending_record_queries: HashMap<kad::QueryId, (i64, PeerId)>,
-    /// Phase-5-mailbox-ACK: Kad `get_record` queries against the ACK
-    /// namespace (`ack_kad_key`). Value is the local `mailbox_drops.id`
-    /// so we can call `mailbox_drop_ack` on FoundRecord and skip
-    /// future republishes of that drop. Distinct map from
-    /// `pending_record_queries` because the GetRecord result handler
-    /// branches on which side fired the query.
-    pending_ack_queries: HashMap<kad::QueryId, i64>,
     /// Phase 5 OTPK-pool-drain defence. Tracks the last time we
     /// honored a PrekeyRequest from each peer with a one-time prekey
     /// attached. Within `OTPK_FETCH_COOLDOWN_SECS` of a previous
@@ -95,6 +171,12 @@ pub struct P2PNode {
     /// events just mean the user sees the new message on their next
     /// manual action (still better than the old "must reopen chat" gap).
     gui_tx: Option<mpsc::Sender<GuiEvent>>,
+    /// Monotonic UI revision: bumps on local commits and inbound GuiEvents so
+    /// the webview can detect missed push (bounded channel overflow) and force
+    /// a full history resync instead of trusting a single subscribe/timer.
+    ui_revision: AtomicU64,
+    /// Declared last so storage, sessions and network handles drop first.
+    _profile_lock: ProfileLock,
 }
 
 /// Events the node pushes to a connected GUI frontend. Currently only
@@ -118,6 +200,8 @@ pub enum GuiEvent {
 /// the X3DH ephemeral pubkey, plus (optionally) the OTPK id consumed
 /// and (optionally) the ML-KEM-768 ciphertext from Phase 2 PQ-X3DH.
 struct FirstMessageHello {
+    x3dh_identity: crate::protocol::prekey::SignedPrekeyRef,
+    x3dh_responder: crate::protocol::prekey::PrekeyLocator,
     x3dh_eph: X25519Pub,
     /// `None` when 2-DH X3DH was used (peer published no OTPK); `Some`
     /// when 3-DH was used.
@@ -142,6 +226,12 @@ struct FirstMessageHello {
 pub enum NodeCommand {
     Connect(Multiaddr),
     Send(PeerId, String),
+    /// GUI success means the local DM intent and history have committed.
+    SendStored(
+        PeerId,
+        String,
+        tokio::sync::oneshot::Sender<Result<i64, String>>,
+    ),
     ListPeers,
     ListContacts,
     History(usize),
@@ -177,6 +267,13 @@ pub enum NodeCommand {
     GroupAdd(crate::protocol::GroupId, PeerId),
     /// Founder-issued: remove `peer_id` from the group.
     GroupRemove(crate::protocol::GroupId, PeerId),
+    /// GUI/API membership success follows the local atomic commit, not enqueue.
+    GroupMembershipStored {
+        group_id: crate::protocol::GroupId,
+        peer_id: PeerId,
+        adding: bool,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     /// Self-issued: leave the group.
     GroupLeave(crate::protocol::GroupId),
 
@@ -187,6 +284,17 @@ pub enum NodeCommand {
     QueryContacts(tokio::sync::oneshot::Sender<Vec<ContactDto>>),
     /// Return conversation history with a specific peer (newest last).
     QueryMessages(PeerId, tokio::sync::oneshot::Sender<Vec<MessageDto>>),
+    QueryMessagePage(
+        PeerId,
+        Option<(i64, i64)>,
+        tokio::sync::oneshot::Sender<Result<Vec<MessageDto>, String>>,
+    ),
+    QueryStatus(tokio::sync::oneshot::Sender<NodeStatusDto>),
+    QueryDeliveryStatus(
+        i64,
+        tokio::sync::oneshot::Sender<Result<Option<crate::storage::DeliverySnapshot>, String>>,
+    ),
+    RetryDm(i64, tokio::sync::oneshot::Sender<Result<(), String>>),
     /// Manually add a contact with an optional alias. Reply is
     /// `Ok(())` on success or `Err(string)` on failure.
     AddContact {
@@ -203,7 +311,10 @@ pub enum NodeCommand {
     /// Phase 5 GUI: return all local groups as GroupDto rows.
     QueryGroups(tokio::sync::oneshot::Sender<Vec<GroupDto>>),
     /// Phase 5 GUI: return the message history for `group_id` (newest last).
-    QueryGroupMessages(crate::protocol::GroupId, tokio::sync::oneshot::Sender<Vec<GroupMessageDto>>),
+    QueryGroupMessages(
+        crate::protocol::GroupId,
+        tokio::sync::oneshot::Sender<Vec<GroupMessageDto>>,
+    ),
 }
 
 /// DTO returned to the GUI by `QueryContacts`. PeerId becomes a base58
@@ -212,16 +323,36 @@ pub enum NodeCommand {
 pub struct ContactDto {
     pub peer_id: String,
     pub alias: Option<String>,
+    pub latest_message: Option<MessageDto>,
+    pub last_incoming_id: i64,
 }
 
 /// DTO returned to the GUI by `QueryMessages`. `is_own` lets the
 /// webview pick the "sent" bubble style vs the "received" one.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MessageDto {
+    pub id: i64,
+    pub expires_at: i64,
     pub sender: String,
     pub content: String,
     pub timestamp: i64,
     pub is_own: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NodeStatusDto {
+    pub connected_peers: usize,
+    pub relay_reservations: usize,
+    pub relayed_peers: Vec<String>,
+    pub listen_addresses: Vec<String>,
+    pub platform: &'static str,
+    pub transport_policy: crate::network::TransportPolicy,
+    /// The strict transport boundary is installed, even while routes are down.
+    pub strict_active: bool,
+    pub transport_degraded: bool,
+    pub transport_error: Option<crate::network::TransportFailureKind>,
+    /// Monotonic counter of UI-relevant commits/events for revision-based resync.
+    pub ui_revision: u64,
 }
 
 /// DTO returned to the GUI by `QueryGroups`. `group_id` is lowercase
@@ -236,6 +367,8 @@ pub struct GroupDto {
     pub epoch: u64,
     pub member_count: usize,
     pub is_founder: bool,
+    pub latest_message: Option<GroupMessageDto>,
+    pub last_incoming_id: i64,
 }
 
 /// DTO returned to the GUI by `QueryGroupMessages`. Mirrors `MessageDto`
@@ -243,6 +376,8 @@ pub struct GroupDto {
 /// `is_own` for bubble styling).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GroupMessageDto {
+    pub id: i64,
+    pub expires_at: i64,
     pub sender: String,
     pub content: String,
     pub timestamp: i64,
@@ -255,33 +390,76 @@ impl P2PNode {
     /// `dek` is the 32-byte data-encryption key used to AEAD-encrypt
     /// at-rest blobs (currently ratchet session state). Obtain it from
     /// [`crate::crypto::keyring::load_or_create_dek`] using the same
-    /// profile name as `config.profile`.
+    /// profile name as `config.profile`. Acquire `profile_lock` BEFORE loading
+    /// identity or DEK; the node takes ownership for its entire lifetime.
     pub async fn new(
         config: Config,
-        identity: Identity,
+        mut identity: Identity,
         dek: [u8; 32],
         dek_source: crate::crypto::keyring::DekSource,
+        profile_lock: ProfileLock,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            config.data_dir.canonicalize()? == profile_lock.directory(),
+            "profile lock does not match node data directory"
+        );
+        let mut config = config;
+        config.data_dir = profile_lock.directory().to_path_buf();
+        Self::validate_https_ingress_identity(&config, identity.peer_id())?;
+        // P07: rotate once after downtime before any prekey is advertised.
+        identity.maintain_prekeys_at(&profile_lock, unix_seconds_now())?;
         let message_store = MessageStore::open_with_source(&config.data_dir, dek, dek_source)?;
+        let mailbox_keeper = if config.enable_mailbox_keeper {
+            Some(crate::storage::KeeperStore::open(&config.data_dir,dek,identity.peer_id())?)
+        } else {None};
+        let relay_addrs = if config.transport_policy.rejects_raw_p2p() {
+            // Strict routes are selected only after verified discovery at start.
+            Vec::new()
+        } else { filter_addrs_for_policy(
+            config.transport_policy,
+            config.https_lab_ports,
+            config.effective_relays(),
+            "relay",
+        ) };
+        let relay_recovery = relay_recovery::RelayRecovery::new(relay_addrs)?;
+        let mailbox_routes = config.effective_mailbox_keepers();
+        #[cfg(feature = "https-transport")]
+        let https_authority = crate::network::https_transport::HttpsAuthority::new(
+            crate::network::admission::AdmitOpts { allow_non_443: config.https_lab_ports, privileged_ingress: false },
+        );
 
         Ok(Self {
+            #[cfg(test)]
+            force_pq_encapsulation_failure: false,
             config,
             identity,
             swarm: None,
+            transport_started: false,
+            transport_error: None,
             message_store: Some(message_store),
+            mailbox_keeper,
+            mailbox_routes,
+            #[cfg(feature = "https-transport")]
+            https_authority,
+            inflight_mailbox: HashMap::new(),
+            mailbox_next_list:HashMap::new(),
             connected_peers: HashMap::new(),
+            connections: HashMap::new(),
+            relay_recovery,
+            seed_recovery: seed_recovery::SeedRecovery::new(Vec::new()),
+            inflight_group_recovery: HashMap::new(),
+            inflight_session_repair: HashMap::new(),
             sessions: HashMap::new(),
             inflight_prekey_fetches: HashSet::new(),
-            pending_sends: HashMap::new(),
+            inflight_dms: HashMap::new(),
             pending_recvs: HashMap::new(),
             cached_otpks: HashMap::new(),
             listen_addrs: Vec::new(),
-            pending_provider_queries: HashMap::new(),
-            pending_record_queries: HashMap::new(),
-            pending_ack_queries: HashMap::new(),
             recent_otpk_fetches: HashMap::new(),
             cached_pq_prekeys: HashMap::new(),
             gui_tx: None,
+            ui_revision: AtomicU64::new(0),
+            _profile_lock: profile_lock,
         })
     }
 
@@ -292,9 +470,16 @@ impl P2PNode {
         self.gui_tx = Some(tx);
     }
 
+    fn bump_ui_revision(&self) -> u64 {
+        self.ui_revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
     /// Fire-and-forget event push. `try_send` drops on full/closed —
     /// see the `gui_tx` field comment for why that's intentional.
+    /// Always advances [`Self::ui_revision`] so a dropped push is still
+    /// visible as a revision gap on the next status/snapshot poll.
     fn emit_gui(&self, ev: GuiEvent) {
+        self.bump_ui_revision();
         if let Some(tx) = &self.gui_tx {
             let _ = tx.try_send(ev);
         }
@@ -302,24 +487,67 @@ impl P2PNode {
 
     /// Start the P2P node (begin listening)
     pub async fn start(&mut self) -> Result<()> {
+        self.start_with_manifest_source(crate::network::bootstrap::ManifestSource::Production).await
+    }
+
+    async fn start_with_manifest_source(&mut self, source: crate::network::bootstrap::ManifestSource) -> Result<()> {
+        let https_ingress = Self::validate_https_ingress_identity(&self.config, self.peer_id())?;
+        let use_wss = self.config.transport_policy.requires_wss();
+        #[cfg(not(feature = "https-transport"))]
+        if use_wss {
+            return Err(anyhow::anyhow!("HttpsOnly requires --features https-transport"));
+        }
+        // No swarm, socket or reservation exists before this trusted startup
+        // snapshot has resolved policy, verified discovery and effective roles.
+        let prepared = self.load_bootstrap_seeds(&source).await?;
+        self.transport_error = if use_wss && prepared.explicit.is_empty() && prepared.signed.is_empty() {
+            Some(crate::network::TransportFailureKind::EndpointMissing)
+        } else { None };
+        #[cfg(feature = "https-transport")]
+        if use_wss {
+            let authority = crate::network::https_transport::HttpsAuthority::new(
+                crate::network::admission::AdmitOpts { allow_non_443: self.config.https_lab_ports, privileged_ingress: false },
+            );
+            for address in &prepared.explicit { authority.authorize_explicit(address)?; }
+            if let Some(expiry) = prepared.signed_expires_at {
+                authority.replace_signed(&prepared.signed, expiry)?;
+            } else {
+                anyhow::ensure!(prepared.signed.is_empty(), "signed HTTPS routes lack expiry");
+            }
+            self.https_authority = authority;
+        }
+        self.relay_recovery = relay_recovery::RelayRecovery::new(prepared.relays)?;
+        self.mailbox_routes = prepared.keepers;
+        self.seed_recovery = prepared.seeds;
+        self.trusted_mailbox_peers()?;
         info!("Starting P2P node...");
 
-        // Build the swarm. We build the Behaviour inside the
-        // SwarmBuilder closure because libp2p's `with_relay_client`
-        // hands us the `relay::client::Behaviour` at the same time
-        // as it splices the relay-client transport into the stack —
-        // we can't construct Behaviour up-front without it.
+        let admit_opts = crate::network::admission::AdmitOpts {
+            allow_non_443: self.config.https_lab_ports,
+            privileged_ingress: https_ingress.is_some(),
+        };
+        crate::network::admission::admit_obfs(
+            self.config.transport_policy,
+            self.config.obfs_key.is_some(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        // The HTTPS builder returns the single paired relay behaviour and
+        // transport, with admission around the complete composed stack.
         let keypair = self.identity.keypair().clone();
         let obfs_key = self.config.obfs_key;
         let obfs_jitter_ms = self.config.obfs_jitter_ms;
         let identity_for_behaviour = self.identity.clone();
         let enable_relay_server = self.config.enable_relay_server;
-        let disable_mdns = self.config.disable_mdns;
+        let disable_mdns = self.config.disable_mdns
+            || https_ingress.is_some()
+            || self.config.transport_policy.rejects_raw_p2p();
+        let relay_only = self.config.relay_only
+            || https_ingress.is_some()
+            || self.config.transport_policy.rejects_raw_p2p();
 
         if obfs_key.is_some() {
-            info!(
-                "ScrambleStream active: TCP traffic XOR'd with ChaCha20 keystream before Noise"
-            );
+            info!("ScrambleStream active: TCP traffic XOR'd with ChaCha20 keystream before Noise");
             if let Some(j) = obfs_jitter_ms {
                 if j > 0 {
                     info!(
@@ -330,284 +558,150 @@ impl P2PNode {
             }
         }
 
-        // NOTE: .with_quic() is disabled while the "quic" libp2p feature is off
-        // (see Cargo.toml). TCP+Noise+Yamux is enough for LAN testing. Restore
-        // both when the local toolchain can build `ring` again.
-        //
-        // We bypass `.with_tcp(...)` and assemble the transport manually via
-        // `.with_other_transport(...)` so we can splice the optional
-        // `ScrambleStream` obfuscation layer in BETWEEN raw TCP and the Noise
-        // XX upgrade. Without that injection point, DPI boxes can still
-        // recognise the Noise handshake signature. See `audit/INVARIANTS.md`
-        // §17 (Phase 4b).
-        let swarm = SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_other_transport(|kp| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
-                use libp2p::core::muxing::StreamMuxerBox;
-                use libp2p::core::transport::Transport as _;
-                use libp2p::core::upgrade::Version;
-                use libp2p::core::ConnectedPoint;
-                use crate::network::{scramble_handshake, MaybeScrambled};
-
-                let tcp_cfg = tcp::Config::default().port_reuse(true).nodelay(true);
-                let base = libp2p::tcp::tokio::Transport::new(tcp_cfg);
-
-                // Always go through the same `.and_then` so the Output
-                // type is uniformly `MaybeScrambled<TcpStream>` — without
-                // the enum the if/else branches produce different
-                // concrete types and the upgrade chain can't be applied.
-                let inner = base.and_then(move |stream, endpoint| {
-                    // Listener vs Dialer determines who picks the nonce
-                    // (dialer) and who reads it (listener).
-                    let is_dialer = matches!(endpoint, ConnectedPoint::Dialer { .. });
-                    let key = obfs_key;
-                    let jitter = obfs_jitter_ms;
-                    async move {
-                        match key {
-                            Some(k) => scramble_handshake(stream, &k, is_dialer, jitter)
-                                .await
-                                .map(MaybeScrambled::Scrambled),
-                            None => Ok(MaybeScrambled::Plain(stream)),
-                        }
-                    }
-                });
-
-                // Standard Noise XX → Yamux upgrade chain, identical to what
-                // `with_tcp` would have produced — just sitting on top of an
-                // optionally-scrambled TCP stream rather than raw TCP.
-                let noise_cfg = noise::Config::new(kp)?;
-                Ok(inner
-                    .upgrade(Version::V1Lazy)
-                    .authenticate(noise_cfg)
-                    .multiplex(yamux::Config::default())
-                    .map(|(p, c), _| (p, StreamMuxerBox::new(c))))
-            })?;
-
-        // DNS resolver layer. `with_dns()` reads the system resolver config
-        // (`/etc/resolv.conf`). On Android that file does NOT exist, so the
-        // upstream `system_conf::read_system_conf()` returns
-        // `No such file or directory (os error 2)` (libp2p-dns even documents
-        // this can panic) and the whole node fails to start. Android has no
-        // `/etc/resolv.conf`; the system DNS servers live behind the
-        // ConnectivityManager. Rather than reach through JNI for them, we hand
-        // libp2p an explicit public-resolver config (Cloudflare 1.1.1.1) via
-        // `with_dns_config`, which never touches the filesystem. Desktop keeps
-        // the system resolver so it honours the user's DNS settings/VPN.
-        #[cfg(target_os = "android")]
-        let swarm = swarm.with_dns_config(
-            libp2p::dns::ResolverConfig::cloudflare(),
-            libp2p::dns::ResolverOpts::default(),
-        );
-        #[cfg(not(target_os = "android"))]
-        let swarm = swarm.with_dns()?;
-
-        let mut swarm = swarm
-            // Splice in the relay-client transport (used when dialing
-            // `/p2p/<relay>/p2p-circuit/p2p/<target>` multiaddrs).
-            // The companion `relay::client::Behaviour` lands in the
-            // next `with_behaviour` closure as a second argument.
-            .with_relay_client(noise::Config::new, yamux::Config::default)?
-            .with_behaviour(move |_kp, relay_client| {
-                Behaviour::new(
-                    &identity_for_behaviour,
-                    relay_client,
-                    enable_relay_server,
-                    disable_mdns,
-                )
-            })?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
-            .build();
-
-        // Listen on all interfaces with random port
-        let listen_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", self.config.listen_port)
-            .parse()
-            .expect("Valid listen address");
-
-        swarm.listen_on(listen_addr.clone())?;
-
-        info!("Listening on: {:?}", listen_addr);
-
-        // Build the effective seed-address list in priority order:
-        //   1. CLI --bootstrap flags (highest priority, user override)
-        //   2. PEX cache — peers we previously had successful
-        //      exchanges with, newest first, cap 50. Lets a returning
-        //      user reconnect without ever touching the public
-        //      bootstrap network.
-        //   3. Signed HTTPS manifest from
-        //      https://bootstrap.me55.network/manifest.json (Phase
-        //      1.A.2). Soft failure: skipped on network errors or
-        //      while MAINTAINER_PUBKEY is the placeholder zero.
-        //   4. Hardcoded default bootstraps shipped with the binary
-        //      (skipped when --no-default-bootstrap is set).
-        //   5. DNSADDR TXT lookup at _dnsaddr.bootstrap.me55.network
-        //      (Phase 1.A.2). Unsigned — used only as a fallback when
-        //      earlier sources are empty.
-        // Duplicates across sources are de-duped by multiaddr-string
-        // so the libp2p dial loop doesn't fire twice for the same peer.
-        let mut seeds: Vec<String> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for s in &self.config.bootstrap_nodes {
-            if seen.insert(s.clone()) {
-                seeds.push(s.clone());
-            }
-        }
-        if let Some(ref store) = self.message_store {
-            match store.peer_cache_recent_good(50) {
-                Ok(rows) => {
-                    for (_pid_bytes, addr_str) in rows {
-                        if seen.insert(addr_str.clone()) {
-                            seeds.push(addr_str);
-                        }
-                    }
-                }
-                Err(e) => warn!("PEX cache read failed: {}", e),
-            }
-        }
-        if self.config.use_default_bootstraps {
-            // Phase 1.A.2: try the signed manifest first (fresher than
-            // the hardcoded list). 10s timeout via the reqwest client
-            // built inside fetch_signed_manifest. Errors are expected
-            // pre-release (MAINTAINER_PUBKEY is still the placeholder)
-            // and on hostile networks (DNS blocked, HTTPS blocked) —
-            // we log at info! and fall through.
-            match crate::network::bootstrap::fetch_signed_manifest(
-                crate::network::bootstrap::DEFAULT_MANIFEST_URL,
-                &crate::network::bootstrap::MAINTAINER_PUBKEY,
+        // Transport selection (HC04):
+        // - Legacy: RecoverableTcp(+Scramble) → Noise → Yamux, then Swarm DNS.
+        // - HttpsOnly: WSS(DNS(TCP)) → Noise → Yamux; DNS stays *inside* WSS
+        //   (do not wrap the whole stack with with_dns — that strips SNI host).
+        #[cfg(feature = "https-transport")]
+        let mut swarm = if use_wss {
+            info!("TransportPolicy=HttpsOnly: assembling WSS(DNS(TCP))+Noise+Yamux");
+            let tls = crate::network::https_transport::tls_for_node(
+                &self.config.https_lab_trust_ders,
+                &self.config.https_lab_server_cert_key,
+            )?;
+            let (transport, relay_client) =
+                crate::network::https_transport::build_authorized_wss_relay_noise_yamux(
+                    &keypair,
+                    tls,
+                    crate::network::admission::AdmitOpts {
+                        allow_non_443: self.config.https_lab_ports,
+                        privileged_ingress: https_ingress.is_some()
+                            || self.config.https_lab_server_cert_key.is_some(),
+                    },
+                    self.https_authority.clone(),
+                ).map_err(anyhow::Error::from_boxed)?;
+            let behaviour = Behaviour::new(
+                &identity_for_behaviour,
+                relay_client,
+                enable_relay_server,
+                disable_mdns,
+                relay_only,
+            ).map_err(anyhow::Error::from_boxed)?;
+            let behaviour = if let Some(ingress) = https_ingress.as_ref() {
+                behaviour.with_loopback_ingress_quotas(self.peer_id(), ingress)
+                    .map_err(anyhow::Error::from_boxed)?
+            } else {
+                behaviour
+            };
+            Swarm::new(
+                transport,
+                behaviour,
+                keypair.public().to_peer_id(),
+                libp2p::swarm::Config::with_tokio_executor()
+                    .with_idle_connection_timeout(Duration::from_secs(24 * 3600)),
             )
-            .await
-            {
-                Ok(manifest) => {
-                    info!(
-                        "Bootstrap manifest v{} fetched + verified ({} entries, expires {})",
-                        manifest.version,
-                        manifest.bootstraps.len(),
-                        manifest.expires_at
-                    );
-                    // F35 (WP-N): the manifest's min_client_version was inert.
-                    // Read it and warn when we're below the floor; if
-                    // enforce_min_version is set, refuse to use this manifest.
-                    let below = crate::network::bootstrap::client_below_floor(
-                        env!("CARGO_PKG_VERSION"),
-                        &manifest.min_client_version,
-                    );
-                    if below {
-                        warn!(
-                            "Client v{} is below the network's minimum v{} — upgrade recommended (F35).",
-                            env!("CARGO_PKG_VERSION"),
-                            manifest.min_client_version
-                        );
-                    }
-                    if below && self.config.enforce_min_version {
-                        warn!("--enforce-min-version set: refusing this manifest's bootstraps.");
-                    } else {
-                        for entry in manifest.bootstraps {
-                            if seen.insert(entry.multiaddr.clone()) {
-                                seeds.push(entry.multiaddr);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    info!("Signed manifest skipped: {} (falling back to hardcoded list)", e);
-                }
-            }
-
-            for addr in crate::network::bootstrap::hardcoded_defaults() {
-                let s = addr.to_string();
-                if seen.insert(s.clone()) {
-                    seeds.push(s);
-                }
-            }
-
-            // DNSADDR: lowest priority because unsigned. Only attempt
-            // when no peers from any higher-priority source landed,
-            // OR keep them as a true last-resort fallback.
-            if seeds.is_empty() {
-                let dns_addrs = crate::network::bootstrap::dnsaddr_lookup(
-                    crate::network::bootstrap::DEFAULT_DNSADDR_DOMAIN,
-                )
-                .await;
-                if !dns_addrs.is_empty() {
-                    info!(
-                        "DNSADDR fallback yielded {} bootstrap addr(s) from {}",
-                        dns_addrs.len(),
-                        crate::network::bootstrap::DEFAULT_DNSADDR_DOMAIN
-                    );
-                }
-                for addr in dns_addrs {
-                    let s = addr.to_string();
-                    if seen.insert(s.clone()) {
-                        seeds.push(s);
-                    }
-                }
-            }
-        }
-        if seeds.is_empty() {
-            info!(
-                "No bootstrap seeds configured (no --bootstrap, no PEX cache, no defaults). \
-                 Node will only find peers via mDNS on the local network."
-            );
         } else {
-            info!("Seeding {} bootstrap candidate(s)", seeds.len());
-        }
+            Self::build_legacy_swarm(
+                keypair,
+                obfs_key,
+                obfs_jitter_ms,
+                identity_for_behaviour,
+                enable_relay_server,
+                disable_mdns,
+                relay_only,
+                https_ingress.clone(),
+            )?
+        };
 
-        // Seed Kademlia from the merged list. Each entry must be a
-        // full multiaddr including the `/p2p/<PeerId>` suffix — the
-        // PeerId is what Kademlia needs to slot the address into its
-        // routing table. Bad addresses are warned about and skipped
-        // so one typo can't block startup.
-        for addr_str in &seeds {
-            match Self::parse_bootstrap_addr(addr_str) {
-                Ok((peer, addr)) => {
-                    swarm
-                        .behaviour_mut()
-                        .kademlia
-                        .add_address(&peer, addr.clone());
-                    if let Err(e) = swarm.dial(addr.clone()) {
-                        warn!("Bootstrap dial failed for {}: {}", addr_str, e);
-                    } else {
-                        info!("Seeded Kademlia with bootstrap peer {} at {}", peer, addr);
-                    }
+        #[cfg(not(feature = "https-transport"))]
+        let mut swarm = Self::build_legacy_swarm(
+            keypair,
+            obfs_key,
+            obfs_jitter_ms,
+            identity_for_behaviour,
+            enable_relay_server,
+            disable_mdns,
+            relay_only,
+            https_ingress.clone(),
+        )?;
+
+        // Listen: Legacy raw public; HttpsOnly lab WSS or skip (dial-only).
+        if use_wss {
+            #[cfg(feature = "https-transport")]
+            {
+                if https_ingress.is_none() && self.config.https_lab_server_cert_key.is_some() {
+                    let mut listen = Multiaddr::empty();
+                    listen.push(libp2p::multiaddr::Protocol::Ip4(
+                        std::net::Ipv4Addr::LOCALHOST.into(),
+                    ));
+                    listen.push(libp2p::multiaddr::Protocol::Tcp(self.config.listen_port));
+                    listen.push(libp2p::multiaddr::Protocol::Wss(
+                        crate::network::https_transport::DEFAULT_WSS_PATH.into(),
+                    ));
+                    crate::network::admission::admit_listen(
+                        self.config.transport_policy,
+                        &listen,
+                        crate::network::admission::AdmitOpts {
+                            allow_non_443: true,
+                            privileged_ingress: true,
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let direct_listener = swarm.listen_on(listen.clone())?;
+                    self.relay_recovery
+                        .register_direct(direct_listener, listen.clone());
+                    info!("HttpsOnly lab WSS listening on: {:?}", listen);
+                } else if https_ingress.is_none() {
+                    info!(
+                        "HttpsOnly: no raw public listen (dial-only until WSS ingress/HC05)"
+                    );
                 }
-                Err(e) => warn!("Skipping bad bootstrap addr {:?}: {}", addr_str, e),
             }
+        } else {
+            let listen_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", self.config.listen_port)
+                .parse()
+                .expect("Valid listen address");
+
+            crate::network::admission::admit_listen(
+                self.config.transport_policy,
+                &listen_addr,
+                admit_opts,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+            let direct_listener = swarm.listen_on(listen_addr.clone())?;
+            self.relay_recovery
+                .register_direct(direct_listener, listen_addr.clone());
+
+            info!("Listening on: {:?}", listen_addr);
         }
 
-        // Relay setup. For each `--relay` multiaddr: dial the relay,
-        // then listen on `addr/p2p-circuit` so other peers (also
-        // configured with the same relay) can reach this node through
-        // it. `listen_on` succeeds immediately — the listener only
-        // becomes active once the relay reservation is accepted.
-        for addr_str in &self.config.relay_addrs {
-            match Self::parse_bootstrap_addr(addr_str) {
-                Ok((peer, addr)) => {
-                    if let Err(e) = swarm.dial(addr.clone()) {
-                        warn!("Relay dial failed for {}: {}", addr_str, e);
-                        continue;
-                    }
-                    info!("Dialing relay {} at {}", peer, addr);
-
-                    let circuit_addr: Multiaddr = match format!("{}/p2p-circuit", addr).parse() {
-                        Ok(a) => a,
-                        Err(e) => {
-                            warn!("Failed to build circuit multiaddr from {}: {}", addr, e);
-                            continue;
-                        }
-                    };
-                    match swarm.listen_on(circuit_addr.clone()) {
-                        Ok(_) => info!("Listening on circuit-relay: {}", circuit_addr),
-                        Err(e) => warn!("listen_on({}) failed: {}", circuit_addr, e),
-                    }
-                }
-                Err(e) => warn!("Skipping bad relay addr {:?}: {}", addr_str, e),
-            }
+        if let Some(ingress) = https_ingress {
+            // Validated loopback-only plaintext WS terminates the local proxy hop.
+            // Public WSS advertisements are added only after NewListenAddr confirms bind.
+            let listener = swarm.listen_on(ingress.clone())?;
+            self.relay_recovery.register_direct(listener, ingress.clone());
+            info!("HTTPS proxy backend listening on: {}", ingress);
         }
+
+        // Register every endpoint of a trusted keeper; replica accounting still
+        // deduplicates PeerId in the mailbox layer.
+        for (peer, address) in self.trusted_mailbox_routes()? {
+            swarm.add_peer_address(peer, address.clone());
+            swarm.behaviour_mut().kademlia.add_address(&peer, address);
+        }
+
+        self.relay_recovery
+            .maintain(&mut swarm, std::time::Instant::now());
+        self.seed_recovery
+            .maintain(&mut swarm, std::time::Instant::now());
 
         if self.config.enable_relay_server {
             info!("Relay-server mode: this node will accept circuit reservations from NAT'd peers");
         }
 
         self.swarm = Some(swarm);
+        self.transport_started = true;
 
         // Ensure we have a healthy pool of one-time prekeys ready to
         // hand out on prekey-fetch requests. Failure is logged but
@@ -619,35 +713,300 @@ impl P2PNode {
         Ok(())
     }
 
-    /// Split a `/.../p2p/<PeerId>` multiaddr into its PeerId and the
-    /// transport-only prefix. Returns Err if the trailing `/p2p/...`
-    /// component is missing — without it Kademlia can't index the
-    /// address.
-    fn parse_bootstrap_addr(s: &str) -> Result<(PeerId, Multiaddr)> {
+    fn build_legacy_swarm(
+        keypair: libp2p::identity::Keypair,
+        obfs_key: Option<[u8; 32]>,
+        obfs_jitter_ms: Option<u32>,
+        identity_for_behaviour: Identity,
+        enable_relay_server: bool,
+        disable_mdns: bool,
+        relay_only: bool,
+        https_ingress: Option<Multiaddr>,
+    ) -> Result<Swarm<Behaviour>> {
+        // NOTE: .with_quic() is disabled while the "quic" libp2p feature is off.
+        // Bypass `.with_tcp` to splice optional ScrambleStream before Noise
+        // (audit/INVARIANTS.md §17 Phase 4b).
+        let swarm = SwarmBuilder::with_existing_identity(keypair)
+            .with_tokio()
+            .with_other_transport(
+                |kp| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                    use crate::network::{scramble_handshake, MaybeScrambled};
+                    use libp2p::core::muxing::StreamMuxerBox;
+                    use libp2p::core::transport::Transport as _;
+                    use libp2p::core::upgrade::Version;
+                    use libp2p::core::ConnectedPoint;
+
+                    #[cfg(target_os = "windows")]
+                    let base = crate::network::tcp_recovery::RecoverableTcp::new();
+                    #[cfg(not(target_os = "windows"))]
+                    let base = libp2p::tcp::tokio::Transport::new(
+                        libp2p::tcp::Config::default().port_reuse(true).nodelay(true),
+                    );
+
+                    let inner = base.and_then(move |stream, endpoint| {
+                        let is_dialer = matches!(endpoint, ConnectedPoint::Dialer { .. });
+                        let key = obfs_key;
+                        let jitter = obfs_jitter_ms;
+                        async move {
+                            match key {
+                                Some(k) => scramble_handshake(stream, &k, is_dialer, jitter)
+                                    .await
+                                    .map(MaybeScrambled::Scrambled),
+                                None => Ok(MaybeScrambled::Plain(stream)),
+                            }
+                        }
+                    });
+
+                    let noise_cfg = noise::Config::new(kp)?;
+                    Ok(inner
+                        .upgrade(Version::V1Lazy)
+                        .authenticate(noise_cfg)
+                        .multiplex(yamux::Config::default())
+                        .map(|(p, c), _| (p, StreamMuxerBox::new(c))))
+                },
+            )?;
+
+        // Preserve the existing raw/Scramble branch and identity while adding a
+        // separate plaintext WS proxy backend to the same Noise/Yamux swarm.
+        #[cfg(feature = "https-transport")]
+        let swarm = swarm.with_other_transport(
+            |kp| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                use libp2p::core::transport::OptionalTransport;
+                let transport = if https_ingress.is_some() {
+                    OptionalTransport::some(crate::network::https_transport::build_wss_noise_yamux(
+                        kp,
+                        libp2p::websocket::tls::Config::client(),
+                    )?)
+                } else {
+                    OptionalTransport::none()
+                };
+                Ok(transport)
+            },
+        )?;
+
+        #[cfg(target_os = "android")]
+        let swarm = swarm.with_dns_config(
+            libp2p::dns::ResolverConfig::cloudflare(),
+            libp2p::dns::ResolverOpts::default(),
+        );
+        #[cfg(not(target_os = "android"))]
+        let swarm = swarm.with_dns()?;
+
+        Ok(swarm
+            .with_relay_client(noise::Config::new, yamux::Config::default)?
+            .with_behaviour(move |_kp, relay_client| {
+                let behaviour = Behaviour::new(
+                    &identity_for_behaviour,
+                    relay_client,
+                    enable_relay_server,
+                    disable_mdns,
+                    relay_only,
+                )?;
+                if let Some(ingress) = https_ingress.as_ref() {
+                    behaviour.with_loopback_ingress_quotas(identity_for_behaviour.peer_id(), ingress)
+                } else {
+                    Ok(behaviour)
+                }
+            })?
+            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(24 * 3600)))
+            .build())
+    }
+
+    fn validate_https_ingress_identity(config: &Config, peer: PeerId) -> Result<Option<Multiaddr>> {
+        let ingress = config.validated_https_ingress()?;
+        for value in &config.https_external_addrs {
+            let address: Multiaddr = value.parse()?;
+            anyhow::ensure!(
+                matches!(address.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(id)) if id == peer),
+                "HTTPS external address PeerId must match this node's identity"
+            );
+        }
+        Ok(ingress)
+    }
+
+    fn is_https_ingress_listener(&self, id: libp2p::core::transport::ListenerId) -> bool {
+        self.config.https_ingress_listen.as_ref()
+            .and_then(|value| value.parse::<Multiaddr>().ok())
+            .is_some_and(|address| self.relay_recovery.is_direct_listener_for(id, &address))
+    }
+
+    fn set_https_external_addresses(&self, swarm: &mut Swarm<Behaviour>, active: bool) {
+        for value in &self.config.https_external_addrs {
+            if let Ok(address) = value.parse::<Multiaddr>() {
+                if active { swarm.add_external_address(address); }
+                else { swarm.remove_external_address(&address); }
+            }
+        }
+    }
+
+    fn shareable_addresses(&self, swarm: &Swarm<Behaviour>) -> Vec<String> {
+        if self.config.https_ingress_listen.is_some() {
+            swarm.external_addresses().map(ToString::to_string).collect()
+        } else {
+            swarm.listeners().map(|address| {
+                crate::network::bootstrap::with_peer_suffix(address.clone(), self.peer_id()).to_string()
+            }).collect()
+        }
+    }
+
+    /// The opt-in direct TLS lab listener is reachable as localhost, which is
+    /// also the name checked by the lab certificate. Publish that exact DNS
+    /// route so reservations preserve the caller's authorized outer origin.
+    /// Production reverse-proxy addresses always come from explicit config.
+    fn lab_wss_public_address(config: &Config, peer: PeerId, address: &Multiaddr) -> Option<Multiaddr> {
         use libp2p::multiaddr::Protocol;
-        let full: Multiaddr = s
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid multiaddr: {}", e))?;
-        let peer = full
-            .iter()
-            .find_map(|p| match p {
-                Protocol::P2p(pid) => Some(pid),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("multiaddr is missing a /p2p/<PeerId> suffix")
-            })?;
-        Ok((peer, full))
+        if config.transport_policy != crate::network::TransportPolicy::HttpsOnly
+            || !config.https_lab_ports
+            || config.https_lab_server_cert_key.is_none()
+            || !config.enable_relay_server
+            || config.https_ingress_listen.is_some()
+        {
+            return None;
+        }
+        let parts: Vec<_> = address.iter().collect();
+        let (host, port, path) = match parts.as_slice() {
+            [Protocol::Ip4(ip), Protocol::Tcp(port), Protocol::Wss(path)]
+                if ip.is_loopback() && *port != 0 =>
+            {
+                (Protocol::Dns4("localhost".into()), *port, path.clone())
+            }
+            [Protocol::Ip6(ip), Protocol::Tcp(port), Protocol::Wss(path)]
+                if ip.is_loopback() && *port != 0 =>
+            {
+                (Protocol::Dns6("localhost".into()), *port, path.clone())
+            }
+            _ => return None,
+        };
+        Some(Multiaddr::empty().with(host).with(Protocol::Tcp(port))
+            .with(Protocol::Wss(path)).with(Protocol::P2p(peer)))
+    }
+
+    /// A Legacy relay behind HTTPS ingress still serves old raw clients. Keep
+    /// only concrete public raw addresses in its shared advertisement set;
+    /// the loopback WS backend and private interface addresses are never routes.
+    fn public_raw_listener(address: &Multiaddr) -> bool {
+        use libp2p::multiaddr::Protocol;
+        let mut parts = address.iter();
+        let host = parts.next();
+        if !matches!(parts.next(), Some(Protocol::Tcp(port)) if port != 0) || parts.next().is_some() {
+            return false;
+        }
+        match host {
+            Some(Protocol::Ip4(ip)) => {
+                let [a, b, c, _] = ip.octets();
+                // Conservative exclusion of special-use, shared, private,
+                // documentation, benchmarking, multicast and reserved ranges.
+                !matches!(a, 0 | 10 | 127 | 224..=255)
+                    && !(a == 100 && (64..=127).contains(&b))
+                    && !(a == 169 && b == 254)
+                    && !(a == 172 && (16..=31).contains(&b))
+                    && !(a == 192 && (b == 168 || (b == 0 && matches!(c, 0 | 2)) || (b == 88 && c == 99)))
+                    && !(a == 198 && (matches!(b, 18 | 19) || (b == 51 && c == 100)))
+                    && !(a == 203 && b == 0 && c == 113)
+            }
+            Some(Protocol::Ip6(ip)) => {
+                let words = ip.segments();
+                // Accept native global unicast 2000::/3 conservatively; reject
+                // IETF special-use 2001::/23, documentation and 6to4. This also
+                // excludes mapped IPv4, loopback, ULA, link-local and multicast.
+                words[0] & 0xe000 == 0x2000
+                    && !(words[0] == 0x2001 && (words[1] <= 0x01ff || words[1] == 0x0db8))
+                    && words[0] != 0x2002
+                    && !(words[0] == 0x3fff && words[1] & 0xf000 == 0)
+            }
+            _ => false,
+        }
     }
 
     /// Connect to a specific peer by Multiaddr
     pub fn connect_to_peer(&mut self, address: Multiaddr) -> Result<()> {
-        let swarm = self.swarm.as_mut().ok_or_else(|| anyhow::anyhow!("Swarm not initialized"))?;
+        if let Err(error) = self.authorize_manual_route(&address) {
+            self.note_transport_failure(crate::network::transport_failure::classify_transport_error(error.as_ref()));
+            return Err(error);
+        }
+        let opts = crate::network::admission::AdmitOpts {
+            allow_non_443: self.config.https_lab_ports,
+            privileged_ingress: false,
+        };
+        if let Err(error) =
+            crate::network::admission::admit_dial(self.config.transport_policy, &address, opts)
+        {
+            self.revoke_failed_manual_https(&address);
+            self.note_transport_failure(crate::network::transport_failure::classify_transport_error(
+                &error,
+            ));
+            return Err(error.into());
+        }
+
+        let swarm = self
+            .swarm
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Swarm not initialized"))?;
 
         info!("Dialing peer: {}", address);
-        swarm.dial(address)?;
+        if let Err(error) = swarm.dial(address.clone()) {
+            self.revoke_failed_manual_https(&address);
+            let err = anyhow::Error::from(error);
+            self.note_transport_failure(crate::network::transport_failure::classify_transport_error(
+                err.as_ref(),
+            ));
+            return Err(err);
+        }
 
         Ok(())
+    }
+
+    fn revoke_failed_manual_https(&self, address: &Multiaddr) {
+        #[cfg(feature = "https-transport")]
+        if self.config.transport_policy.requires_wss() {
+            let _ = self.https_authority.revoke_explicit(address);
+        }
+        #[cfg(not(feature = "https-transport"))]
+        let _ = address;
+    }
+
+    fn authorize_manual_route(&self, address: &Multiaddr) -> Result<()> {
+        #[cfg(not(feature = "https-transport"))]
+        let _ = address;
+        if self.config.transport_policy.requires_wss() {
+            #[cfg(feature = "https-transport")]
+            self.https_authority.authorize_explicit(address)?;
+            #[cfg(not(feature = "https-transport"))]
+            anyhow::bail!("HttpsOnly requires --features https-transport");
+        }
+        Ok(())
+    }
+
+    fn note_transport_failure(&mut self, kind: crate::network::TransportFailureKind) {
+        if self.config.transport_policy.requires_wss() && self.transport_error != Some(kind) {
+            self.transport_error = Some(kind);
+            self.bump_ui_revision();
+        }
+    }
+
+    fn authorized_direct_connection(&self, peer: PeerId, address: &Multiaddr) -> bool {
+        #[cfg(feature = "https-transport")]
+        {
+            let address = crate::network::bootstrap::with_peer_suffix(address.clone(), peer);
+            return matches!(crate::network::admission::classify(&address),
+                crate::network::admission::AddrClass::Wss { peer: Some(expected), .. } if expected == peer)
+                && self.https_authority.permit(&address).is_ok();
+        }
+        #[cfg(not(feature = "https-transport"))]
+        { let _ = (peer, address); false }
+    }
+
+    fn transport_route_usable(&self) -> bool {
+        self.relay_recovery.reservation_count() > 0
+            || self.connections.values().any(|(peer, address, relayed)|
+                !relayed && self.authorized_direct_connection(*peer, address))
+    }
+
+    fn refresh_transport_ready(&mut self) {
+        if self.config.transport_policy.requires_wss() && self.transport_route_usable()
+            && self.transport_error.take().is_some() {
+            self.bump_ui_revision();
+        }
     }
 
     /// Get list of connected peers
@@ -683,30 +1042,25 @@ impl P2PNode {
         cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         cleanup_tick.tick().await;
 
-        // Phase-4-mailbox: republish drops to the DHT periodically so
-        // they outlive Kad's per-record TTL.
-        let mut republish_tick =
-            tokio::time::interval(Duration::from_secs(mailbox::REPUBLISH_TICK_SECS));
-        republish_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        republish_tick.tick().await;
-
-        // Phase-4-mailbox: walk the DHT for drops addressed to us.
-        let mut poll_tick =
-            tokio::time::interval(Duration::from_secs(mailbox::POLL_TICK_SECS));
-        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Fire the first poll soon after startup (1 second) so users
-        // running `ME55` after being offline don't wait 10 min
-        // for a stale-mailbox sweep.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
+        // Retry durable first-contact rows after a failed/timed-out prekey
+        // request. An in-flight fetch is deduplicated per peer.
+        let mut outbox_retry_tick = tokio::time::interval(Duration::from_secs(5));
+        outbox_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut prekey_tick = tokio::time::interval(Duration::from_secs(60));
+        let mut keeper_tick = tokio::time::interval(Duration::from_secs(60));
+        keeper_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        prekey_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        prekey_tick.tick().await;
         loop {
             tokio::select! {
                 // Handle CLI commands
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(NodeCommand::Connect(addr)) => {
-                            info!("Dialing peer: {}", addr);
-                            if let Err(e) = swarm.dial(addr) {
+                            // Same admission + authority gate as `connect_to_peer`
+                            // (HC12-05): Legacy must still reject WSS; HttpsOnly
+                            // must sticky-authorize before dial.
+                            if let Err(e) = self.connect_to_peer(addr) {
                                 error!("Failed to dial: {}", e);
                             }
                         }
@@ -715,7 +1069,63 @@ impl P2PNode {
                             // doesn't end up in a remote log aggregator's
                             // info stream. INVARIANTS §19.
                             debug!("Send requested to {}: {}", peer_id, message);
-                            self.try_send_or_queue(&mut swarm, peer_id, message);
+                            if let Err(e) = self.try_send_or_queue(&mut swarm, peer_id, message) {
+                                error!("Failed to save outgoing DM: {}", e);
+                            }
+                        }
+                        Some(NodeCommand::SendStored(peer, content, reply)) => {
+                            let result = self.try_send_or_queue(&mut swarm, peer, content).map_err(|e| e.to_string());
+                            if result.is_ok() {
+                                self.bump_ui_revision();
+                            }
+                            let _ = reply.send(result);
+                        }
+                        Some(NodeCommand::QueryDeliveryStatus(history_id, reply)) => {
+                            let result = self.message_store.as_ref()
+                                .ok_or_else(|| "Message store unavailable".to_string())
+                                .and_then(|s| s.delivery_for_history(history_id).map_err(|e| e.to_string()));
+                            let _ = reply.send(result);
+                        }
+                        Some(NodeCommand::RetryDm(history_id, reply)) => {
+                            let result = self.message_store.as_ref()
+                                .ok_or_else(|| anyhow::anyhow!("Message store unavailable"))
+                                .and_then(|s| s.retry_delivery(history_id))
+                                .and_then(|bytes| PeerId::from_bytes(&bytes).map_err(Into::into));
+                            let result = result.map(|peer| {
+                                self.drain_outbox_for(&mut swarm, peer);
+                                if !swarm.is_connected(&peer) { self.dial_via_relay(&mut swarm, peer); }
+                            }).map_err(|e| e.to_string());
+                            let _ = reply.send(result);
+                        }
+                        Some(NodeCommand::QueryStatus(reply)) => {
+                            let _ = reply.send(NodeStatusDto {
+                                connected_peers: swarm.connected_peers().count(),
+                                relay_reservations: self.relay_recovery.reservation_count(),
+                                relayed_peers: self.connections.values().filter(|(_, _, relayed)| *relayed)
+                                    .map(|(peer, _, _)| peer.to_string()).collect::<HashSet<_>>().into_iter().collect(),
+                                listen_addresses: self.shareable_addresses(&swarm),
+                                platform: std::env::consts::OS,
+                                transport_policy: self.config.transport_policy,
+                                strict_active: self.transport_started && self.config.transport_policy.requires_wss(),
+                                transport_degraded: self.config.transport_policy.requires_wss() && !self.transport_route_usable(),
+                                transport_error: self.transport_error,
+                                ui_revision: self.ui_revision.load(Ordering::SeqCst),
+                            });
+                        }
+                        Some(NodeCommand::QueryMessagePage(peer, before, reply)) => {
+                            let result = self.message_store.as_ref()
+                                .ok_or_else(|| "Message store unavailable".to_string())
+                                .and_then(|s| s.get_conversation_before(&self.identity.peer_id().to_bytes(), &peer.to_bytes(), 60, before)
+                                    .map_err(|e| e.to_string()))
+                                .map(|rows| rows.into_iter().map(|m| MessageDto {
+                                    id: m.id,
+                                    expires_at: m.timestamp.saturating_add(m.ttl),
+                                    is_own: m.sender == self.identity.peer_id().to_bytes(),
+                                    sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
+                                    content: String::from_utf8_lossy(&m.ciphertext).into_owned(),
+                                    timestamp: m.timestamp,
+                                }).collect());
+                            let _ = reply.send(result);
                         }
                         Some(NodeCommand::ListPeers) => {
                             if self.connected_peers.is_empty() {
@@ -778,9 +1188,17 @@ impl P2PNode {
                                     .unwrap_or_default()
                                     .into_iter()
                                     .filter_map(|(pid_bytes, _pk, alias)| {
-                                        PeerId::from_bytes(&pid_bytes).ok().map(|pid| ContactDto {
-                                            peer_id: pid.to_string(),
-                                            alias,
+                                        PeerId::from_bytes(&pid_bytes).ok().map(|pid| {
+                                            let me = self.identity.peer_id().to_bytes();
+                                            let latest_message = s.get_conversation(&me, &pid_bytes, 1).ok()
+                                                .and_then(|rows| rows.into_iter().next()).map(|m| MessageDto {
+                                                    id: m.id, is_own: m.sender == me,
+                                                    expires_at: m.timestamp.saturating_add(m.ttl),
+                                                    sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
+                                                    content: String::from_utf8_lossy(&m.ciphertext).into_owned(), timestamp: m.timestamp,
+                                                });
+                                            ContactDto { peer_id: pid.to_string(), alias, latest_message,
+                                                last_incoming_id: s.last_incoming_message_id(&me, &pid_bytes).unwrap_or(0) }
                                         })
                                     })
                                     .collect(),
@@ -803,6 +1221,8 @@ impl P2PNode {
                                             .map(|p| p.to_string())
                                             .unwrap_or_else(|_| "?".to_string());
                                         MessageDto {
+                                            id: m.id,
+                                            expires_at: m.timestamp.saturating_add(m.ttl),
                                             sender,
                                             content: String::from_utf8_lossy(&m.ciphertext)
                                                 .into_owned(),
@@ -846,16 +1266,14 @@ impl P2PNode {
                             let _ = reply.send(result);
                         }
                         Some(NodeCommand::ListAddrs) => {
-                            let me = self.identity.peer_id();
-                            if self.listen_addrs.is_empty() {
+                            let addresses = self.shareable_addresses(&swarm);
+                            if addresses.is_empty() {
                                 println!("\nNo listen addresses bound yet.");
                             } else {
                                 println!("\nYour shareable multiaddrs:");
                                 println!("─────────────────────────────────────");
-                                for addr in &self.listen_addrs {
-                                    // Append /p2p/<our peer id> so the result is
-                                    // a complete dial-able address.
-                                    println!("  {}/p2p/{}", addr, me);
+                                for addr in &addresses {
+                                    println!("  {}", addr);
                                 }
                                 println!("─────────────────────────────────────");
                                 println!("Send any of these to a peer; they `connect` to it.");
@@ -879,7 +1297,7 @@ impl P2PNode {
                                             for msg in messages {
                                                 let sender_str = String::from_utf8_lossy(&msg.sender);
                                                 let content = String::from_utf8_lossy(&msg.ciphertext);
-                                                println!("  [{}] {}: {}", 
+                                                println!("  [{}] {}: {}",
                                                     chrono_format(msg.timestamp),
                                                     truncate_peer(&sender_str, 16),
                                                     content);
@@ -898,18 +1316,28 @@ impl P2PNode {
                         // ─────── Phase 5 group-chat handlers ───────
                         Some(NodeCommand::GroupCreate(name, members)) => {
                             self.handle_group_create(&mut swarm, name, members);
+                            self.bump_ui_revision();
                         }
                         Some(NodeCommand::GroupList) => {
                             self.handle_group_list();
                         }
                         Some(NodeCommand::GroupSend(group_id, content)) => {
                             self.group_send(&mut swarm, group_id, &content);
+                            self.bump_ui_revision();
                         }
                         Some(NodeCommand::GroupAdd(group_id, peer_id)) => {
                             self.handle_group_add(&mut swarm, group_id, peer_id);
                         }
                         Some(NodeCommand::GroupRemove(group_id, peer_id)) => {
                             self.handle_group_remove(&mut swarm, group_id, peer_id);
+                        }
+                        Some(NodeCommand::GroupMembershipStored { group_id, peer_id, adding, reply }) => {
+                            let result = self.durable_group_change(&mut swarm, group_id, peer_id, adding)
+                                .map_err(|e| e.to_string());
+                            if result.is_ok() {
+                                self.bump_ui_revision();
+                            }
+                            let _ = reply.send(result);
                         }
                         Some(NodeCommand::GroupLeave(group_id)) => {
                             self.handle_group_leave(&mut swarm, group_id);
@@ -928,6 +1356,23 @@ impl P2PNode {
 
                 // Periodic TTL sweep on the local message store
                 // and the offline outbox.
+                _ = prekey_tick.tick() => {
+                    // A failed durable replacement stops this node rather than
+                    // advertising key state whose persistence is uncertain.
+                    if self.identity.maintain_prekeys_at(&self._profile_lock, unix_seconds_now())? {
+                        info!("Signed prekey maintenance completed, generation {}", self.identity.signed_prekey_gen());
+                    }
+                }
+                _ = keeper_tick.tick() => {
+                    if let Some(store)=&self.message_store {
+                        if let Err(e)=store.mailbox_cleanup(unix_seconds_now()) {warn!("Offline expiry cleanup failed: {}",e);}
+                    }
+                    if let Some(keeper)=&self.mailbox_keeper {
+                        if let Err(e)=keeper.cleanup(unix_seconds_now()) {
+                            warn!("Keeper expiry cleanup failed: {}",e);
+                        }
+                    }
+                }
                 _ = cleanup_tick.tick() => {
                     if let Some(ref store) = self.message_store {
                         match store.cleanup_expired() {
@@ -961,45 +1406,99 @@ impl P2PNode {
                     self.evict_idle_sessions();
                 }
 
-                // Phase-4-mailbox republish.
-                _ = republish_tick.tick() => {
-                    self.republish_mailbox_drops(&mut swarm);
-                }
-
-                // Phase-4-mailbox poll.
-                _ = poll_tick.tick() => {
-                    self.poll_mailbox_slots(&mut swarm);
+                _ = outbox_retry_tick.tick() => {
+                    self.maintain_mailbox_receiver(&mut swarm);
+                    self.maintain_mailbox_sender(&mut swarm);
+                    self.prune_pending_recvs();
+                    self.maintain_group_recovery(&mut swarm);
+                    self.maintain_session_repairs(&mut swarm);
+                    self.retry_pending_connections(&mut swarm);
+                    self.seed_recovery.maintain(&mut swarm, std::time::Instant::now());
+                    let peers: Vec<_> = swarm.connected_peers().copied().collect();
+                    for peer in peers {
+                        self.drain_outbox_for(&mut swarm, peer);
+                    }
                 }
 
                 // Handle swarm events
                 event = swarm.select_next_some() => {
                     match event {
-                        SwarmEvent::NewListenAddr { address, .. } => {
+                        SwarmEvent::NewListenAddr { listener_id, address } => {
+                            self.relay_recovery.listener_ready(listener_id, std::time::Instant::now());
+                            self.refresh_transport_ready();
                             info!("Listening on: {}", address);
                             if !self.listen_addrs.contains(&address) {
                                 self.listen_addrs.push(address.clone());
                             }
-                            // Relay-server only: advertise our listen addresses as
-                            // confirmed external addresses. Without this the relay
-                            // grants reservations with an EMPTY address list, and
-                            // libp2p's `make_reservation` on the destination rejects
-                            // an empty-address reservation (`NoAddressesInReservation`)
-                            // → the destination's relay-client never enters the
-                            // `Reservation::Accepted` state → it answers every inbound
-                            // circuit STOP with `NO_RESERVATION`, which the relay
-                            // surfaces to the dialer as `UNEXPECTED_MESSAGE`. Net
-                            // effect without this line: client↔client relayed DM can
-                            // NEVER establish. A relay-server is publicly reachable by
-                            // definition, so treating its bound addresses as external
-                            // is correct.
-                            if self.config.enable_relay_server {
+                            // WSS routes require the loopback backend to be bound.
+                            // Legacy additionally retains public raw routes so old
+                            // clients receive usable raw circuit reservation addresses.
+                            // HttpsOnly and the WS backend never gain that raw exception.
+                            if self.is_https_ingress_listener(listener_id) {
+                                self.set_https_external_addresses(&mut swarm, true);
+                            } else if let Some(public) = Self::lab_wss_public_address(&self.config, self.peer_id(), &address) {
+                                swarm.add_external_address(public);
+                            } else if self.config.enable_relay_server
+                                && (self.config.https_ingress_listen.is_none()
+                                    || (self.config.transport_policy == crate::network::TransportPolicy::Legacy
+                                        && Self::public_raw_listener(&address))) {
                                 swarm.add_external_address(address.clone());
                             }
                         }
-                        SwarmEvent::ConnectionEstablished { peer_id, endpoint, num_established, .. } => {
+                        SwarmEvent::ExpiredListenAddr { listener_id, address } => {
+                            if self.relay_recovery.is_relay_listener(listener_id) {
+                                self.note_transport_failure(crate::network::TransportFailureKind::IngressUnavailable);
+                            }
+                            if self.is_https_ingress_listener(listener_id) {
+                                self.set_https_external_addresses(&mut swarm, false);
+                            }
+                            self.listen_addrs.retain(|addr| *addr != address);
+                            swarm.remove_external_address(&address);
+                            if let Some(public) = Self::lab_wss_public_address(&self.config, self.peer_id(), &address) {
+                                swarm.remove_external_address(&public);
+                            }
+                            if self.relay_recovery.is_relay_listener(listener_id) {
+                                self.relay_recovery.listener_failed(listener_id, std::time::Instant::now());
+                                swarm.remove_listener(listener_id);
+                            }
+                        }
+                        SwarmEvent::ListenerClosed { listener_id, addresses, .. } => {
+                            if self.relay_recovery.is_relay_listener(listener_id) {
+                                self.note_transport_failure(crate::network::TransportFailureKind::IngressUnavailable);
+                            }
+                            if self.is_https_ingress_listener(listener_id) {
+                                self.set_https_external_addresses(&mut swarm, false);
+                            }
+                            self.listen_addrs.retain(|addr| !addresses.contains(addr));
+                            for address in &addresses {
+                                swarm.remove_external_address(address);
+                                if let Some(public) = Self::lab_wss_public_address(&self.config, self.peer_id(), address) {
+                                    swarm.remove_external_address(&public);
+                                }
+                            }
+                            self.relay_recovery.listener_failed(listener_id, std::time::Instant::now());
+                        }
+                        SwarmEvent::ListenerError { listener_id, error } => {
+                            warn!("Listener failed: {}", error);
+                            if self.relay_recovery.is_relay_listener(listener_id) {
+                                self.note_transport_failure(crate::network::transport_failure::classify_transport_error(&error));
+                                self.relay_recovery.listener_failed(listener_id, std::time::Instant::now());
+                                swarm.remove_listener(listener_id);
+                            }
+                        }
+                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
                             info!("Connected to: {} via {:?}", peer_id, endpoint);
                             let addr = endpoint.get_remote_address();
-                            self.connected_peers.insert(peer_id, addr.clone());
+                            self.record_connection_open(connection_id, peer_id, addr.clone(), endpoint.is_relayed());
+                            if self.authorized_direct_connection(peer_id, addr) {
+                                self.refresh_transport_ready();
+                                self.bump_ui_revision();
+                            }
+                            self.relay_recovery.connected(peer_id);
+                            self.seed_recovery.connected(peer_id, std::time::Instant::now());
+                            if self.seed_recovery.is_seed(peer_id) {
+                                let _ = swarm.behaviour_mut().kademlia.bootstrap();
+                            }
                             // PEX writeback. A completed connection means
                             // TCP + Noise XX + Yamux all succeeded — far
                             // more than a port-scanner can fake, so the
@@ -1009,9 +1508,7 @@ impl P2PNode {
                             // so the cached value is directly dial-able
                             // by Kademlia on the next startup.
                             if let Some(ref store) = self.message_store {
-                                let dialable: Multiaddr = addr
-                                    .clone()
-                                    .with(libp2p::multiaddr::Protocol::P2p(peer_id));
+                                let dialable = crate::network::bootstrap::with_peer_suffix(addr.clone(), peer_id);
                                 let now = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_secs() as i64)
@@ -1024,9 +1521,7 @@ impl P2PNode {
                                     endpoint,
                                     libp2p::core::ConnectedPoint::Dialer { .. }
                                 );
-                                let relayed = addr.iter().any(|p| {
-                                    matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
-                                });
+                                let relayed = endpoint.is_relayed();
                                 let source = if relayed {
                                     "relayed"
                                 } else if is_outbound {
@@ -1058,7 +1553,9 @@ impl P2PNode {
                                 self.drain_outbox_for(&mut swarm, peer_id);
                             }
                         }
-                        SwarmEvent::ConnectionClosed { peer_id, cause, num_established, .. } => {
+                        SwarmEvent::ConnectionClosed { peer_id, connection_id, endpoint, cause, num_established, .. } => {
+                            let authorized_direct = self.authorized_direct_connection(peer_id, endpoint.get_remote_address());
+                            self.record_connection_closed(connection_id, peer_id, num_established);
                             warn!("Connection closed to: {} (cause: {:?})", peer_id, cause);
                             // A peer can hold several connections at once (mutual
                             // relay dials, a relayed circuit + a DCUtR direct
@@ -1069,10 +1566,19 @@ impl P2PNode {
                             // into the outbox and triggers duplicate delivery on
                             // the next reconnect.
                             if num_established == 0 {
-                                self.connected_peers.remove(&peer_id);
+                                if self.relay_recovery.is_relay(peer_id) || authorized_direct {
+                                    self.note_transport_failure(crate::network::TransportFailureKind::IngressUnavailable);
+                                }
+                                self.relay_recovery.peer_disconnected(&mut swarm, peer_id, std::time::Instant::now());
+                                self.seed_recovery.failed(peer_id, std::time::Instant::now());
                             }
                         }
                         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                            if let Some(kind) = crate::network::transport_failure::classify_dial_error(&error) {
+                                self.note_transport_failure(kind);
+                            }
+                            if let Some(peer) = peer_id { self.relay_recovery.dial_failed(peer); }
+                            if let Some(peer) = peer_id { self.seed_recovery.failed(peer, std::time::Instant::now()); }
                             warn!("Outgoing connection error to {:?}: {}", peer_id, error);
                         }
                         SwarmEvent::IncomingConnectionError { error, .. } => {
@@ -1110,7 +1616,9 @@ impl P2PNode {
                 // as direct messages — see commit-history note about plaintext
                 // broadcast leak.
                 match gs_event {
-                    libp2p::gossipsub::Event::Message { propagation_source, .. } => {
+                    libp2p::gossipsub::Event::Message {
+                        propagation_source, ..
+                    } => {
                         info!(
                             "Ignoring gossipsub message from {} (DMs use request-response)",
                             propagation_source
@@ -1129,23 +1637,30 @@ impl P2PNode {
                 libp2p::mdns::Event::Discovered(list) => {
                     for (peer_id, addr) in list {
                         info!("mDNS discovered peer {} at {}", peer_id, addr);
-                        self.connected_peers.insert(peer_id, addr);
-                        // Drain any queued messages for this peer now
-                        // that we know how to reach them. libp2p's
-                        // request-response behaviour will auto-dial as
-                        // needed when send_request is called.
-                        self.drain_outbox_for(swarm, peer_id);
+                        // Discovery supplies a dial candidate, never presence.
+                        // Behaviour learns addresses from mDNS directly. A live
+                        // connection event is the point at which we drain jobs.
+                        swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                     }
                 }
                 libp2p::mdns::Event::Expired(list) => {
-                    for (peer_id, _) in list {
+                    for (peer_id, addr) in list {
                         info!("mDNS peer {} expired", peer_id);
-                        self.connected_peers.remove(&peer_id);
+                        swarm
+                            .behaviour_mut()
+                            .kademlia
+                            .remove_address(&peer_id, &addr);
                     }
                 }
             },
             crate::network::BehaviourEvent::IdentifyBehaviour(id_event) => match id_event {
                 libp2p::identify::Event::Received { peer_id, info } => {
+                    self.seed_recovery.identified(
+                        peer_id,
+                        info.protocols
+                            .iter()
+                            .any(|p| p.as_ref() == "/ME55/kad/1.0.0"),
+                    );
                     // Audit F7: full identify payload includes the
                     // peer's listening addresses, agent string, and
                     // protocol set. None is plaintext-secret but all
@@ -1154,8 +1669,10 @@ impl P2PNode {
                     // configured at INFO. Keep only the PeerId +
                     // count-of-protocols at info level for liveness
                     // visibility.
-                    debug!("Identify from {}: agent={:?} protocols={:?} listen_addrs={:?}",
-                        peer_id, info.agent_version, info.protocols, info.listen_addrs);
+                    debug!(
+                        "Identify from {}: agent={:?} protocols={:?} listen_addrs={:?}",
+                        peer_id, info.agent_version, info.protocols, info.listen_addrs
+                    );
                     info!(
                         "Identify from {} ({} protocols announced)",
                         peer_id,
@@ -1174,11 +1691,20 @@ impl P2PNode {
             },
             crate::network::BehaviourEvent::RequestResponse(req_event) => match req_event {
                 request_response::Event::Message { peer, message, .. } => match message {
-                    request_response::Message::Request { request, .. } => {
-                        self.process_incoming_dm(swarm, peer, &request.0);
+                    request_response::Message::Request {
+                        request, channel, ..
+                    } => {
+                        let committed = self.process_incoming_dm(swarm, peer, &request.0);
+                        let _ = swarm
+                            .behaviour_mut()
+                            .request_response
+                            .send_response(channel, committed);
                     }
-                    request_response::Message::Response { .. } => {
-                        // DMs are one-shot — we never send a response.
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    } => {
+                        self.handle_direct_ack(peer, request_id, response);
                     }
                 },
                 request_response::Event::ResponseSent { peer, .. } => {
@@ -1187,17 +1713,49 @@ impl P2PNode {
                 request_response::Event::InboundFailure { peer, error, .. } => {
                     warn!("DM inbound failure from {}: {:?}", peer, error);
                 }
-                request_response::Event::OutboundFailure { peer, error, .. } => {
+                request_response::Event::OutboundFailure {
+                    peer,
+                    request_id,
+                    error,
+                    ..
+                } => {
+                    if let Some((expected, id)) = self.inflight_dms.get(&request_id).copied() {
+                        if peer == expected {
+                            self.inflight_dms.remove(&request_id);
+                            if let Some(store) = &self.message_store {
+                                if let Err(e) =
+                                    store.delivery_failed_attempt(id, "transport_failed")
+                                {
+                                    warn!("Failed to record delivery failure: {}", e);
+                                }
+                            }
+                        }
+                    }
                     warn!("DM outbound failure to {}: {:?}", peer, error);
                 }
             },
             crate::network::BehaviourEvent::Prekey(req_event) => {
                 self.handle_prekey_event(swarm, req_event);
             }
-            // Circuit-relay + hole-punching events. Logged for observability
-            // — no state transitions to drive here; libp2p handles the
-            // protocol bookkeeping inside the behaviours.
+            crate::network::BehaviourEvent::GroupRecovery(event) => {
+                self.handle_group_recovery_event(swarm, event)
+            }
+            crate::network::BehaviourEvent::SessionRepair(event) => {
+                self.handle_session_repair_event(swarm, event)
+            }
+            // libp2p renews accepted reservations; listener/connection failures
+            // feed our retry coordinator rather than remaining log-only.
+            crate::network::BehaviourEvent::Mailbox(event) => {
+                self.handle_mailbox_event(swarm, event);
+            }
             crate::network::BehaviourEvent::RelayClient(ev) => {
+                if let libp2p::relay::client::Event::ReservationReqAccepted {
+                    relay_peer_id, ..
+                } = &ev
+                {
+                    self.relay_recovery.reservation_accepted(*relay_peer_id);
+                    self.refresh_transport_ready();
+                }
                 debug!("Relay client event: {:?}", ev);
             }
             crate::network::BehaviourEvent::RelayServer(ev) => {
@@ -1205,6 +1763,18 @@ impl P2PNode {
             }
             crate::network::BehaviourEvent::Dcutr(ev) => {
                 debug!("DCUtR event: {:?}", ev);
+            }
+            crate::network::BehaviourEvent::Ping(ev) => {
+                // Success is expected every ~15s on live links; only
+                // surface failures so a dying NAT mapping is visible.
+                if let libp2p::ping::Event {
+                    peer,
+                    result: Err(e),
+                    ..
+                } = ev
+                {
+                    debug!("Ping failure with {}: {:?}", peer, e);
+                }
             }
         }
         Ok(())
@@ -1222,7 +1792,11 @@ impl P2PNode {
     ) {
         match event {
             request_response::Event::Message { peer, message, .. } => match message {
-                request_response::Message::Request { request: _, channel, .. } => {
+                request_response::Message::Request {
+                    request: _,
+                    channel,
+                    ..
+                } => {
                     // Phase 5 OTPK-pool-drain defence: only attach an
                     // OTPK if this peer hasn't fetched one recently. The
                     // signed prekey is ALWAYS sent (it's our public,
@@ -1252,8 +1826,16 @@ impl P2PNode {
                     // sign that assertion, so a downstream strip of otpk/pq_prekey
                     // is detectable by the initiator.
                     let suites = crate::core::identity::SUITE_CLASSICAL
-                        | if otpk_bundle.is_some() { crate::core::identity::SUITE_OTPK } else { 0 }
-                        | if pq_prekey.is_some() { crate::core::identity::SUITE_PQ } else { 0 };
+                        | if otpk_bundle.is_some() {
+                            crate::core::identity::SUITE_OTPK
+                        } else {
+                            0
+                        }
+                        | if pq_prekey.is_some() {
+                            crate::core::identity::SUITE_PQ
+                        } else {
+                            0
+                        };
                     let capability_sig = Some(
                         self.identity
                             .sign_prekey_capability(
@@ -1263,7 +1845,8 @@ impl P2PNode {
                             )
                             .to_bytes(),
                     );
-                    let resp = PrekeyResponse {
+                    let mut resp = PrekeyResponse {
+                        prekey: None,
                         x25519_public: *self.identity.x25519_public().as_bytes(),
                         signature: self.identity.x25519_signature().to_bytes(),
                         otpk: otpk_bundle,
@@ -1271,6 +1854,10 @@ impl P2PNode {
                         suites,
                         capability_sig,
                     };
+                    if let Err(e) = self.identity.attest_prekey_bundle(&mut resp) {
+                        warn!("Cannot attest prekey: {}", e);
+                        return;
+                    }
                     if swarm
                         .behaviour_mut()
                         .prekey
@@ -1293,42 +1880,36 @@ impl P2PNode {
                                     warn!("Dropping unverifiable OTPK from {}", peer);
                                 }
                             }
-                            // Phase 2 PQ-X3DH: verify and cache the PQ prekey
-                            // if attached. A bad signature is a soft failure —
-                            // session continues with classical X3DH.
-                            // Phase 2.B: ALSO persist to SQLite so a node
-                            // restart doesn't lose the PQ pubkey.
-                            if let Some(ref pq) = response.pq_prekey {
-                                match self.verify_pq_prekey(peer, pq) {
-                                    Ok(()) => {
-                                        info!(
-                                            "Cached verified PQ prekey ({}B) from {}",
-                                            pq.ek.len(),
-                                            peer
-                                        );
-                                        self.cached_pq_prekeys.insert(peer, pq.ek.clone());
-                                        if let Some(ref store) = self.message_store {
-                                            if let Err(e) =
-                                                store.save_pq_prekey(&peer.to_bytes(), &pq.ek)
-                                            {
-                                                warn!("Failed to persist PQ prekey for {}: {}", peer, e);
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "Dropping PQ prekey from {} (classical fallback): {}",
-                                            peer, e
-                                        );
-                                    }
-                                }
+                            if let Some(pq) = &response.pq_prekey {
+                                self.cached_pq_prekeys.insert(peer, pq.ek.clone());
                             }
                             self.inflight_prekey_fetches.remove(&peer);
+                            if let Some(store) = &self.message_store {
+                                if let Err(e) = store.delivery_prekey_result(&peer.to_bytes(), true)
+                                {
+                                    warn!("Failed to record prekey completion: {}", e);
+                                }
+                            }
                             self.process_pending(swarm, peer, prekey_pub);
+                            self.drain_outbox_for(swarm, peer);
                         }
                         Err(e) => {
+                            if let Some(code) =
+                                e.downcast_ref::<PqPolicyError>().map(PqPolicyError::code)
+                            {
+                                if let Some(store) = &self.message_store {
+                                    let _ = store.fail_peer_policy(&peer.to_bytes(), code);
+                                }
+                            }
                             warn!("Dropping prekey response from {}: {}", peer, e);
                             self.inflight_prekey_fetches.remove(&peer);
+                            if let Some(store) = &self.message_store {
+                                if let Err(e) =
+                                    store.delivery_prekey_result(&peer.to_bytes(), false)
+                                {
+                                    warn!("Failed to record prekey rejection: {}", e);
+                                }
+                            }
                         }
                     }
                 }
@@ -1336,6 +1917,11 @@ impl P2PNode {
             request_response::Event::OutboundFailure { peer, error, .. } => {
                 warn!("Prekey outbound failure to {}: {:?}", peer, error);
                 self.inflight_prekey_fetches.remove(&peer);
+                if let Some(store) = &self.message_store {
+                    if let Err(e) = store.delivery_prekey_result(&peer.to_bytes(), false) {
+                        warn!("Failed to record prekey failure: {}", e);
+                    }
+                }
             }
             request_response::Event::InboundFailure { peer, error, .. } => {
                 warn!("Prekey inbound failure from {}: {:?}", peer, error);
@@ -1350,11 +1936,7 @@ impl P2PNode {
     /// Ed25519 key (extracted from their PeerId-embedded inline pubkey).
     /// Returns Ok(()) on valid sig + correct ek length; caller is
     /// responsible for inserting into `cached_pq_prekeys`.
-    fn verify_pq_prekey(
-        &self,
-        sender: PeerId,
-        pq: &crate::network::MlKemPrekey,
-    ) -> Result<()> {
+    fn verify_pq_prekey(&self, sender: PeerId, pq: &crate::network::MlKemPrekey) -> Result<()> {
         if pq.ek.len() != crate::core::identity::ML_KEM_EK_LEN {
             anyhow::bail!(
                 "wrong ek length: expected {}, got {}",
@@ -1386,11 +1968,32 @@ impl P2PNode {
     /// Verify the Ed25519 signature on a prekey response and persist it.
     /// Returns the verified X25519 public key for immediate use by the
     /// caller (avoids a round-trip through the store).
-    fn verify_and_store_prekey(
+    fn verify_and_store_prekey(&self, sender: PeerId, resp: &PrekeyResponse) -> Result<X25519Pub> {
+        let key = self.validate_prekey_bundle(sender, resp)?;
+        if let Some(store) = &self.message_store {
+            store.save_verified_prekey_bundle(&sender.to_bytes(), resp)?;
+        }
+        Ok(key)
+    }
+
+    // Shared establishment policy: repair cannot bypass signatures,
+    // capability assertions, PQ pinning or the mandatory policy.
+    fn validate_prekey_bundle(&self, sender: PeerId, resp: &PrekeyResponse) -> Result<X25519Pub> {
+        self.validate_prekey_bundle_at(sender, resp, unix_seconds_now())
+    }
+    fn validate_prekey_bundle_at(
         &self,
         sender: PeerId,
         resp: &PrekeyResponse,
+        at: i64,
     ) -> Result<X25519Pub> {
+        anyhow::ensure!(
+            resp.prekey.is_some()
+                && resp.suites & crate::core::identity::SUITE_CLASSICAL != 0
+                && resp.suites & !7 == 0
+                && resp.capability_sig.is_some(),
+            "missing/invalid v2 prekey capability proof"
+        );
         let multihash = sender.as_ref();
         if multihash.code() != 0 {
             anyhow::bail!("peer id does not embed an inline public key");
@@ -1426,13 +2029,18 @@ impl P2PNode {
             let cap_sig = resp
                 .capability_sig
                 .ok_or_else(|| anyhow::anyhow!("capability suites set but no capability_sig"))?;
-            let cap_bytes = crate::core::identity::prekey_capability_signing_bytes(
-                resp.suites,
-                &resp.x25519_public,
-                resp.otpk.as_ref().map(|o| o.id),
-                resp.otpk.as_ref().map(|o| &o.x25519_public),
-                resp.pq_prekey.as_ref().map(|p| p.ek.as_slice()),
-            );
+            let cap_bytes = if let Some(reference) = &resp.prekey {
+                reference.verify(&sender, at)?;
+                crate::protocol::prekey::capability_signing_bytes(resp)?
+            } else {
+                crate::core::identity::prekey_capability_signing_bytes(
+                    resp.suites,
+                    &resp.x25519_public,
+                    resp.otpk.as_ref().map(|o| o.id),
+                    resp.otpk.as_ref().map(|o| &o.x25519_public),
+                    resp.pq_prekey.as_ref().map(|p| p.ek.as_slice()),
+                )
+            };
             verifying
                 .verify_strict(&cap_bytes, &Ed25519Sig::from_bytes(&cap_sig))
                 .map_err(|_| anyhow::anyhow!("prekey capability signature did not verify"))?;
@@ -1445,13 +2053,10 @@ impl P2PNode {
         let prev_pq_seen = self
             .message_store
             .as_ref()
-            .map(|s| matches!(s.load_pq_prekey(&sender.to_bytes()), Ok(Some(_))))
-            .unwrap_or(false);
+            .ok_or_else(|| anyhow::anyhow!("missing policy store"))?
+            .peer_requires_pq(&sender.to_bytes())?;
         if is_pq_downgrade(prev_pq_seen, resp.pq_prekey.is_some()) {
-            anyhow::bail!(
-                "PQ-capable peer {} sent a prekey response without PQ — downgrade rejected",
-                sender
-            );
+            return Err(PqPolicyError::Required.into());
         }
 
         // WP-W (F13/F17) PQ-mandatory cutover: when configured for a uniform PQ
@@ -1460,11 +2065,16 @@ impl P2PNode {
         // peer with suites=0) — at the cost of refusing genuinely pre-Phase-2
         // peers. Off by default; flip on for the cutover.
         if self.config.pq_mandatory && resp.pq_prekey.is_none() {
-            anyhow::bail!("pq_mandatory: peer {} offers no PQ prekey — rejecting", sender);
+            return Err(PqPolicyError::Required.into());
         }
 
-        if let Some(ref store) = self.message_store {
-            store.save_prekey(&sender.to_bytes(), &resp.x25519_public, &resp.signature)?;
+        crate::crypto::session_repair::validate_public(&resp.x25519_public)?;
+        if let Some(otpk) = &resp.otpk {
+            self.verify_otpk(sender, otpk)?;
+            crate::crypto::session_repair::validate_public(&otpk.x25519_public)?;
+        }
+        if let Some(pq) = &resp.pq_prekey {
+            self.verify_pq_prekey(sender, pq)?;
         }
         Ok(X25519Pub::from(resp.x25519_public))
     }
@@ -1473,199 +2083,356 @@ impl P2PNode {
     // Ratchet integration: send path
     // ============================================================
 
-    /// Best-effort dial of `peer` through every configured relay, using
-    /// the deterministically-constructible circuit address
-    /// `<relay>/p2p-circuit/p2p/<peer>`. No DHT lookup is needed: we know
-    /// the relay (it is hardcoded / `--relay`) and the target PeerId (it
-    /// is the contact). `PeerCondition::DisconnectedAndNotDialing` makes
-    /// this a no-op when we are already connected to or dialing the peer,
-    /// so calling it on every send-to-offline-peer is cheap and safe.
-    fn dial_via_relay(&self, swarm: &mut Swarm<Behaviour>, peer: PeerId) {
-        use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
-        for relay in &self.config.relay_addrs {
-            let circuit: Multiaddr = match format!("{}/p2p-circuit/p2p/{}", relay, peer).parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    warn!("Bad relay-circuit addr from {:?}: {}", relay, e);
-                    continue;
-                }
-            };
-            let opts = DialOpts::peer_id(peer)
-                .addresses(vec![circuit])
-                .condition(PeerCondition::DisconnectedAndNotDialing)
-                .build();
-            match swarm.dial(opts) {
-                Ok(()) => info!("Relay-dialing {} via {}", peer, relay),
-                Err(e) => debug!("Relay dial to {} skipped/failed: {}", peer, e),
-            }
+    /// All candidates belong to one dial, so a failed first relay cannot
+    /// suppress later candidates via DisconnectedAndNotDialing. Backoff and
+    /// in-flight state are shared by immediate sends and periodic retries.
+    fn dial_via_relay(&mut self, swarm: &mut Swarm<Behaviour>, peer: PeerId) {
+        if peer != self.peer_id() {
+            self.relay_recovery
+                .dial_recipient(swarm, peer, std::time::Instant::now());
         }
     }
 
-    /// User-initiated send. Three cases:
-    /// 1. Session already exists  → encrypt and send straight away.
-    /// 2. No session, but we have the peer's prekey cached/loaded
-    ///    → run X3DH-lite as initiator, create session, send (with the
-    ///    X3DH ephemeral attached in the first message header).
-    /// 3. No session and no prekey → queue the plaintext, fire a
-    ///    prekey fetch, drain on response.
+    /// Persist every user send before fetching keys or touching the network.
+    /// The same outbox pipeline handles online, offline, and first-contact DMs.
     fn try_send_or_queue(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
         plaintext: String,
-    ) {
-        // If the peer isn't currently connected, persist the message to
-        // the outbox and stop. The ConnectionEstablished handler will
-        // drain the outbox the next time the peer becomes reachable —
-        // including across our own restarts (the outbox is on disk).
-        // We accept that this doesn't help the "both never online at
-        // once" case; that needs a relay layer, which is its own feature.
-        if !self.connected_peers.contains_key(&peer) {
-            // Best-effort relayed dial. Two NAT'd peers that are each
-            // only connected to the relay never form an A<->B link on
-            // their own — so a first message would sit in the outbox
-            // forever (the mailbox can't help before a prekey is
-            // cached). The relay-circuit address is fully constructible
-            // from the known relay + the target PeerId, so we can dial
-            // it directly with NO DHT lookup. If/when the dial lands,
-            // ConnectionEstablished drains this very outbox, fetches the
-            // prekey, runs X3DH and delivers. Idempotent across repeated
-            // sends via PeerCondition::DisconnectedAndNotDialing.
+    ) -> Result<i64> {
+        anyhow::ensure!(
+            !plaintext.trim().is_empty() && plaintext.len() <= 16_000,
+            "Message must contain 1–16000 bytes"
+        );
+        let store = self
+            .message_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Message store unavailable"))?;
+        let id = store.queue_dm(
+            &self.identity.peer_id().to_bytes(),
+            &peer.to_bytes(),
+            plaintext.as_bytes(),
+            7 * 24 * 3600,
+        )?;
+        self.drain_outbox_for(swarm, peer);
+        if !swarm.is_connected(&peer) {
             self.dial_via_relay(swarm, peer);
-
-            // Phase 5 encrypt-once. If we can ratchet-encrypt right
-            // now (session exists OR cached prekey allows X3DH
-            // bootstrap), do it ONCE and feed the same ciphertext into
-            // BOTH the outbox AND the mailbox publish — so when the
-            // recipient eventually receives the message via either
-            // path, the OTHER path's copy is byte-identical and the
-            // ratchet's already-consumed-mk check makes the second
-            // arrival a silent no-op. No more F8 duplicate delivery.
-            //
-            // If we can't encrypt yet (no session, no cached prekey),
-            // fall through to the legacy plaintext outbox path. The
-            // mailbox can't help — the recipient hasn't published a
-            // prekey to us — so they must come online to us directly
-            // for the first message.
-            let outbox_result = if let Some(wire_bytes) =
-                self.try_encrypt_offline(peer, &plaintext)
-            {
-                self.put_mailbox_drop_bytes(swarm, peer, &wire_bytes);
-                self.message_store.as_ref().map(|store| {
-                    store.outbox_add_wire(&peer.to_bytes(), &wire_bytes, 7 * 24 * 3600)
-                })
-            } else {
-                self.message_store.as_ref().map(|store| {
-                    store.outbox_add(&peer.to_bytes(), plaintext.as_bytes(), 7 * 24 * 3600)
-                })
-            };
-            match outbox_result {
-                Some(Ok(_)) => {
-                    info!("Peer {} not connected — queued in outbox", peer);
-                    println!(
-                        "📭 Peer not connected — message queued (will send when peer appears)"
-                    );
-                }
-                Some(Err(e)) => {
-                    error!("Failed to add to outbox for {}: {}", peer, e);
-                }
-                None => {
-                    error!("No message store available; message to {} is lost", peer);
-                }
-            }
-            return;
         }
-
-        if self.restore_session_if_persisted(&peer) {
-            self.encrypt_and_send_existing(swarm, peer, &plaintext, None);
-            return;
-        }
-
-        if let Some(prekey_pub) = self.cached_prekey(&peer) {
-            self.bootstrap_initiator_and_send(swarm, peer, &plaintext, prekey_pub);
-            return;
-        }
-
-        // Need to fetch the prekey first. Queue this message.
-        self.pending_sends.entry(peer).or_default().push(plaintext);
-        if self.inflight_prekey_fetches.insert(peer) {
-            info!("Fetching prekey from {} before send", peer);
-            swarm
-                .behaviour_mut()
-                .prekey
-                .send_request(&peer, PrekeyRequest);
-        }
+        Ok(id)
     }
 
-    /// Drain the on-disk outbox for `peer`. Called when a peer becomes
-    /// reachable (ConnectionEstablished or mDNS discovery). Two row
-    /// kinds, distinguished by `is_wire_bytes`:
-    ///
-    /// - `false` (legacy / no-session-at-queue-time): content is
-    ///   plaintext. Re-feed through `try_send_or_queue`, which encrypts
-    ///   now (session probably exists by now, having just connected).
-    /// - `true` (Phase 5 encrypt-once): content is the already-encrypted
-    ///   `ProtocolMessage` wire bytes. Send directly via
-    ///   `request_response::send_request` so the recipient sees the
-    ///   byte-identical ciphertext that was published to the DHT —
-    ///   ratchet dedup makes the second arrival a no-op.
-    ///
-    /// The outbox row is deleted only after the message is handed off.
+    /// Promote each plaintext intent once, then resend exactly its persisted
+    /// wire bytes until an authenticated commit response arrives. No history
+    /// row is added during retry. Requests already in flight are not duplicated.
     fn drain_outbox_for(&mut self, swarm: &mut Swarm<Behaviour>, peer: PeerId) {
-        let entries = match self.message_store.as_ref() {
-            Some(store) => match store.outbox_get_for(&peer.to_bytes()) {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("Failed to read outbox for {}: {}", peer, e);
-                    return;
-                }
-            },
+        let mut entries = match self
+            .message_store
+            .as_ref()
+            .map(|s| s.outbox_get_for(&peer.to_bytes()))
+        {
+            Some(Ok(entries)) => entries,
+            Some(Err(e)) => {
+                warn!("Failed to read outbox for {}: {}", peer, e);
+                return;
+            }
             None => return,
         };
-
-        if entries.is_empty() {
-            return;
+        // A priority control must not steal the only X3DH hello from an older
+        // application job. Once a response confirms its durable receive, later
+        // recovery controls can bypass that application's dependency wait.
+        let priority_ready = self.sessions.get(&peer).is_some_and(|s| s.has_received())
+            || self
+                .message_store
+                .as_ref()
+                .is_some_and(|s| s.bootstrap_lane_ready(&peer.to_bytes()).unwrap_or(false));
+        if priority_ready {
+            entries.sort_by_key(|(id, _, _)| {
+                (
+                    !self
+                        .message_store
+                        .as_ref()
+                        .is_some_and(|s| s.outbox_priority(*id).unwrap_or(false)),
+                    *id,
+                )
+            });
         }
-        info!("Draining {} outbox entries for {}", entries.len(), peer);
-
         for (row_id, content, is_wire) in entries {
             if is_wire {
-                // Phase 5 encrypt-once: send the stored ProtocolMessage
-                // bytes directly. The ratchet has already advanced for
-                // this message at outbox-add time; re-encrypting now
-                // would produce a different ciphertext and the
-                // recipient would treat them as two distinct messages.
-                debug!("Draining outbox row {} for {} as wire bytes ({}B)",
-                    row_id, peer, content.len());
-                swarm
+                let allowed = self
+                    .message_store
+                    .as_ref()
+                    .and_then(|s| s.outbox_suite_for_wire(row_id, &content).ok())
+                    .is_some_and(|suite| self.check_session_suite(peer, suite).is_ok());
+                if !allowed {
+                    if let Some(s) = &self.message_store {
+                        let _ = s.delivery_policy_failure(row_id, "pq_policy_requires_resend");
+                    }
+                    continue;
+                }
+            }
+            if self
+                .inflight_dms
+                .values()
+                .any(|entry| *entry == (peer, row_id))
+            {
+                continue;
+            }
+            match self.message_store.as_ref().map(|s| {
+                s.group_delivery_allowed(row_id, &self.peer_id().to_bytes(), &peer.to_bytes())
+            }) {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => continue,
+                _ => return,
+            }
+            match self.message_store.as_ref().map(|s| {
+                s.delivery_recover_exhausted(row_id)?;
+                s.delivery_can_attempt(row_id)
+            }) {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
+                    // A backed-off invitation/bootstrap must remain ahead of
+                    // its SKD/payloads. Otherwise a later envelope can consume
+                    // the sole X3DH hello before the group exists remotely.
+                    let terminal = self
+                        .message_store
+                        .as_ref()
+                        .and_then(|store| store.delivery_for_outbox(row_id).ok().flatten())
+                        .is_some_and(|row| {
+                            matches!(
+                                row.state,
+                                crate::storage::DeliveryState::Failed
+                                    | crate::storage::DeliveryState::Expired
+                                    | crate::storage::DeliveryState::Acknowledged
+                            )
+                        });
+                    let waiting = self
+                        .message_store
+                        .as_ref()
+                        .and_then(|s| s.delivery_for_outbox(row_id).ok().flatten())
+                        .is_some_and(|s| {
+                            s.state == crate::storage::DeliveryState::WaitingDependency
+                        });
+                    if terminal || waiting {
+                        continue;
+                    }
+                    break;
+                }
+                _ => return,
+            }
+            let wire = if is_wire {
+                content
+            } else {
+                let Some(wire) = self.prepare_queued_dm(swarm, peer, row_id, &content) else {
+                    break;
+                };
+                if !swarm.is_connected(&peer) {
+                    self.put_mailbox_drop_bytes(swarm, peer, row_id, &wire);
+                }
+                wire
+            };
+            if swarm.is_connected(&peer) {
+                if self.inflight_dms.len() >= 128 {
+                    break;
+                }
+                // This commit also rechecks expiry immediately before emitting
+                // the request; a preparation/dequeue snapshot may already be old.
+                match self
+                    .message_store
+                    .as_ref()
+                    .map(|s| s.delivery_begin_send(row_id))
+                {
+                    Some(Ok(true)) => {}
+                    Some(Ok(false)) => continue,
+                    _ => return,
+                }
+                let request = swarm
                     .behaviour_mut()
                     .request_response
-                    .send_request(&peer, DirectMessageRequest(content));
-            } else {
-                let plaintext = String::from_utf8_lossy(&content).into_owned();
-                self.try_send_or_queue(swarm, peer, plaintext);
-            }
-            if let Some(ref store) = self.message_store {
-                if let Err(e) = store.outbox_delete(row_id) {
-                    warn!("Failed to delete outbox row {}: {}", row_id, e);
-                }
+                    .send_request(&peer, DirectMessageRequest(wire));
+                self.inflight_dms.insert(request, (peer, row_id));
             }
         }
     }
 
-    /// Run the initiator side of X3DH and create a new session.
-    /// Uses the 3-DH (OTPK) variant if a one-time prekey is cached for
-    /// `peer`, otherwise falls back to the 2-DH variant. The first
-    /// message carries `x3dh_eph` and, when applicable, `otpk_id`.
-    fn bootstrap_initiator_and_send(
+    fn handle_direct_ack(
+        &mut self,
+        peer: PeerId,
+        request: request_response::OutboundRequestId,
+        response: DirectMessageResponse,
+    ) {
+        let Some(&(expected_peer, row_id)) = self.inflight_dms.get(&request) else {
+            return;
+        };
+        if peer != expected_peer {
+            return;
+        }
+        self.inflight_dms.remove(&request);
+        if response.is_applied() {
+            if let Some(store) = self.message_store.as_ref() {
+                if let Err(e) = store.acknowledge_outbox_dm(row_id) {
+                    warn!("Failed to retire acknowledged outbox row {}: {}", row_id, e);
+                }
+            }
+        } else if let Some(store) = &self.message_store {
+            let result = match response {
+                DirectMessageResponse::Deferred { retry_after } => {
+                    store.delivery_deferred(row_id, retry_after)
+                }
+                DirectMessageResponse::Rejected {
+                    reason: crate::network::RejectionReason::RetryLater,
+                } => store.delivery_failed_attempt(row_id, "recipient_rejected"),
+                DirectMessageResponse::Rejected { reason } => {
+                    store.delivery_rejected(row_id, reason)
+                }
+                DirectMessageResponse::Applied => unreachable!(),
+            };
+            if let Err(e) = result {
+                warn!("Failed to record delivery response: {}", e);
+            }
+        }
+    }
+
+    fn prepare_queued_dm(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
-        plaintext: &str,
-        their_prekey_pub: X25519Pub,
-    ) {
-        let hello = self.build_x3dh_hello(peer, their_prekey_pub);
-        self.encrypt_and_send_existing(swarm, peer, plaintext, Some(hello));
+        row_id: i64,
+        plaintext: &[u8],
+    ) -> Option<Vec<u8>> {
+        let expires_at = self
+            .message_store
+            .as_ref()?
+            .outbox_expires_at(row_id)
+            .ok()?;
+        if expires_at <= unix_seconds_now() {
+            return None;
+        }
+        let restored = self.restore_session_if_persisted(&peer);
+        if restored && self.begin_policy_upgrade_if_required(peer).unwrap_or(true) {
+            if !self.config.pq_mandatory {
+                let _ = self
+                    .message_store
+                    .as_ref()?
+                    .delivery_policy_failure(row_id, "pq_session_upgrade_required");
+                return None;
+            }
+            let confirmation = self
+                .message_store
+                .as_ref()?
+                .pending_repair(&peer.to_bytes())
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.commit.is_some());
+            let _ = self
+                .message_store
+                .as_ref()?
+                .delivery_wait_pq_upgrade(row_id, confirmation);
+            self.maintain_session_repairs(swarm);
+            return None;
+        }
+        if self
+            .repair_store_pending_or_lost(peer, restored)
+            .unwrap_or(true)
+        {
+            if !restored {
+                let _ = self.start_session_repair(peer);
+            }
+            let _ = self
+                .message_store
+                .as_ref()?
+                .delivery_wait_session_repair(row_id, &peer.to_bytes());
+            self.maintain_session_repairs(swarm);
+            return None;
+        }
+        let prekey = if restored {
+            None
+        } else {
+            self.cached_prekey(&peer)
+        };
+        if (restored && self.reply_prekey(&peer).is_none())
+            || (!restored && self.cached_prekey(&peer).is_none()) {
+            if self
+                .message_store
+                .as_ref()?
+                .delivery_awaiting_keys(row_id)
+                .is_err()
+            {
+                return None;
+            }
+            if self.inflight_prekey_fetches.insert(peer) {
+                swarm
+                    .behaviour_mut()
+                    .prekey
+                    .send_request(&peer, PrekeyRequest);
+            }
+            return None;
+        }
+        let previous = self.sessions.get(&peer).cloned();
+        let previous_otpk = self.cached_otpks.get(&peer).cloned();
+        let hello = match prekey {
+            Some(key) => Some(match self.build_x3dh_hello(peer, key) {
+                Ok(h) => h,
+                Err(e) => {
+                    let code = e
+                        .downcast_ref::<PqPolicyError>()
+                        .map_or("prepare_failed", PqPolicyError::code);
+                    let _ = self
+                        .message_store
+                        .as_ref()?
+                        .delivery_policy_failure(row_id, code);
+                    return None;
+                }
+            }),
+            None => None,
+        };
+        let result = (|| -> Result<Vec<u8>> {
+            let kind = self
+                .message_store
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing store"))?
+                .outbox_kind(row_id)?;
+            let (wire, _) = self
+                .ratchet_encrypt_and_wrap_bytes_expiring(peer, plaintext, hello, kind, expires_at)
+                .ok_or_else(|| anyhow::anyhow!("failed to encrypt queued DM"))?;
+            let state = self
+                .sessions
+                .get(&peer)
+                .ok_or_else(|| anyhow::anyhow!("missing ratchet"))?
+                .to_json()?;
+            self.message_store
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing store"))?
+                .prepare_outbox_dm(row_id, &peer.to_bytes(), &wire, state.as_bytes())?;
+            Ok(wire)
+        })();
+        match result {
+            Ok(wire) => Some(wire),
+            Err(e) => {
+                // No bytes left the host. Restore the pre-attempt state and
+                // keep the original intent, including its expiry, for retry.
+                match previous {
+                    Some(session) => {
+                        self.sessions.insert(peer, session);
+                    }
+                    None => {
+                        self.sessions.remove(&peer);
+                    }
+                }
+                if let Some(otpk) = previous_otpk {
+                    self.cached_otpks.insert(peer, otpk);
+                }
+                if let Some(store) = &self.message_store {
+                    if let Err(status_error) =
+                        store.delivery_failed_attempt(row_id, "prepare_failed")
+                    {
+                        warn!("Failed to record preparation failure: {}", status_error);
+                    }
+                }
+                warn!("Failed to prepare durable DM for {}: {}", peer, e);
+                None
+            }
+        }
     }
 
     /// Run the initiator side of X3DH. Picks one of four variants
@@ -1684,141 +2451,65 @@ impl P2PNode {
         &mut self,
         peer: PeerId,
         their_prekey_pub: X25519Pub,
-    ) -> FirstMessageHello {
-        // PQ encapsulation is optional. Run it once up-front so both
-        // OTPK / no-OTPK branches can use the same `pq_ss`. A failure
-        // here downgrades the session to classical with a warn log.
-        // Phase 2.B: if the in-memory cache is empty (e.g. after node
-        // restart) fall back to the SQLite store, then re-populate
-        // the in-memory cache for subsequent sessions.
-        if !self.cached_pq_prekeys.contains_key(&peer) {
-            if let Some(ref store) = self.message_store {
-                if let Ok(Some(ek)) = store.load_pq_prekey(&peer.to_bytes()) {
-                    debug!("Loaded PQ prekey for {} from store ({}B)", peer, ek.len());
-                    self.cached_pq_prekeys.insert(peer, ek);
-                }
+    ) -> Result<FirstMessageHello> {
+        let bundle = self
+            .cached_verified_bundle(&peer)
+            .ok_or_else(|| anyhow::anyhow!("awaiting_fresh_prekey"))?;
+        let responder = bundle
+            .prekey
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing key reference"))?
+            .locator;
+        anyhow::ensure!(
+            responder.public == *their_prekey_pub.as_bytes(),
+            "prekey snapshot changed"
+        );
+        self.identity
+            .prekey_locator()
+            .valid_for_send(unix_seconds_now())?;
+        let initiator = self.identity.signed_prekey_ref()?;
+        // One verified snapshot supplies all operands. Offered PQ failure is terminal.
+        let pq = self.encapsulate_checked_bundle(peer, &bundle)?;
+        let otpk = bundle
+            .otpk
+            .as_ref()
+            .map(|o| X25519Pub::from(o.x25519_public));
+        let (eph, root) = match (&otpk, &pq) {
+            (Some(o), Some((_, ss))) => x3dh::initiator_derive_with_otpk_hybrid(
+                self.identity.x25519_secret(),
+                &their_prekey_pub,
+                o,
+                ss,
+            ),
+            (None, Some((_, ss))) => {
+                x3dh::initiator_derive_hybrid(self.identity.x25519_secret(), &their_prekey_pub, ss)
             }
-        }
-        let pq_pair = self
-            .cached_pq_prekeys
-            .get(&peer)
-            .and_then(|ek| match x3dh::pq_encapsulate(ek) {
-                Ok((ct, ss)) => Some((ct, ss)),
-                Err(e) => {
-                    warn!("PQ encapsulate failed for {}: {} (classical fallback)", peer, e);
-                    None
-                }
-            });
-
-        let otpk = self.cached_otpks.remove(&peer);
-
-        match (otpk, &pq_pair) {
-            (Some(otpk_bundle), Some((_ct, pq_ss))) => {
-                let otpk_pub = X25519Pub::from(otpk_bundle.x25519_public);
-                let (eph_pub, sk) = x3dh::initiator_derive_with_otpk_hybrid(
-                    self.identity.x25519_secret(),
-                    &their_prekey_pub,
-                    &otpk_pub,
-                    pq_ss,
-                );
-                let session = RatchetState::new_initiator(sk, their_prekey_pub);
-                self.sessions.insert(peer, session);
-                FirstMessageHello {
-                    x3dh_eph: eph_pub,
-                    otpk_id: Some(otpk_bundle.id),
-                    ml_kem_ct: pq_pair.map(|(ct, _)| ct),
-                }
-            }
-            (Some(otpk_bundle), None) => {
-                let otpk_pub = X25519Pub::from(otpk_bundle.x25519_public);
-                let (eph_pub, sk) = x3dh::initiator_derive_with_otpk(
-                    self.identity.x25519_secret(),
-                    &their_prekey_pub,
-                    &otpk_pub,
-                );
-                let session = RatchetState::new_initiator(sk, their_prekey_pub);
-                self.sessions.insert(peer, session);
-                FirstMessageHello {
-                    x3dh_eph: eph_pub,
-                    otpk_id: Some(otpk_bundle.id),
-                    ml_kem_ct: None,
-                }
-            }
-            (None, Some((_ct, pq_ss))) => {
-                let (eph_pub, sk) = x3dh::initiator_derive_hybrid(
-                    self.identity.x25519_secret(),
-                    &their_prekey_pub,
-                    pq_ss,
-                );
-                let session = RatchetState::new_initiator(sk, their_prekey_pub);
-                self.sessions.insert(peer, session);
-                FirstMessageHello {
-                    x3dh_eph: eph_pub,
-                    otpk_id: None,
-                    ml_kem_ct: pq_pair.map(|(ct, _)| ct),
-                }
-            }
+            (Some(o), None) => x3dh::initiator_derive_with_otpk(
+                self.identity.x25519_secret(),
+                &their_prekey_pub,
+                o,
+            ),
             (None, None) => {
-                let (eph_pub, sk) = x3dh::initiator_derive(
-                    self.identity.x25519_secret(),
-                    &their_prekey_pub,
-                );
-                let session = RatchetState::new_initiator(sk, their_prekey_pub);
-                self.sessions.insert(peer, session);
-                FirstMessageHello {
-                    x3dh_eph: eph_pub,
-                    otpk_id: None,
-                    ml_kem_ct: None,
-                }
+                x3dh::initiator_derive(self.identity.x25519_secret(), &their_prekey_pub)
             }
-        }
-    }
-
-    /// Encrypt `plaintext` with the existing ratchet session for `peer`
-    /// and dispatch it via the DM request-response protocol. Persists
-    /// the local plaintext copy + the updated session blob.
-    ///
-    /// `hello` carries the X3DH ephemeral pubkey and (optionally) the
-    /// OTPK id, both of which appear ONLY in the first message of a
-    /// fresh session and are `None` after that.
-    fn encrypt_and_send_existing(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        peer: PeerId,
-        plaintext: &str,
-        hello: Option<FirstMessageHello>,
-    ) {
-        let Some((wire_bytes, ttl)) = self.ratchet_encrypt_and_wrap(peer, plaintext, hello) else {
-            return;
         };
-
-        // F16 (WP-R): persist the advanced ratchet state BEFORE the ciphertext
-        // leaves the host. On persist failure, do NOT send — a reload would
-        // reuse the (message_key, zero-nonce) pair for a different plaintext.
-        if !self.persist_session(&peer) {
-            warn!("Aborting send to {}: session persist failed (nonce-reuse risk)", peer);
-            return;
-        }
-
-        swarm
-            .behaviour_mut()
-            .request_response
-            .send_request(&peer, DirectMessageRequest(wire_bytes));
-
-        // Local plaintext copy (so history shows it) — not session state, so
-        // fine to write after the send.
-        if let Some(ref store) = self.message_store {
-            if let Err(e) = store.store_message(
-                &self.identity.peer_id().to_bytes(),
-                &peer.to_bytes(),
-                plaintext.as_bytes(),
-                ttl,
-            ) {
-                warn!("Failed to store local plaintext copy: {}", e);
-            }
-        }
-
-        println!("📤 Encrypted message sent to {}", peer);
+        let suite = if pq.is_some() {
+            Suite::HybridX25519MlKem768
+        } else {
+            Suite::ClassicalX25519
+        };
+        self.sessions.insert(
+            peer,
+            RatchetState::new_initiator(root, their_prekey_pub).with_establishment_suite(suite),
+        );
+        self.cached_otpks.remove(&peer);
+        Ok(FirstMessageHello {
+            x3dh_identity: initiator,
+            x3dh_responder: responder,
+            x3dh_eph: eph,
+            otpk_id: bundle.otpk.as_ref().map(|o| o.id),
+            ml_kem_ct: pq.map(|(ct, _)| ct),
+        })
     }
 
     /// Phase-4-mailbox helper. Ratchet-encrypts `plaintext` for `peer`,
@@ -1834,6 +2525,7 @@ impl P2PNode {
     /// when that succeeded. `hello` is `None` for an existing-session
     /// send and `Some(...)` only for the first message of a fresh X3DH
     /// session.
+    #[cfg(test)]
     fn ratchet_encrypt_and_wrap(
         &mut self,
         peer: PeerId,
@@ -1843,11 +2535,9 @@ impl P2PNode {
         self.ratchet_encrypt_and_wrap_bytes(peer, plaintext.as_bytes(), hello, 0)
     }
 
-    /// Bytes-and-kind variant of [`Self::ratchet_encrypt_and_wrap`].
-    /// Group send paths (Phase 5) use this directly so they can stamp
-    /// the right `kind` (1 = GroupControl, 2 = GroupMessageEnvelope)
-    /// onto the produced `EncryptedPayload`. The legacy text-DM helper
-    /// above forwards here with `kind=0`.
+    /// Test-only helper; production delivery always supplies the persisted
+    /// intent's original expires_at to the expiring variant below.
+    #[cfg(test)]
     fn ratchet_encrypt_and_wrap_bytes(
         &mut self,
         peer: PeerId,
@@ -1855,35 +2545,60 @@ impl P2PNode {
         hello: Option<FirstMessageHello>,
         kind: u8,
     ) -> Option<(Vec<u8>, i64)> {
-        let ad = Self::ratchet_ad(&self.identity.peer_id(), &peer);
+        self.ratchet_encrypt_and_wrap_bytes_expiring(
+            peer,
+            plaintext,
+            hello,
+            kind,
+            unix_seconds_now() + 7 * 24 * 3600,
+        )
+    }
 
-        let ratchet_msg = {
-            let session = self.sessions.get_mut(&peer)?;
-            match session.encrypt(plaintext, &ad) {
-                Ok(m) => m,
-                Err(e) => {
-                    error!("Ratchet encrypt failed for {}: {}", peer, e);
-                    return None;
-                }
-            }
+    fn ratchet_encrypt_and_wrap_bytes_expiring(
+        &mut self,
+        peer: PeerId,
+        plaintext: &[u8],
+        hello: Option<FirstMessageHello>,
+        kind: u8,
+        expires_at: i64,
+    ) -> Option<(Vec<u8>, i64)> {
+        self.check_session_suite(peer, self.sessions.get(&peer)?.establishment_suite())
+            .ok()?;
+        let recipient_prekey = self.reply_prekey(&peer)?;
+        let timestamp = unix_seconds_now();
+        let repair_tag = self
+            .message_store
+            .as_ref()?
+            .session_anchor(&peer.to_bytes())
+            .ok()?
+            .and_then(|a| a.repair_tag);
+        let legacy = Self::ratchet_ad(&self.peer_id(), &peer);
+        let base = match repair_tag {
+            Some(tag) => crate::crypto::session_repair::associated_data(&legacy, &tag),
+            None => legacy,
         };
-
-        let payload = EncryptedPayload {
-            dh: ratchet_msg.header.dh,
-            pn: ratchet_msg.header.pn,
-            n: ratchet_msg.header.n,
-            ct: ratchet_msg.ciphertext,
+        let mut payload = EncryptedPayload {
+            ad_ver: 2,
+            authored_at: Some(timestamp),
+            recipient_prekey: Some(recipient_prekey),
+            x3dh_identity: hello.as_ref().map(|h| h.x3dh_identity.clone()),
+            x3dh_responder: hello.as_ref().map(|h| h.x3dh_responder),
+            dh: [0; 32],
+            pn: 0,
+            n: 0,
+            ct: Vec::new(),
             x3dh_eph: hello.as_ref().map(|h| *h.x3dh_eph.as_bytes()),
             otpk_id: hello.as_ref().and_then(|h| h.otpk_id),
             kind,
-            // Phase 2: ml_kem_ct is set ONLY for the first message of a
-            // fresh PQ-hybrid session — `build_x3dh_hello` populates it
-            // when the responder's `cached_pq_prekeys` entry exists.
-            // Steady-state encrypts pass `hello = None` → ml_kem_ct = None.
-            // `.take()` would be ideal but `hello` is borrowed; we
-            // `.clone()` the ct bytes (one-shot copy, 1088 bytes max).
             ml_kem_ct: hello.as_ref().and_then(|h| h.ml_kem_ct.clone()),
+            repair_tag,
         };
+        let ad = payload.associated_data_v2(&base, expires_at).ok()?;
+        let ratchet_msg = self.sessions.get_mut(&peer)?.encrypt(plaintext, &ad).ok()?;
+        payload.dh = ratchet_msg.header.dh;
+        payload.pn = ratchet_msg.header.pn;
+        payload.n = ratchet_msg.header.n;
+        payload.ct = ratchet_msg.ciphertext;
 
         let payload_bytes = match payload.to_bytes() {
             Ok(b) => b,
@@ -1893,52 +2608,17 @@ impl P2PNode {
             }
         };
 
-        // Phase 5 sealed sender: if we know the recipient's X25519
-        // prekey (cached from a previous fetch or current X3DH path)
-        // use `new_sealed` so transport-layer observers see only `to`
-        // and the encrypted payload — not our own sender PeerId.
-        // Falls back to the legacy direct path when the prekey isn't
-        // cached (typically only the very first send to a brand-new
-        // contact before the prekey-fetch reply has landed).
-        //
-        // Phase 3 deniable variants are selected per `config.deniable_dm`.
-        // When set, the per-message Ed25519 signature is omitted (empty
-        // signature on direct path, empty inner sig in sealed cert).
-        // Receivers' AEAD-via-ratchet provides authenticity; no third
-        // party can prove which session participant authored a given
-        // message. Wire-incompatible with pre-Phase-3 recipients (they
-        // require a non-empty signature) — opt-in for a reason.
-        let proto_msg_result = if let Some(recipient_prekey) = self.cached_prekey(&peer) {
-            if self.config.deniable_dm {
-                ProtocolMessage::new_sealed_deniable(
-                    peer.to_bytes(),
-                    self.identity.peer_id().to_bytes(),
-                    payload_bytes,
-                    recipient_prekey.as_bytes(),
-                )
-            } else {
-                ProtocolMessage::new_sealed(
-                    peer.to_bytes(),
-                    self.identity.peer_id().to_bytes(),
-                    payload_bytes,
-                    self.identity.keypair(),
-                    recipient_prekey.as_bytes(),
-                )
-            }
-        } else if self.config.deniable_dm {
-            Ok(ProtocolMessage::new_direct_deniable(
-                peer.to_bytes(),
-                self.identity.peer_id().to_bytes(),
-                payload_bytes,
-            ))
-        } else {
-            ProtocolMessage::new_direct_signed(
-                peer.to_bytes(),
-                self.identity.peer_id().to_bytes(),
-                payload_bytes,
-                self.identity.keypair(),
-            )
-        };
+        let proto_msg_result = ProtocolMessage::new_v2_expiring(
+            crate::protocol::EnvelopeV2 {
+                recipient: peer.to_bytes(),
+                recipient_prekey: Some(recipient_prekey),
+                timestamp,
+                expires_at,
+                deniable: self.config.deniable_dm,
+            },
+            payload_bytes,
+            self.identity.keypair(),
+        );
         let proto_msg = match proto_msg_result {
             Ok(m) => m,
             Err(e) => {
@@ -1971,6 +2651,7 @@ impl P2PNode {
     /// wire bytes into both the persistent outbox and the DHT mailbox
     /// publish path, so the recipient sees one ciphertext (not two
     /// distinct ones at different ratchet positions — audit F8).
+    #[cfg(test)]
     fn try_encrypt_offline(&mut self, peer: PeerId, plaintext: &str) -> Option<Vec<u8>> {
         let wire = if self.restore_session_if_persisted(&peer) {
             self.ratchet_encrypt_and_wrap(peer, plaintext, None)
@@ -1981,7 +2662,7 @@ impl P2PNode {
             // but without the network send — the wire bytes are returned to the
             // caller for delivery via outbox + mailbox). Uses the same
             // `build_x3dh_hello` helper so the PQ-hybrid logic stays in one place.
-            let hello = self.build_x3dh_hello(peer, prekey_pub);
+            let hello = self.build_x3dh_hello(peer, prekey_pub).ok()?;
             self.ratchet_encrypt_and_wrap(peer, plaintext, Some(hello))
                 .map(|(b, _ttl)| b)
         };
@@ -1992,573 +2673,36 @@ impl P2PNode {
         // (the F16 two-time-pad). Mirrors the online path, which persists after
         // every ratchet advance (encrypt_and_send_existing).
         if wire.is_some() && !self.persist_session(&peer) {
-            warn!("offline send: session persist failed for {}, dropping (nonce-reuse risk)", peer);
+            warn!(
+                "offline send: session persist failed for {}, dropping (nonce-reuse risk)",
+                peer
+            );
             return None;
         }
         wire
     }
 
-    /// Phase 5 encrypt-once helper. Publishes pre-encrypted
-    /// `ProtocolMessage` wire bytes to the DHT mailbox at
-    /// `(slot_kad_key(recipient, slot), drop_kad_key(recipient, self, slot))`.
-    /// Records the drop locally so the republish loop keeps it alive
-    /// until `expires_at` or recipient ACK.
-    ///
-    /// The caller supplies the wire bytes — typically from
-    /// `try_encrypt_offline` — so the same ciphertext can also be
-    /// queued into the outbox via `outbox_add_wire`.
-    fn put_mailbox_drop_bytes(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        peer: PeerId,
-        wire_bytes: &[u8],
-    ) {
-        let now = unix_seconds_now();
-        let slot = mailbox::slot_id_for(now);
-        let recipient_bytes = peer.to_bytes();
-        let sender_bytes = self.identity.peer_id().to_bytes();
-        let slot_key = mailbox::slot_kad_key(&recipient_bytes, slot);
-        let drop_key = mailbox::drop_kad_key(&recipient_bytes, &sender_bytes, slot);
-
-        if let Err(e) = swarm.behaviour_mut().kademlia.start_providing(slot_key.clone()) {
-            warn!("Mailbox start_providing({}) failed: {:?}", peer, e);
-        }
-
-        let record = kad::Record {
-            key: drop_key.clone(),
-            value: wire_bytes.to_vec(),
-            publisher: None,
-            // F25 (WP-S): stamp the intended TTL so foreign DHT nodes retain the
-            // drop for the full window instead of their shorter default.
-            expires: Some(
-                std::time::Instant::now()
-                    + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
-            ),
-        };
-        match swarm
-            .behaviour_mut()
-            .kademlia
-            .put_record(record, kad::Quorum::One)
-        {
-            Ok(_qid) => {
-                debug!(
-                    "Mailbox put_record submitted for {} at slot {} ({}B)",
-                    peer,
-                    slot,
-                    wire_bytes.len()
-                );
-            }
-            Err(e) => {
-                warn!("Mailbox put_record({}) failed: {:?}", peer, e);
-                return;
-            }
-        }
-
-        if let Some(ref store) = self.message_store {
-            let expires_at = now + mailbox::DEFAULT_DROP_TTL_SECS;
-            if let Err(e) = store.mailbox_drop_record(&recipient_bytes, slot, wire_bytes, expires_at)
-            {
-                warn!("Failed to persist mailbox_drop for {}: {}", peer, e);
-            }
-        }
-
-        // Phase 4 session-keyed parallel publish. When we already have
-        // a Double-Ratchet session with `peer`, derive the shared
-        // session_id and additionally PUT the same wire bytes under
-        // `session_drop_kad_key(session_id, slot)`. A passive observer
-        // sees only the opaque session-hash; only the recipient can
-        // re-derive the same key. During the Phase-4 migration window
-        // we keep publishing the legacy key too so pre-Phase-4
-        // recipients (no session-keyed poll loop) can still fetch.
-        if let Some(sid) = self
-            .sessions
-            .get(&peer)
-            .map(|s| s.session_id())
-        {
-            let session_drop_key = mailbox::session_drop_kad_key(&sid, slot);
-            let session_record = kad::Record {
-                key: session_drop_key,
-                value: wire_bytes.to_vec(),
-                publisher: None,
-                expires: Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
-                ),
-            };
-            match swarm
-                .behaviour_mut()
-                .kademlia
-                .put_record(session_record, kad::Quorum::One)
-            {
-                Ok(_) => debug!(
-                    "Mailbox session put_record for {} at slot {} ({}B)",
-                    peer,
-                    slot,
-                    wire_bytes.len()
-                ),
-                Err(e) => warn!("Mailbox session put_record({}) failed: {:?}", peer, e),
-            }
-        }
-
-        info!("📨 Mailbox drop published for {} (slot {})", peer, slot);
+    /// Persist exact prepared bytes in the immutable queue; no DHT mailbox writes.
+    fn put_mailbox_drop_bytes(&mut self, swarm: &mut Swarm<Behaviour>, peer: PeerId,
+        outbox_id: i64, wire_bytes: &[u8]) {
+        let result = (|| -> Result<()> {
+            let store=self.message_store.as_ref().ok_or_else(||anyhow::anyhow!("missing store"))?;
+            let suite=store.outbox_suite_for_wire(outbox_id,wire_bytes)?;
+            self.check_session_suite(peer,suite)?;
+            let now=unix_seconds_now();
+            let record=crate::protocol::mailbox::MailboxRecord::with_deadline(wire_bytes.to_vec(),
+                self.identity.keypair(),now,store.outbox_expires_at(outbox_id)?)?;
+            anyhow::ensure!(record.recipient==peer.to_bytes(),"offline recipient mismatch");
+            store.mailbox_enqueue_outbox(outbox_id,record,now)?;
+            Ok(())
+        })();
+        if let Err(e)=result {warn!("Cannot queue offline message: {}",e);return;}
+        self.maintain_mailbox_sender(swarm);
     }
 
-    /// Phase-4-mailbox republish tick body. Reads
-    /// `mailbox_drops_due_for_republish(REPUBLISH_AFTER_SECS)` and
-    /// re-`put_record` + re-`start_providing` each row. Touches the
-    /// `last_published_at` column on each successful put so it isn't
-    /// re-due next tick.
-    ///
-    /// We process all due rows in a single tick — typically just a
-    /// handful, since each republish is on a ~30-minute interval and
-    /// most users send only intermittent DMs. Worst case (a burst of
-    /// offline sends followed by a republish), Kad backpressures
-    /// internally; `put_record` returns immediately whether or not
-    /// the query has actually finished.
-    fn republish_mailbox_drops(&mut self, swarm: &mut Swarm<Behaviour>) {
-        let Some(ref store) = self.message_store else {
-            return;
-        };
-        let due = match store.mailbox_drops_due_for_republish(mailbox::REPUBLISH_AFTER_SECS) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("mailbox_drops_due_for_republish failed: {}", e);
-                return;
-            }
-        };
-        if due.is_empty() {
-            return;
-        }
-        info!("Republishing {} mailbox drop(s)", due.len());
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        for (id, recipient_pid, slot, wire_bytes) in due {
-            let slot_key = mailbox::slot_kad_key(&recipient_pid, slot);
-            let drop_key = mailbox::drop_kad_key(&recipient_pid, &my_pid_bytes, slot);
-            let ack_key = mailbox::ack_kad_key(&recipient_pid, &my_pid_bytes, slot);
-
-            // Phase 5 mailbox ACK polling. Issue a `get_record` against
-            // the recipient's ACK key for this drop. If they've already
-            // ingested + ACK'd, the response handler will call
-            // `mailbox_drop_ack(id)` and the next republish tick skips
-            // this row entirely. We still issue the put_record below
-            // optimistically — one wasted republish per drop after the
-            // ACK lands but before our query sees it is acceptable.
-            let ack_qid = swarm.behaviour_mut().kademlia.get_record(ack_key);
-            self.pending_ack_queries.insert(ack_qid, id);
-
-            // Phase 4.B session-keyed ACK poll. If we have a session
-            // for this recipient, also poll the session-keyed ACK key
-            // — Phase-4 recipients publish only there (not the legacy
-            // ack_key). Without this, sender would republish forever
-            // even after Phase-4 recipient ingested.
-            let session_id_opt = match PeerId::from_bytes(&recipient_pid) {
-                Ok(pid) => self.sessions.get(&pid).map(|s| s.session_id()),
-                Err(_) => None,
-            };
-            if let Some(sid) = session_id_opt {
-                let session_ack_key = mailbox::session_ack_kad_key(&sid, slot);
-                let qid = swarm.behaviour_mut().kademlia.get_record(session_ack_key);
-                self.pending_ack_queries.insert(qid, id);
-            }
-
-            if let Err(e) = swarm.behaviour_mut().kademlia.start_providing(slot_key) {
-                warn!("Republish start_providing failed for id={}: {:?}", id, e);
-            }
-            let record = kad::Record {
-                key: drop_key,
-                value: wire_bytes.clone(),
-                publisher: None,
-                expires: Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
-                ),
-            };
-            match swarm
-                .behaviour_mut()
-                .kademlia
-                .put_record(record, kad::Quorum::One)
-            {
-                Ok(_qid) => {
-                    if let Err(e) = store.mailbox_drop_touch(id) {
-                        warn!("mailbox_drop_touch({}) failed: {}", id, e);
-                    }
-                }
-                Err(e) => warn!("Republish put_record failed for id={}: {:?}", id, e),
-            }
-
-            // Phase 4.B session-keyed parallel republish. Keep the
-            // session-keyed copy alive on the DHT in step with the
-            // legacy copy. Same backoff cadence (the touch happened
-            // above; this is just another put_record on the same row).
-            if let Some(sid) = session_id_opt {
-                let session_drop_key = mailbox::session_drop_kad_key(&sid, slot);
-                let session_record = kad::Record {
-                    key: session_drop_key,
-                    value: wire_bytes,
-                    publisher: None,
-                    expires: Some(
-                        std::time::Instant::now()
-                            + std::time::Duration::from_secs(mailbox::DEFAULT_DROP_TTL_SECS as u64),
-                    ),
-                };
-                if let Err(e) = swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .put_record(session_record, kad::Quorum::One)
-                {
-                    warn!("Republish session put_record failed for id={}: {:?}", id, e);
-                }
-            }
-        }
-    }
-
-    /// Phase-4-mailbox poll tick body. Queries the providers DHT for
-    /// every slot in `last_polled..now_slot`, capped at the last 24
-    /// slots so a fresh install doesn't fan out into a week of queries.
-    /// Results come in async via `OutboundQueryProgressed` events,
-    /// correlated through `pending_provider_queries`.
-    ///
-    /// We optimistically set `last_polled_slot = now_slot - 1` AFTER
-    /// kicking off the queries — re-querying the in-progress slot on
-    /// every tick ensures drops added during the current hour are
-    /// still picked up, while completed past slots only need one
-    /// query attempt.
-    fn poll_mailbox_slots(&mut self, swarm: &mut Swarm<Behaviour>) {
-        let Some(ref store) = self.message_store else {
-            return;
-        };
-        let now_slot = mailbox::slot_id_for(unix_seconds_now());
-        let last_polled = store.mailbox_last_polled_slot().unwrap_or(0);
-        // Cap range to 24 slots so a long-offline recipient doesn't
-        // blast the DHT with a 168-slot fan-out. Older drops are
-        // still kept alive by the sender's republish loop.
-        let start = std::cmp::max(last_polled + 1, now_slot - 23);
-        if start > now_slot {
-            return;
-        }
-
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        let mut queued = 0;
-        for slot in start..=now_slot {
-            let slot_key = mailbox::slot_kad_key(&my_pid_bytes, slot);
-            let qid = swarm.behaviour_mut().kademlia.get_providers(slot_key);
-            self.pending_provider_queries.insert(qid, slot);
-            queued += 1;
-        }
-        if queued > 0 {
-            debug!("Mailbox poll: queued {} provider queries (slots {}..={})",
-                queued, start, now_slot);
-        }
-
-        // Phase 4 session-keyed parallel poll. For each Double-Ratchet
-        // session we hold, derive its session_id and `get_record` the
-        // session_drop_key for every slot in our range. Result comes
-        // back through `pending_record_queries` and feeds the regular
-        // `process_incoming_dm` pipeline — the wire bytes are the same
-        // shape whether the source was legacy or session-keyed.
-        //
-        // For sessions that the corresponding sender hasn't yet
-        // upgraded to Phase 4, the get_record simply returns "no
-        // record" — no extra round-trip cost beyond the empty lookups.
-        // F36: enumerate from DISK, not just `self.sessions` — an idle session
-        // evicted for memory must still have its session-keyed slots polled.
-        let active_sessions = self.persisted_session_ids();
-        for (peer, sid) in active_sessions {
-            for slot in start..=now_slot {
-                let key = mailbox::session_drop_kad_key(&sid, slot);
-                let qid = swarm.behaviour_mut().kademlia.get_record(key);
-                // Reuse pending_record_queries; the value carries the
-                // peer for attribution. Result handler doesn't need to
-                // know whether the lookup was session- or pid-keyed.
-                self.pending_record_queries.insert(qid, (slot, peer));
-            }
-        }
-
-        // Bump last_polled to one before now_slot — the current slot
-        // remains "in progress" and gets re-queried each tick.
-        if now_slot > 0 {
-            if let Err(e) = store.mailbox_set_last_polled_slot(now_slot - 1) {
-                warn!("mailbox_set_last_polled_slot failed: {}", e);
-            }
-        }
-    }
-
-    /// Handle a Kademlia event. Most events we ignore (libp2p's kad
-    /// behaviour is chatty); the two we care about are the results of
-    /// our own `get_providers` and `get_record` queries, correlated
-    /// back through `pending_provider_queries` / `pending_record_queries`.
-    fn handle_kad_event(&mut self, swarm: &mut Swarm<Behaviour>, event: kad::Event) {
-        let kad::Event::OutboundQueryProgressed { id, result, .. } = event else {
-            // Bootstrap, routing-table updates, etc. — log only if
-            // they look unusual; the default kad behaviour is very
-            // verbose.
-            return;
-        };
-        match result {
-            kad::QueryResult::GetProviders(Ok(ok)) => {
-                self.handle_mailbox_providers_result(swarm, id, ok);
-            }
-            kad::QueryResult::GetProviders(Err(e)) => {
-                if let Some(slot) = self.pending_provider_queries.remove(&id) {
-                    debug!("Mailbox get_providers for slot {} failed: {:?}", slot, e);
-                }
-            }
-            kad::QueryResult::GetRecord(Ok(ok)) => {
-                // Phase 5: GetRecord results come from two distinct
-                // query sources — the recipient-side drop fetch
-                // (`pending_record_queries`) and the sender-side ACK
-                // poll (`pending_ack_queries`). Dispatch by which map
-                // owns the QueryId. We check ACK first because it has
-                // simpler semantics (no decrypt path).
-                if self.pending_ack_queries.contains_key(&id) {
-                    self.handle_mailbox_ack_result(id, ok);
-                } else {
-                    self.handle_mailbox_record_result(swarm, id, ok);
-                }
-            }
-            kad::QueryResult::GetRecord(Err(e)) => {
-                if let Some(drop_id) = self.pending_ack_queries.remove(&id) {
-                    debug!("Mailbox ACK get_record for drop_id={} failed: {:?}", drop_id, e);
-                } else if let Some((slot, sender)) = self.pending_record_queries.remove(&id) {
-                    debug!("Mailbox get_record for slot {} sender {} failed: {:?}",
-                        slot, sender, e);
-                }
-            }
-            kad::QueryResult::PutRecord(_) | kad::QueryResult::StartProviding(_) => {
-                // Our own put/announce queries; nothing more to do.
-            }
-            _ => {}
-        }
-    }
-
-    /// Branch of `handle_kad_event` that processes a `GetProviders`
-    /// result for one of our outstanding mailbox poll queries.
-    fn handle_mailbox_providers_result(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        id: kad::QueryId,
-        ok: kad::GetProvidersOk,
-    ) {
-        let Some(&slot) = self.pending_provider_queries.get(&id) else {
-            return;
-        };
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        match ok {
-            kad::GetProvidersOk::FoundProviders { providers, .. } => {
-                if providers.is_empty() {
-                    return;
-                }
-                debug!(
-                    "Mailbox slot {} has {} provider(s)",
-                    slot,
-                    providers.len()
-                );
-                for sender in providers {
-                    if sender == self.identity.peer_id() {
-                        // We see ourselves as a provider for our own
-                        // outgoing drops — skip; we don't want to fetch
-                        // our own records back.
-                        continue;
-                    }
-                    let drop_key = mailbox::drop_kad_key(&my_pid_bytes, &sender.to_bytes(), slot);
-                    let qid = swarm.behaviour_mut().kademlia.get_record(drop_key);
-                    self.pending_record_queries.insert(qid, (slot, sender));
-                }
-            }
-            kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. } => {
-                // Final step for this query — clean up.
-                self.pending_provider_queries.remove(&id);
-            }
-        }
-    }
-
-    /// Branch of `handle_kad_event` that processes a `GetRecord` result
-    /// — i.e. the actual encrypted ProtocolMessage bytes for one drop.
-    /// Routes through the same `process_incoming_dm` pipeline used for
-    /// directly-delivered DMs, so signature verification, ratchet
-    /// decrypt, dedup, etc. all happen identically.
-    fn handle_mailbox_record_result(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        id: kad::QueryId,
-        ok: kad::GetRecordOk,
-    ) {
-        let Some((slot, sender)) = self.pending_record_queries.get(&id).copied() else {
-            return;
-        };
-        match ok {
-            kad::GetRecordOk::FoundRecord(rec) => {
-                let bytes = rec.record.value.clone();
-                debug!(
-                    "Mailbox drop fetched for slot {} sender {} ({}B)",
-                    slot,
-                    sender,
-                    bytes.len()
-                );
-                // Reuse the existing DM ingestion pipeline. The
-                // sender PeerId is the transport-level attribution
-                // we'd normally get from the request-response source;
-                // we pass it through here even though the bytes came
-                // out of the DHT, because `process_incoming_dm`
-                // cross-checks the signed envelope's `from` against
-                // this value (INVARIANTS §2). A mailbox drop is
-                // legitimate iff the signed envelope's `from` equals
-                // the provider PeerId we fetched it from.
-                let ingested = self.process_incoming_dm(swarm, sender, &bytes);
-
-                // Phase 5 ACK loop. If ingestion succeeded, publish an
-                // empty record at `ack_kad_key(self, sender, slot)`
-                // so the sender's republish loop sees the ACK and
-                // stops re-putting this drop. If ingestion FAILED
-                // (envelope-verify mismatch, signature mismatch,
-                // §2 cross-check failure, ratchet-decrypt failure),
-                // we DON'T ACK — that tells the sender to keep
-                // republishing, which is the right behaviour for a
-                // legitimately-broken delivery attempt.
-                if ingested {
-                    self.publish_mailbox_ack(swarm, sender, slot, &bytes);
-                }
-            }
-            kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. } => {
-                self.pending_record_queries.remove(&id);
-            }
-        }
-    }
-
-    /// Phase 5 ACK consumer (sender side). A previously-issued
-    /// `get_record(ack_kad_key)` returned a record — that means the
-    /// recipient has fetched + ingested the drop we published. Call
-    /// `mailbox_drop_ack(id)` so the storage row marks
-    /// `acknowledged_at`; the next `mailbox_drops_due_for_republish`
-    /// scan will skip it, and the next cleanup tick will GC it after
-    /// the 24-hour ACK retention window.
-    ///
-    /// F24 (WP-S): the ACK record VALUE is now a recipient-signed Ed25519
-    /// token. We look the drop up by id, recompute the per-drop discriminator
-    /// (SHA-256 of the exact wire ciphertext we published), rebuild the
-    /// canonical ACK bytes, recover the recipient's verifying key from its
-    /// PeerId, and verify the signature before calling `mailbox_drop_ack`.
-    /// This closes the unauthenticated-ACK delivery-suppression: a third
-    /// party can no longer forge an ACK to stop republishing, and a genuine
-    /// ACK for one drop cannot suppress a *different* drop sharing the same
-    /// (recipient, sender, slot) key (slots are hour buckets). On any
-    /// verification failure we leave the row unacked, so republish continues.
-    fn handle_mailbox_ack_result(&mut self, id: kad::QueryId, ok: kad::GetRecordOk) {
-        let Some(drop_id) = self.pending_ack_queries.remove(&id) else {
-            return;
-        };
-        let kad::GetRecordOk::FoundRecord(rec) = ok else {
-            return;
-        };
-        let sig_bytes = rec.record.value;
-        let Some(ref store) = self.message_store else {
-            return;
-        };
-        let (recipient_pid, slot, wire_ciphertext) = match store.mailbox_drop_by_id(drop_id) {
-            Ok(Some(d)) => d,
-            Ok(None) => {
-                debug!("Mailbox ACK for unknown/cleaned drop_id={} — ignoring", drop_id);
-                return;
-            }
-            Err(e) => {
-                warn!("mailbox_drop_by_id({}) failed: {}", drop_id, e);
-                return;
-            }
-        };
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        if !verify_mailbox_ack_token(
-            &recipient_pid,
-            &my_pid_bytes,
-            slot,
-            &wire_ciphertext,
-            &sig_bytes,
-        ) {
-            warn!(
-                "Mailbox ACK for drop_id={} failed signature verification — ignoring (F24)",
-                drop_id
-            );
-            return;
-        }
-        debug!("Mailbox ACK verified for drop_id={}", drop_id);
-        if let Err(e) = store.mailbox_drop_ack(drop_id) {
-            warn!("mailbox_drop_ack({}) failed: {}", drop_id, e);
-        }
-    }
-
-    /// Phase 5 ACK publisher. After successfully ingesting a mailbox-
-    /// fetched drop from `sender` at `slot`, publish an ACK record at
-    /// `ack_kad_key(self, sender, slot)`.
-    ///
-    /// F24 (WP-S): the value is a recipient-signed Ed25519 token over the
-    /// canonical bytes `(recipient_pid, sender_pid, slot, drop_discriminator)`
-    /// where the discriminator is SHA-256 of the exact wire ciphertext we
-    /// ingested. The sender verifies this against the verifying key embedded
-    /// in our PeerId before it stops republishing, so a third party can no
-    /// longer forge an ACK and one drop's genuine ACK cannot suppress a
-    /// different drop sharing the same slot. The same signed value is reused
-    /// for the session-keyed ACK below (same drop, same discriminator).
-    fn publish_mailbox_ack(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        sender: PeerId,
-        slot: i64,
-        drop_ciphertext: &[u8],
-    ) {
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        let sender_bytes = sender.to_bytes();
-        let disc = mailbox::drop_discriminator(drop_ciphertext);
-        let token = mailbox::ack_token_signing_bytes(&my_pid_bytes, &sender_bytes, slot, &disc);
-        let ack_value = self.identity.sign(&token).to_bytes().to_vec();
-        let ack_key = mailbox::ack_kad_key(&my_pid_bytes, &sender_bytes, slot);
-        let record = kad::Record {
-            key: ack_key,
-            value: ack_value.clone(),
-            publisher: None,
-            expires: None,
-        };
-        match swarm
-            .behaviour_mut()
-            .kademlia
-            .put_record(record, kad::Quorum::One)
-        {
-            Ok(_qid) => {
-                debug!("Mailbox ACK published for sender {} at slot {}", sender, slot);
-            }
-            Err(e) => {
-                warn!(
-                    "Mailbox ACK put_record failed for sender {} at slot {}: {:?}",
-                    sender, slot, e
-                );
-            }
-        }
-
-        // Phase 4.B session-keyed parallel ACK. If we hold a session
-        // for this sender, also publish at the session-keyed ACK key
-        // so a Phase-4 sender (who only checks the session ACK key,
-        // because their drop went out under session_drop_key) sees it.
-        // No-op for pre-Phase-4 senders (no session yet, no key to derive).
-        if let Some(sid) = self.sessions.get(&sender).map(|s| s.session_id()) {
-            let session_ack_key = mailbox::session_ack_kad_key(&sid, slot);
-            let session_record = kad::Record {
-                key: session_ack_key,
-                value: ack_value,
-                publisher: None,
-                expires: None,
-            };
-            match swarm
-                .behaviour_mut()
-                .kademlia
-                .put_record(session_record, kad::Quorum::One)
-            {
-                Ok(_) => debug!(
-                    "Mailbox session-keyed ACK published for {} at slot {}",
-                    sender, slot
-                ),
-                Err(e) => warn!(
-                    "Mailbox session-keyed ACK put_record failed for {} at slot {}: {:?}",
-                    sender, slot, e
-                ),
-            }
+    fn handle_kad_event(&mut self, _swarm: &mut Swarm<Behaviour>, event: kad::Event) {
+        if let kad::Event::OutboundQueryProgressed{result:kad::QueryResult::Bootstrap(Err(error)),..}=event {
+            debug!("DHT bootstrap deferred: {}",error);
         }
     }
 
@@ -2566,27 +2710,49 @@ impl P2PNode {
     // Ratchet integration: receive path
     // ============================================================
 
-    /// Returns `true` iff the inbound message was successfully
-    /// decrypted and stored. Used by the mailbox path to decide
-    /// whether to publish an ACK (Phase 5). The boolean is `false` on
-    /// any failure path (parse / signature / cross-check / expiry /
-    /// payload-parse / decrypt) AND on the "queued waiting for prekey
-    /// fetch" path — that case may eventually become a success but
-    /// the caller can't know yet, and the sender should keep
-    /// republishing until it does. The non-mailbox call-site
-    /// (request-response Request handler) ignores the return value.
+    /// Applied means application commit; Deferred means outer DR and group
+    /// dependency committed without displaying content. Rejected/pending
+    /// prekey paths do not accept responsibility. Only Applied authorizes a
+    /// mailbox ACK. The direct v5 response is Noise/request-bound.
     fn process_incoming_dm(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         transport_peer: PeerId,
         request_bytes: &[u8],
-    ) -> bool {
+    ) -> DirectMessageResponse {
+        let outcome = self.process_incoming_dm_inner(swarm, transport_peer, request_bytes);
+        if outcome.is_durable() {
+            let remember = (|| -> Result<()> {
+                let envelope = ProtocolMessage::from_bytes(request_bytes)?;
+                let payload = EncryptedPayload::from_bytes(&envelope.payload)?;
+                if let Some(reference) = &payload.x3dh_identity {
+                    let sender = self.verify_envelope_sender(&envelope)?;
+                    self.check_payload_metadata(&envelope, &payload)?;
+                    self.message_store.as_ref().ok_or_else(||anyhow::anyhow!("missing store"))?
+                        .remember_return_prekey(&sender.to_bytes(), reference, envelope.timestamp)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = remember {
+                warn!("Cannot persist authenticated reply prekey: {}", error);
+                return DirectMessageResponse::Rejected { reason: crate::network::RejectionReason::RetryLater };
+            }
+        }
+        outcome
+    }
+
+    fn process_incoming_dm_inner(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        transport_peer: PeerId,
+        request_bytes: &[u8],
+    ) -> DirectMessageResponse {
         // Step 1: parse the outer envelope.
         let proto_msg = match ProtocolMessage::from_bytes(request_bytes) {
             Ok(m) => m,
             Err(e) => {
                 warn!("Failed to parse DM from {}: {}", transport_peer, e);
-                return false;
+                return DirectMessageResponse::rejected();
             }
         };
 
@@ -2595,27 +2761,19 @@ impl P2PNode {
         // prekey private to unseal; direct envelopes verify against
         // the clear `from` field.
         let sealed = proto_msg.is_sealed();
-        let verified_sender = if sealed {
-            match proto_msg.verify_sealed(self.identity.x25519_secret()) {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(
-                        "Dropping sealed DM from transport peer {}: {}",
-                        transport_peer, e
-                    );
-                    return false;
-                }
-            }
-        } else {
-            match proto_msg.verify() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(
-                        "Dropping DM from transport peer {}: signature verification failed ({})",
-                        transport_peer, e
-                    );
-                    return false;
-                }
+        let verified_sender = match self.verify_envelope_sender(&proto_msg) {
+            Ok(sender) => sender,
+            Err(e) => {
+                warn!("DM envelope rejected from {}: {}", transport_peer, e);
+                use crate::protocol::prekey::PrekeySelectionError as K;
+                let reason = match e.downcast_ref::<K>() {
+                    Some(K::Expired) => crate::network::RejectionReason::ExpiredPrekey,
+                    Some(K::UnknownGeneration) => {
+                        crate::network::RejectionReason::UnknownPrekeyGeneration
+                    }
+                    _ => crate::network::RejectionReason::InvalidContent,
+                };
+                return DirectMessageResponse::Rejected { reason };
             }
         };
 
@@ -2630,7 +2788,11 @@ impl P2PNode {
                 "Dropping DM: transport peer {} != signed sender {}",
                 transport_peer, verified_sender
             );
-            return false;
+            return DirectMessageResponse::rejected();
+        }
+
+        if proto_msg.to != self.identity.peer_id().to_bytes() {
+            return DirectMessageResponse::rejected();
         }
 
         // Step 3.5 (audit F5): drop expired envelopes BEFORE doing any
@@ -2640,7 +2802,7 @@ impl P2PNode {
                 "Dropping stale DM from {}: envelope past its TTL",
                 verified_sender
             );
-            return false;
+            return DirectMessageResponse::rejected();
         }
 
         // Step 4: parse the encrypted payload.
@@ -2648,9 +2810,97 @@ impl P2PNode {
             Ok(p) => p,
             Err(e) => {
                 warn!("Malformed EncryptedPayload from {}: {}", verified_sender, e);
-                return false;
+                return DirectMessageResponse::rejected();
             }
         };
+
+        let expires_at = proto_msg.timestamp.saturating_add(proto_msg.ttl);
+        match self.has_committed_dm(verified_sender, &payload) {
+            Ok(true) => return DirectMessageResponse::Applied,
+            Err(e) => {
+                warn!("Cannot read DM receipt: {}", e);
+                return DirectMessageResponse::rejected();
+            }
+            Ok(false) => {}
+        }
+        if let Some(store) = &self.message_store {
+            match store.buffered_response(
+                &verified_sender.to_bytes(),
+                &self.peer_id().to_bytes(),
+                &payload.to_bytes().unwrap_or_default(),
+            ) {
+                Ok(Some(response)) => return response,
+                Ok(None) => {}
+                Err(_) => return DirectMessageResponse::rejected(),
+            }
+        }
+
+        if payload.ad_ver == 1 && payload.x3dh_eph.is_some() {
+            return DirectMessageResponse::Rejected {
+                reason: crate::network::RejectionReason::ProtocolUpgrade,
+            };
+        }
+        if self.check_payload_metadata(&proto_msg, &payload).is_err() {
+            return DirectMessageResponse::Rejected {
+                reason: crate::network::RejectionReason::InvalidContent,
+            };
+        }
+
+        // A losing simultaneous-init burst is independent of the winning active
+        // session, including after restart/eviction of either state.
+        if let Some(store) = &self.message_store {
+            match store.expired_branch_matches(
+                &verified_sender.to_bytes(),
+                &crate::crypto::ratchet::Header {
+                    dh: payload.dh,
+                    pn: payload.pn,
+                    n: payload.n,
+                },
+            ) {
+                Ok(true) => {
+                    return DirectMessageResponse::Rejected {
+                        reason: crate::network::RejectionReason::SessionReplaced,
+                    }
+                }
+                Err(_) => return DirectMessageResponse::rejected(),
+                Ok(false) => {}
+            }
+            match store.load_receive_branch(&verified_sender.to_bytes()) {
+                Ok(Some((branch, _expiry)))
+                    if branch.matches_header(&crate::crypto::ratchet::Header {
+                        dh: payload.dh,
+                        pn: payload.pn,
+                        n: payload.n,
+                    }) =>
+                {
+                    return self.decrypt_received_content(
+                        swarm,
+                        verified_sender,
+                        &payload,
+                        false,
+                        None,
+                        expires_at,
+                        Some(branch),
+                    )
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!("Cannot load collision branch: {}", e);
+                    return DirectMessageResponse::rejected();
+                }
+            }
+            match store.session_anchor(&verified_sender.to_bytes()) {
+                Ok(Some(anchor))
+                    if anchor.repair_tag.is_some() && anchor.repair_tag != payload.repair_tag =>
+                {
+                    return DirectMessageResponse::Rejected {
+                        reason: crate::network::RejectionReason::SessionReplaced,
+                    }
+                }
+                Err(_) => return DirectMessageResponse::rejected(),
+                _ => {}
+            }
+        }
 
         // Step 5: route to the right decrypt path.
         if self.restore_session_if_persisted(&verified_sender) {
@@ -2658,44 +2908,67 @@ impl P2PNode {
             // session. Only a bootstrap message (one carrying `x3dh_eph`)
             // needs the collision check, and even then our session might
             // legitimately own it (a duplicate/retransmit), so probe on a
-            // CLONE first — a real `decrypt` mutates ratchet state before the
-            // AEAD check, which would corrupt our session on a wrong-session
-            // message.
+            // CLONE first to distinguish successful decryption from collision
+            // handling without consuming the message key in this probe.
             if payload.x3dh_eph.is_none()
-                || self.session_decrypts_clone(&verified_sender, &payload)
+                || self.session_decrypts_clone(&verified_sender, &payload, expires_at)
             {
-                return self.decrypt_and_store(swarm, verified_sender, &payload);
+                return self.decrypt_and_store(swarm, verified_sender, &payload, expires_at);
             }
             // Bootstrap message our session can't decrypt → simultaneous-init
             // collision or a peer that reset its session. Resolve it.
-            return self.resolve_bootstrap_collision(swarm, verified_sender, &payload);
+            return self.resolve_bootstrap_collision(swarm, verified_sender, &payload, expires_at);
+        }
+
+        if self
+            .repair_store_pending_or_lost(verified_sender, false)
+            .unwrap_or(true)
+        {
+            let _ = self.start_session_repair(verified_sender);
+            self.maintain_session_repairs(swarm);
+            return DirectMessageResponse::rejected();
         }
 
         // No session yet — need responder bootstrap. We need both the
         // initiator's X3DH ephemeral (in the payload) AND the initiator's
         // long-term X25519 prekey (cached or fetched).
         let Some(eph_bytes) = payload.x3dh_eph else {
-            warn!(
-                "Dropping DM from {}: no session and no x3dh_eph in payload",
-                verified_sender
+            // Independent request streams can overtake the first X3DH packet
+            // or arrive while its initiator-prekey fetch is in flight.
+            self.queue_pending_recv(
+                verified_sender,
+                payload,
+                proto_msg.timestamp.saturating_add(proto_msg.ttl),
             );
-            return false;
+            return DirectMessageResponse::rejected();
         };
 
-        if let Some(initiator_x25519) = self.cached_prekey(&verified_sender) {
-            self.bootstrap_responder_and_decrypt(
+        if let Some(initiator_x25519) = payload
+            .x3dh_identity
+            .as_ref()
+            .map(|r| X25519Pub::from(r.locator.public))
+        {
+            let accepted = self.bootstrap_responder_and_decrypt(
                 swarm,
                 verified_sender,
                 eph_bytes,
                 initiator_x25519,
                 &payload,
-            )
+                expires_at,
+            );
+            if accepted.is_durable() {
+                self.process_pending(swarm, verified_sender, initiator_x25519);
+            }
+            accepted
         } else {
             // Queue and fetch. Caller treats this as a non-ACK case.
-            self.pending_recvs
-                .entry(verified_sender)
-                .or_default()
-                .push(payload);
+            if !self.queue_pending_recv(
+                verified_sender,
+                payload,
+                proto_msg.timestamp.saturating_add(proto_msg.ttl),
+            ) {
+                return DirectMessageResponse::rejected();
+            }
             if self.inflight_prekey_fetches.insert(verified_sender) {
                 info!(
                     "Fetching prekey from {} to complete responder X3DH",
@@ -2706,13 +2979,11 @@ impl P2PNode {
                     .prekey
                     .send_request(&verified_sender, PrekeyRequest);
             }
-            false
+            DirectMessageResponse::rejected()
         }
     }
 
-    /// Returns `true` iff bootstrap succeeded AND first-message decrypt
-    /// succeeded. Used by `process_incoming_dm` to propagate
-    /// success/fail up to the Phase 5 mailbox ACK loop.
+    /// Preserve a responder session after either Applied or durable Deferred.
     fn bootstrap_responder_and_decrypt(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
@@ -2720,8 +2991,17 @@ impl P2PNode {
         eph_bytes: [u8; 32],
         initiator_x25519: X25519Pub,
         payload: &EncryptedPayload,
-    ) -> bool {
-        self.bootstrap_responder_inner(swarm, peer, eph_bytes, initiator_x25519, payload, true)
+        expires_at: i64,
+    ) -> DirectMessageResponse {
+        self.bootstrap_responder_inner(
+            swarm,
+            peer,
+            eph_bytes,
+            initiator_x25519,
+            payload,
+            true,
+            expires_at,
+        )
     }
 
     /// Core of the responder bootstrap. `keep = true` installs the derived
@@ -2731,20 +3011,30 @@ impl P2PNode {
     /// the persisted blob — used by the simultaneous-init tie-break winner to
     /// read the loser's colliding first message without abandoning its own
     /// (winning) session. Either way a consumed OTPK is marked spent.
+    #[allow(clippy::too_many_arguments)]
     fn bootstrap_responder_inner(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
         eph_bytes: [u8; 32],
-        initiator_x25519: X25519Pub,
+        _initiator_x25519: X25519Pub,
         payload: &EncryptedPayload,
         keep: bool,
-    ) -> bool {
+        expires_at: i64,
+    ) -> DirectMessageResponse {
         // All fallible X3DH derivation below (PQ-decap, OTPK load) runs on
         // locals and returns early WITHOUT touching `self.sessions`. That is
         // what makes the `keep = false` throwaway path safe: we only perturb
         // `self.sessions` at the single swap point far below, so an early
         // return here can never drop the tie-break winner's real session.
+        let (responder_secret, initiator_x25519) =
+            match self.hello_operands(peer, payload, expires_at) {
+                Ok(operands) => operands,
+                Err(e) => {
+                    warn!("Bootstrap operands rejected: {}", e);
+                    return DirectMessageResponse::rejected();
+                }
+            };
         let eph_pub = X25519Pub::from(eph_bytes);
 
         // Phase 2 PQ-X3DH. If the initiator attached an ML-KEM
@@ -2754,6 +3044,11 @@ impl P2PNode {
         // classical responder-derived SK don't match (different HKDF
         // info tags + different ikm), so AEAD would fail anyway —
         // better to drop loudly than silently corrupt the session.
+        if payload.ml_kem_ct.is_none() && self.requires_hybrid(peer).unwrap_or(true) {
+            return DirectMessageResponse::Rejected {
+                reason: crate::network::RejectionReason::PqRequired,
+            };
+        }
         let pq_ss_opt: Option<[u8; 32]> = match &payload.ml_kem_ct {
             None => None,
             Some(ct) => match x3dh::pq_decapsulate(self.identity.ml_kem_dk_bytes(), ct) {
@@ -2763,7 +3058,9 @@ impl P2PNode {
                         "Dropping first DM from {}: PQ decapsulate failed: {}",
                         peer, e
                     );
-                    return false;
+                    return DirectMessageResponse::Rejected {
+                        reason: crate::network::RejectionReason::PqInvalidCiphertext,
+                    };
                 }
             },
         };
@@ -2785,20 +3082,20 @@ impl P2PNode {
                             "Dropping first DM from {}: OTPK id={} not found in our store",
                             peer, otpk_id
                         );
-                        return false;
+                        return DirectMessageResponse::rejected();
                     }
                 };
                 let otpk_secret = x25519_dalek::StaticSecret::from(otpk_priv_bytes);
                 match pq_opt {
                     Some(pq_ss) => x3dh::responder_derive_with_otpk_hybrid(
-                        self.identity.x25519_secret(),
+                        &responder_secret,
                         &otpk_secret,
                         &eph_pub,
                         &initiator_x25519,
                         &pq_ss,
                     ),
                     None => x3dh::responder_derive_with_otpk(
-                        self.identity.x25519_secret(),
+                        &responder_secret,
                         &otpk_secret,
                         &eph_pub,
                         &initiator_x25519,
@@ -2806,32 +3103,32 @@ impl P2PNode {
                 }
             }
             (None, Some(pq_ss)) => x3dh::responder_derive_hybrid(
-                self.identity.x25519_secret(),
+                &responder_secret,
                 &eph_pub,
                 &initiator_x25519,
                 &pq_ss,
             ),
-            (None, None) => x3dh::responder_derive(
-                self.identity.x25519_secret(),
-                &eph_pub,
-                &initiator_x25519,
-            ),
+            (None, None) => x3dh::responder_derive(&responder_secret, &eph_pub, &initiator_x25519),
         };
 
         // Clone our signed prekey secret for the ratchet's keepsake
         // (the original stays inside Identity).
-        let my_spk_clone =
-            x25519_dalek::StaticSecret::from(self.identity.x25519_secret().to_bytes());
-        let session = RatchetState::new_responder(sk, my_spk_clone);
+        let my_spk_clone = x25519_dalek::StaticSecret::from(responder_secret.to_bytes());
+        let suite = if payload.ml_kem_ct.is_some() {
+            Suite::HybridX25519MlKem768
+        } else {
+            Suite::ClassicalX25519
+        };
+        let session = RatchetState::new_responder(sk, my_spk_clone).with_establishment_suite(suite);
 
         // The single point where `self.sessions` is perturbed. `insert`
         // returns whatever occupied the slot — for `keep = false` that is the
         // tie-break winner's real session, which we restore immediately after
         // the one decrypt call on EVERY exit path (success or failure).
         let saved_session = self.sessions.insert(peer, session);
-        let decrypted_ok = self.decrypt_first_message(swarm, peer, payload, keep);
+        let decrypted_ok = self.decrypt_first_message(swarm, peer, payload, keep, expires_at);
 
-        if !keep {
+        if !keep || !decrypted_ok.is_durable() {
             // Throwaway responder session: the message was displayed (or not);
             // either way, put the winner's real session back exactly as it was
             // and drop the throwaway. The on-disk blob was never written
@@ -2844,37 +3141,14 @@ impl P2PNode {
                     self.sessions.remove(&peer);
                 }
             }
-            if !decrypted_ok {
-                return false;
+            if !decrypted_ok.is_durable() {
+                return DirectMessageResponse::rejected();
             }
-        } else if !decrypted_ok {
-            // Audit F9: never leave a half-open session on a failed first
-            // decrypt. (keep=true is only reached with an empty slot, so
-            // `saved_session` is None; removing is correct.)
-            self.sessions.remove(&peer);
-            return false;
         }
 
-        // Success path: the OTPK has now done its one job. Mark it
-        // consumed — the audit-F3 replay gate, since `load_otpk_private`
-        // refuses a spent OTPK, so a replay of this first message can't
-        // re-bootstrap and overwrite chain progress — then GC the row.
-        // The mark is the security-relevant step; the delete is pure
-        // hygiene, hence a delete failure is only a warning.
-        //
-        // The failure path above intentionally leaves the OTPK
-        // served-but-not-consumed: a deterministic re-attempt of the
-        // same bad first message simply fails again, and the wasted
-        // OTPK is what the pool size budgets for.
-        if let (Some(id), Some(store)) = (payload.otpk_id, self.message_store.as_ref()) {
-            if let Err(e) = store.mark_otpk_consumed(id) {
-                warn!("Failed to mark OTPK id={} consumed: {}", id, e);
-            }
-            if let Err(e) = store.delete_otpk(id) {
-                warn!("Failed to delete consumed OTPK id={}: {}", id, e);
-            }
-        }
-        true
+        // All payload kinds consume OTPKs in the atomic receive commit.
+
+        decrypted_ok
     }
 
     /// Non-mutating probe: does our existing session for `peer` decrypt
@@ -2882,11 +3156,18 @@ impl P2PNode {
     /// state is untouched whether the probe succeeds or fails. Used to tell a
     /// genuine duplicate/retransmit of a first message (which our session DOES
     /// own) apart from a simultaneous-init collision (which it does not).
-    fn session_decrypts_clone(&self, peer: &PeerId, payload: &EncryptedPayload) -> bool {
+    fn session_decrypts_clone(
+        &self,
+        peer: &PeerId,
+        payload: &EncryptedPayload,
+        expires_at: i64,
+    ) -> bool {
         let Some(session) = self.sessions.get(peer) else {
             return false;
         };
-        let ad = Self::ratchet_ad(peer, &self.identity.peer_id());
+        let Ok(ad) = self.received_session_ad(*peer, payload, expires_at) else {
+            return false;
+        };
         let ratchet_msg = crate::crypto::ratchet::RatchetMessage {
             header: crate::crypto::ratchet::Header {
                 dh: payload.dh,
@@ -2922,7 +3203,7 @@ impl P2PNode {
     ///     on a THROWAWAY responder session so it isn't lost, then discard
     ///     the throwaway (the peer adopts our session when our own first
     ///     message reaches them);
-    ///   - we lose → drop our session (memory + disk) and adopt theirs.
+    ///   - we lose → replace our session only after their message commits.
     ///
     /// Any OTHER state — a confirmed session (either role) receiving a
     /// failing bootstrap — is deliberately DROPPED, not adopted. Adopting on
@@ -2937,9 +3218,10 @@ impl P2PNode {
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
         payload: &EncryptedPayload,
-    ) -> bool {
+        expires_at: i64,
+    ) -> DirectMessageResponse {
         let Some(eph_bytes) = payload.x3dh_eph else {
-            return false; // caller only routes here with x3dh_eph present
+            return DirectMessageResponse::rejected(); // caller only routes here with x3dh_eph present
         };
 
         let unconfirmed_initiator = self
@@ -2947,6 +3229,15 @@ impl P2PNode {
             .get(&peer)
             .map(|s| s.is_initiator() && !s.has_received())
             .unwrap_or(false);
+
+        if self
+            .message_store
+            .as_ref()
+            .and_then(|s| s.session_anchor(&peer.to_bytes()).ok().flatten())
+            .is_some_and(|a| a.repair_tag.is_some())
+        {
+            return DirectMessageResponse::rejected();
+        }
 
         if !unconfirmed_initiator {
             // Confirmed/established session got a bootstrap it can't decrypt:
@@ -2957,7 +3248,7 @@ impl P2PNode {
                  session (no reset-on-replay)",
                 peer
             );
-            return false;
+            return DirectMessageResponse::rejected();
         }
 
         if self.wins_initiator_tiebreak(&peer) {
@@ -2967,105 +3258,188 @@ impl P2PNode {
                 peer
             );
             // Read their first message WITHOUT abandoning our winning session.
-            if let Some(initiator_x25519) = self.cached_prekey(&peer) {
+            if let Some(initiator_x25519) = payload
+                .x3dh_identity
+                .as_ref()
+                .map(|r| X25519Pub::from(r.locator.public))
+            {
                 return self.bootstrap_responder_inner(
-                    swarm, peer, eph_bytes, initiator_x25519, payload, /* keep = */ false,
+                    swarm,
+                    peer,
+                    eph_bytes,
+                    initiator_x25519,
+                    payload,
+                    /* keep = */ false,
+                    expires_at,
                 );
             }
             // Prekey not cached: we can't derive the throwaway session yet.
             // Queue and fetch; process_pending retries once it arrives. Our
             // winning session stays in place regardless.
-            self.pending_recvs.entry(peer).or_default().push(payload.clone());
-            if self.inflight_prekey_fetches.insert(peer) {
-                info!("Fetching prekey from {} to read colliding first message", peer);
-                swarm.behaviour_mut().prekey.send_request(&peer, PrekeyRequest);
+            if !self.queue_pending_recv(peer, payload.clone(), expires_at) {
+                return DirectMessageResponse::rejected();
             }
-            return false;
+            if self.inflight_prekey_fetches.insert(peer) {
+                info!(
+                    "Fetching prekey from {} to read colliding first message",
+                    peer
+                );
+                swarm
+                    .behaviour_mut()
+                    .prekey
+                    .send_request(&peer, PrekeyRequest);
+            }
+            return DirectMessageResponse::rejected();
         }
 
-        // We lose the tie-break: drop our session (memory AND disk, so a
-        // later restore/process_pending can't resurrect it) and adopt the
-        // peer's via responder bootstrap.
+        // Keep the losing session until the authenticated replacement commits.
+        // A failed decrypt/write must not destroy our only recoverable state.
         info!(
             "Simultaneous X3DH init with {}: peer wins the tie-break — adopting \
              their session",
             peer
         );
-        self.sessions.remove(&peer);
-        if let Some(store) = self.message_store.as_ref() {
-            if let Err(e) = store.delete_session(&peer.to_bytes()) {
-                warn!("Failed to delete abandoned session for {}: {}", peer, e);
-            }
-        }
 
-        if let Some(initiator_x25519) = self.cached_prekey(&peer) {
+        if let Some(initiator_x25519) = payload
+            .x3dh_identity
+            .as_ref()
+            .map(|r| X25519Pub::from(r.locator.public))
+        {
             self.bootstrap_responder_and_decrypt(
-                swarm, peer, eph_bytes, initiator_x25519, payload,
+                swarm,
+                peer,
+                eph_bytes,
+                initiator_x25519,
+                payload,
+                expires_at,
             )
         } else {
-            self.pending_recvs.entry(peer).or_default().push(payload.clone());
+            if !self.queue_pending_recv(peer, payload.clone(), expires_at) {
+                return DirectMessageResponse::rejected();
+            }
             if self.inflight_prekey_fetches.insert(peer) {
                 info!(
                     "Fetching prekey from {} to complete responder X3DH (session adopt)",
                     peer
                 );
-                swarm.behaviour_mut().prekey.send_request(&peer, PrekeyRequest);
+                swarm
+                    .behaviour_mut()
+                    .prekey
+                    .send_request(&peer, PrekeyRequest);
             }
-            false
+            DirectMessageResponse::rejected()
         }
     }
 
-    /// Variant of `decrypt_and_store` that returns a bool — used by the
-    /// responder bootstrap path which needs to know whether the first
-    /// message decrypted (to decide whether to clean up the OTPK row).
+    /// First-message receive consumes OTPK in the same application/defer commit.
     fn decrypt_first_message(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
         payload: &EncryptedPayload,
         keep: bool,
-    ) -> bool {
-        let ad = Self::ratchet_ad(&peer, &self.identity.peer_id());
-        let ratchet_msg = crate::crypto::ratchet::RatchetMessage {
-            header: crate::crypto::ratchet::Header {
-                dh: payload.dh,
-                pn: payload.pn,
-                n: payload.n,
-            },
-            ciphertext: payload.ct.clone(),
-        };
-        let plaintext = match self
-            .sessions
-            .get_mut(&peer)
-            .and_then(|s| s.decrypt(&ratchet_msg, &ad).ok())
-        {
-            Some(pt) => pt,
-            None => {
-                warn!("First-message decrypt failed from {}", peer);
-                return false;
-            }
-        };
-
-        // keep=false is the throwaway tie-break-winner path: display the
-        // message but never persist the throwaway session (persisting would
-        // overwrite the winner's real on-disk session with this discard).
-        if keep {
-            self.persist_session(&peer);
-        }
-        self.dispatch_decrypted_content(swarm, peer, payload.kind, &plaintext);
-        true
+        expires_at: i64,
+    ) -> DirectMessageResponse {
+        self.decrypt_received_content(
+            swarm,
+            peer,
+            payload,
+            keep,
+            payload.otpk_id,
+            expires_at,
+            None,
+        )
     }
 
-    /// Returns `true` iff the message was successfully ratchet-
-    /// decrypted and stored. Phase 5 mailbox ACK path uses this signal.
     fn decrypt_and_store(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
         payload: &EncryptedPayload,
-    ) -> bool {
-        let ad = Self::ratchet_ad(&peer, &self.identity.peer_id());
+        expires_at: i64,
+    ) -> DirectMessageResponse {
+        self.decrypt_received_content(swarm, peer, payload, true, None, expires_at, None)
+    }
 
+    fn has_committed_dm(&self, peer: PeerId, payload: &EncryptedPayload) -> Result<bool> {
+        if payload.kind > 2 {
+            return Ok(false);
+        }
+        let store = self
+            .message_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing store"))?;
+        store.has_dm_receipt(
+            &peer.to_bytes(),
+            &self.identity.peer_id().to_bytes(),
+            &payload.to_bytes()?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decrypt_received_content(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        peer: PeerId,
+        payload: &EncryptedPayload,
+        keep: bool,
+        otpk_id: Option<i64>,
+        expires_at: i64,
+        mut branch: Option<crate::crypto::ratchet::ReceiveOnlyChain>,
+    ) -> DirectMessageResponse {
+        if expires_at <= unix_seconds_now() || payload.kind > 2 {
+            return DirectMessageResponse::rejected();
+        }
+        match self.has_committed_dm(peer, payload) {
+            Ok(true) => return DirectMessageResponse::Applied,
+            Err(e) => {
+                warn!("Cannot read DM receipt: {}", e);
+                return DirectMessageResponse::rejected();
+            }
+            Ok(false) => {}
+        }
+        let mut candidate = if branch.is_none() {
+            self.sessions.get(&peer).cloned()
+        } else {
+            None
+        };
+        if candidate.is_none() && branch.is_none() {
+            return DirectMessageResponse::rejected();
+        }
+        let suite = branch
+            .as_ref()
+            .map(|s| s.establishment_suite())
+            .or_else(|| candidate.as_ref().map(|s| s.establishment_suite()))
+            .unwrap_or_default();
+        if self.check_session_suite(peer, suite).is_err() {
+            if branch.is_none() {
+                let _ = self.begin_policy_upgrade_if_required(peer);
+                self.maintain_session_repairs(swarm);
+            }
+            return DirectMessageResponse::Rejected {
+                reason: crate::network::RejectionReason::PqSessionUpgradeRequired,
+            };
+        }
+        let ad = if branch.is_some() {
+            let legacy = Self::ratchet_ad(&peer, &self.peer_id());
+            let base = match payload.repair_tag {
+                Some(tag) => crate::crypto::session_repair::associated_data(&legacy, &tag),
+                None => legacy,
+            };
+            if payload.ad_ver == 2 {
+                match payload.associated_data_v2(&base, expires_at) {
+                    Ok(ad) => ad,
+                    Err(_) => return DirectMessageResponse::rejected(),
+                }
+            } else {
+                base
+            }
+        } else {
+            match self.received_session_ad(peer, payload, expires_at) {
+                Ok(ad) => ad,
+                Err(_) => return DirectMessageResponse::rejected(),
+            }
+        };
         let ratchet_msg = crate::crypto::ratchet::RatchetMessage {
             header: crate::crypto::ratchet::Header {
                 dh: payload.dh,
@@ -3074,27 +3448,116 @@ impl P2PNode {
             },
             ciphertext: payload.ct.clone(),
         };
-
-        let plaintext = {
-            let session = match self.sessions.get_mut(&peer) {
-                Some(s) => s,
-                None => {
-                    error!("decrypt_and_store: no session for {}", peer);
-                    return false;
+        let plaintext = match if let Some(branch) = branch.as_mut() {
+            branch.decrypt(&ratchet_msg, &ad)
+        } else {
+            candidate
+                .as_mut()
+                .expect("candidate checked")
+                .decrypt(&ratchet_msg, &ad)
+        } {
+            Ok(pt) => pt,
+            Err(e) => {
+                warn!("Ratchet decrypt failed from {}: {}", peer, e);
+                if payload.x3dh_eph.is_some() && payload.ml_kem_ct.is_some() {
+                    return DirectMessageResponse::Rejected {
+                        reason: crate::network::RejectionReason::PqInvalidCiphertext,
+                    };
                 }
-            };
-            match session.decrypt(&ratchet_msg, &ad) {
-                Ok(pt) => pt,
-                Err(e) => {
-                    warn!("Ratchet decrypt failed from {}: {}", peer, e);
-                    return false;
-                }
+                return DirectMessageResponse::rejected();
             }
         };
-
-        self.persist_session(&peer);
-        self.dispatch_decrypted_content(swarm, peer, payload.kind, &plaintext);
-        true
+        // A successfully authenticated colliding hello yields receiving keys
+        // only. The active winner is restored by bootstrap_responder_inner.
+        if !keep && branch.is_none() {
+            branch = match crate::crypto::ratchet::ReceiveOnlyChain::from_authenticated_bootstrap(
+                candidate.as_ref().expect("bootstrap candidate"),
+                &ratchet_msg.header,
+            ) {
+                Ok(branch) => Some(branch),
+                Err(_) => return DirectMessageResponse::rejected(),
+            };
+        }
+        let mut group_event = None;
+        let mut deferred = false;
+        let result = (|| -> Result<bool> {
+            let store = self
+                .message_store
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing store"))?;
+            let state = if let Some(branch) = &branch {
+                branch.to_json()?
+            } else {
+                candidate
+                    .as_ref()
+                    .expect("active candidate")
+                    .to_json()?
+                    .into_bytes()
+            };
+            let state = Some(if branch.is_some() {
+                crate::storage::ReceiveState::Branch(&state)
+            } else {
+                crate::storage::ReceiveState::Active(&state)
+            });
+            if payload.kind == 0 {
+                store.commit_received_dm_state(
+                    &peer.to_bytes(),
+                    &self.identity.peer_id().to_bytes(),
+                    &payload.to_bytes()?,
+                    &plaintext,
+                    state,
+                    otpk_id,
+                    expires_at,
+                )
+            } else {
+                let outcome = store.commit_received_group(
+                    crate::storage::GroupReceived {
+                        sender: &peer.to_bytes(),
+                        recipient: &self.peer_id().to_bytes(),
+                        payload: &payload.to_bytes()?,
+                        content: &plaintext,
+                        kind: payload.kind,
+                        state,
+                        otpk_id,
+                        expires_at,
+                    },
+                    self.identity.keypair(),
+                )?;
+                group_event = outcome.message_group;
+                deferred = outcome.deferred;
+                Ok(outcome.inserted)
+            }
+        })();
+        match result {
+            Ok(false) => DirectMessageResponse::Applied, // Receipt replay; never install a stale candidate.
+            Ok(true) => {
+                if keep {
+                    self.sessions
+                        .insert(peer, candidate.expect("active candidate"));
+                }
+                if payload.kind == 0 {
+                    self.dispatch_decrypted_content(swarm, peer, payload.kind, &plaintext);
+                } else {
+                    if let Some(group) = group_event {
+                        self.emit_gui(GuiEvent::GroupMessageReceived {
+                            group_id: hex::encode(group),
+                            sender: peer.to_base58(),
+                        });
+                    }
+                    self.maintain_group_recovery(swarm);
+                    self.kick_group_deliveries(swarm);
+                }
+                if deferred {
+                    DirectMessageResponse::Deferred { retry_after: 5 }
+                } else {
+                    DirectMessageResponse::Applied
+                }
+            }
+            Err(e) => {
+                warn!("Receive commit failed for {}: {}", peer, e);
+                DirectMessageResponse::rejected()
+            }
+        }
     }
 
     /// Route a successfully ratchet-decrypted plaintext to its
@@ -3102,12 +3565,10 @@ impl P2PNode {
     /// previously lived in two near-identical tail blocks across
     /// `decrypt_first_message` and `decrypt_and_store`.
     ///
-    /// kind=0: text DM — auto-add contact, persist plaintext, print,
-    ///         emit DmReceived to the GUI.
+    /// kind=0: already-committed DM — print and notify the GUI.
     /// kind=1: GroupControl — parse JSON, verify signatures, install
     ///         membership / sender-key state.
-    /// kind=2: GroupMessageEnvelope — wired in commit 4 of the group
-    ///         track; debug-log for now.
+    /// kind=2: GroupMessageEnvelope — dispatch to the group handler.
     /// other:  warn and drop.
     fn dispatch_decrypted_content(
         &mut self,
@@ -3118,19 +3579,6 @@ impl P2PNode {
     ) {
         match kind {
             0 => {
-                if let Some(ref store) = self.message_store {
-                    if let Err(e) = store.add_contact(&peer.to_bytes(), &peer.to_bytes(), None) {
-                        warn!("Failed to persist contact: {}", e);
-                    }
-                    if let Err(e) = store.store_message(
-                        &peer.to_bytes(),
-                        &self.identity.peer_id().to_bytes(),
-                        plaintext,
-                        7 * 24 * 3600,
-                    ) {
-                        warn!("Failed to store plaintext copy: {}", e);
-                    }
-                }
                 let text = String::from_utf8_lossy(plaintext);
                 // Plaintext stays at debug; the println! below is the
                 // user-facing terminal output (INVARIANTS §19).
@@ -3168,6 +3616,11 @@ impl P2PNode {
     ) {
         use crate::protocol::GroupControl;
         match &ctrl {
+            GroupControl::MembershipSnapshot { .. } | GroupControl::RecoveryResponse { .. } => {
+                // Only the P03 transactional receive pipeline may install a
+                // snapshot together with its DR state, receipt and key jobs.
+                warn!("Membership snapshot requires atomic receive processing");
+            }
             GroupControl::CreateGroup {
                 group_id,
                 name,
@@ -3195,34 +3648,21 @@ impl P2PNode {
                     );
                     return;
                 }
-                let Some(ref store) = self.message_store else { return };
-                // F20 (WP-G): founder authority is write-once. If we already hold
-                // this group under a DIFFERENT founder, this is a takeover attempt
-                // (or malicious re-create) — reject loudly, touch nothing.
-                // (`group_upsert` is also a silent SQL backstop for this.)
-                match store.group_get(group_id) {
-                    Ok(Some(existing)) if existing.founder_pid != *founder_pid => {
-                        warn!(
-                            "CreateGroup for existing group {} with a DIFFERENT founder — \
-                             rejecting founder-takeover attempt from {}",
-                            hex::encode(group_id),
-                            sender
+                let Some(ref store) = self.message_store else {
+                    return;
+                };
+                match store.group_create_atomic(group_id, name, founder_pid, members, *epoch) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        debug!(
+                            "Ignoring repeated CreateGroup for {}",
+                            hex::encode(group_id)
                         );
                         return;
                     }
                     Err(e) => {
-                        warn!("group_get failed: {}", e);
+                        warn!("CreateGroup commit failed: {}", e);
                         return;
-                    }
-                    _ => {}
-                }
-                if let Err(e) = store.group_upsert(group_id, name, founder_pid, *epoch) {
-                    warn!("group_upsert failed: {}", e);
-                    return;
-                }
-                for m in members {
-                    if let Err(e) = store.group_member_add(group_id, m) {
-                        warn!("group_member_add failed: {}", e);
                     }
                 }
                 info!(
@@ -3239,71 +3679,35 @@ impl P2PNode {
                 epoch,
                 founder_sig: _,
             } => {
-                // Phase A: pre-flight + apply, all under an immutable
-                // self-borrow. We collect what we need to react in
-                // Phase B (rotation + onboarding) into owned locals so
-                // the store borrow ends before the mutable calls.
-                let group_id_local: crate::protocol::GroupId = *group_id;
-                let new_epoch: u64 = *epoch;
-                let added_local: Vec<Vec<u8>> = added.clone();
+                let group_id_local = *group_id;
+                let added_local = added.clone();
                 let removed_nonempty = !removed.is_empty();
-                {
-                    let Some(ref store) = self.message_store else { return };
-                    let row = match store.group_get(group_id) {
-                        Ok(Some(r)) => r,
-                        Ok(None) => {
-                            debug!(
-                                "MembershipUpdate for unknown group {} — ignoring",
-                                hex::encode(group_id)
-                            );
-                            return;
-                        }
-                        Err(e) => {
-                            warn!("group_get failed: {}", e);
-                            return;
-                        }
-                    };
-                    if *epoch <= row.epoch {
-                        warn!(
-                            "MembershipUpdate epoch {} <= stored {} for group {} — rejecting stale update",
-                            epoch,
-                            row.epoch,
-                            hex::encode(group_id)
-                        );
+                let Some(store) = self.message_store.as_ref() else {
+                    return;
+                };
+                match store.group_apply_membership_update_atomic(
+                    &ctrl,
+                    &self.identity.peer_id().to_bytes(),
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        warn!("MembershipUpdate from {} not committed: {}", sender, e);
                         return;
                     }
-                    if let Err(e) = ctrl.verify_membership_update(&row.founder_pid) {
-                        warn!("MembershipUpdate from {} failed signature: {}", sender, e);
-                        return;
-                    }
-                    for m in added {
-                        let _ = store.group_member_add(group_id, m);
-                    }
-                    for m in removed {
-                        let _ = store.group_member_remove(group_id, m);
-                        let _ = store.their_sender_key_delete(group_id, m);
-                    }
-                    if let Err(e) = store.group_bump_epoch(group_id, *epoch) {
-                        warn!("group_bump_epoch failed: {}", e);
-                    }
-                    info!(
-                        "Applied MembershipUpdate to group {} (epoch -> {}, +{} -{})",
-                        hex::encode(group_id),
-                        epoch,
-                        added.len(),
-                        removed.len()
-                    );
                 }
+                info!(
+                    "Applied MembershipUpdate to group {} (epoch -> {}, +{} -{})",
+                    hex::encode(group_id),
+                    epoch,
+                    added.len(),
+                    removed.len()
+                );
 
-                // Phase B: forward-secrecy rotation on remove + onboarding
-                // distribution on add. Both need &mut self for the
-                // swarm-touching deliver_kind_to_member call.
+                // Keys were rotated in the commit. Distribute the persisted
+                // bundle after it succeeds, and onboard added peers.
                 if removed_nonempty {
-                    self.rotate_my_sender_chain_and_broadcast(
-                        swarm,
-                        &group_id_local,
-                        new_epoch,
-                    );
+                    self.broadcast_my_sender_bundle(swarm, &group_id_local);
                 }
                 for added_pid_bytes in &added_local {
                     let Ok(added_pid) = PeerId::from_bytes(added_pid_bytes) else {
@@ -3312,7 +3716,9 @@ impl P2PNode {
                     self.send_my_bundle_to(swarm, &group_id_local, added_pid);
                 }
             }
-            GroupControl::SenderKeyDistribution { group_id, bundle, .. } => {
+            GroupControl::SenderKeyDistribution {
+                group_id, bundle, ..
+            } => {
                 let sender_bytes = sender.to_bytes();
                 // F19/WP-G: verify the inner SKD signature against the DR-verified
                 // sender BEFORE trusting (epoch, gen, verify_pub, chain_key). This
@@ -3327,7 +3733,9 @@ impl P2PNode {
                         return;
                     }
                 };
-                let Some(ref store) = self.message_store else { return };
+                let Some(ref store) = self.message_store else {
+                    return;
+                };
                 let members = match store.group_members(group_id) {
                     Ok(m) => m,
                     Err(e) => {
@@ -3335,7 +3743,9 @@ impl P2PNode {
                         return;
                     }
                 };
-                if !members.iter().any(|m| m == &sender_bytes) {
+                if !members.contains(&self.identity.peer_id().to_bytes())
+                    || !members.iter().any(|m| m == &sender_bytes)
+                {
                     warn!(
                         "SenderKeyDistribution from {} who isn't a member of group {} — ignoring",
                         sender,
@@ -3427,53 +3837,24 @@ impl P2PNode {
                     warn!("Leave from {} failed signature: {}", sender, e);
                     return;
                 }
-                let leave_epoch = *epoch;
-                // F23 (WP-G): reject a REPLAYED Leave. leaver_sig binds the epoch,
-                // so a captured Leave can't be re-applied to evict a member who has
-                // since been re-added at a higher epoch.
-                {
-                    let Some(ref store) = self.message_store else { return };
-                    if let Ok(Some(last)) = store.group_leave_epoch_get(group_id, leaver_pid) {
-                        if leave_epoch <= last {
-                            warn!(
-                                "Leave from {} for {} is a replay (epoch {} <= applied {}) — ignoring",
-                                sender,
-                                hex::encode(leaver_pid),
-                                leave_epoch,
-                                last
-                            );
-                            return;
-                        }
+                let Some(store) = self.message_store.as_ref() else {
+                    return;
+                };
+                match store.group_apply_leave_atomic(&ctrl, &self.identity.peer_id().to_bytes()) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        warn!("Leave from {} not committed: {}", sender, e);
+                        return;
                     }
                 }
-                let group_id_local: crate::protocol::GroupId = *group_id;
-                let rotation_epoch = {
-                    let Some(ref store) = self.message_store else { return };
-                    let _ = store.group_member_remove(group_id, leaver_pid);
-                    let _ = store.their_sender_key_delete(group_id, leaver_pid);
-                    let _ = store.group_leave_epoch_record(group_id, leaver_pid, leave_epoch);
-                    info!(
-                        "Removed member {} from group {} (Leave, epoch {})",
-                        hex::encode(leaver_pid),
-                        hex::encode(group_id),
-                        leave_epoch
-                    );
-                    store
-                        .group_get(group_id)
-                        .ok()
-                        .flatten()
-                        .map(|r| r.epoch)
-                        .unwrap_or(0)
-                };
-                // Forward-secrecy: rotate my chain so the leaver's
-                // cached copy of my chain key can't decrypt anything
-                // we send post-Leave. Reuses the existing epoch (no
-                // bump — Leave isn't a founder-issued state change).
-                self.rotate_my_sender_chain_and_broadcast(
-                    swarm,
-                    &group_id_local,
-                    rotation_epoch,
+                info!(
+                    "Removed member {} from group {} (Leave, epoch {})",
+                    hex::encode(leaver_pid),
+                    hex::encode(group_id),
+                    epoch
                 );
+                self.broadcast_my_sender_bundle(swarm, group_id);
             }
         }
     }
@@ -3498,173 +3879,7 @@ impl P2PNode {
         group_id: crate::protocol::GroupId,
         plaintext: &str,
     ) {
-        // Read-only borrows of the store happen in short scopes so the
-        // subsequent `&mut self` calls (ratchet encrypt, send_request)
-        // don't conflict with them.
-        let group_row = {
-            let Some(store) = self.message_store.as_ref() else {
-                error!("group_send: no message store");
-                return;
-            };
-            match store.group_get(&group_id) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    warn!("group_send: unknown group {}", hex::encode(group_id));
-                    return;
-                }
-                Err(e) => {
-                    warn!("group_send: group_get failed: {}", e);
-                    return;
-                }
-            }
-        };
-        let members = {
-            let Some(store) = self.message_store.as_ref() else { return };
-            match store.group_members(&group_id) {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!("group_send: group_members failed: {}", e);
-                    return;
-                }
-            }
-        };
-
-        // Load or create my SenderChain for this group.
-        let (mut my_chain, fresh) = {
-            let Some(store) = self.message_store.as_ref() else { return };
-            match store.my_sender_key_load(&group_id) {
-                Ok(Some(blob)) => match crate::crypto::megolm::SenderChain::from_json(&blob) {
-                    Ok(c) => (c, false),
-                    Err(e) => {
-                        warn!("group_send: SenderChain deser failed: {}", e);
-                        return;
-                    }
-                },
-                Ok(None) => (crate::crypto::megolm::SenderChain::new(), true),
-                Err(e) => {
-                    warn!("group_send: my_sender_key_load failed: {}", e);
-                    return;
-                }
-            }
-        };
-
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-
-        // First send to this group: distribute my chain bundle to every
-        // other member before the first message. Recipients without an
-        // active session at this moment are skipped — the chain still
-        // advances on our end and they'll catch up after their session
-        // bootstraps, but they'll see MessageKeyMissing for any messages
-        // we sent before they installed the bundle (chain-install
-        // forward secrecy is the design).
-        if fresh {
-            let bundle = my_chain.current_bundle();
-            let ctrl = match crate::protocol::GroupControl::new_sender_key_distribution_signed(
-                group_id,
-                bundle,
-                group_row.epoch,
-                &my_pid_bytes,
-                self.identity.keypair(),
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("group_send: sign SenderKeyDistribution failed: {}", e);
-                    return;
-                }
-            };
-            let ctrl_bytes = match ctrl.to_bytes() {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!("group_send: GroupControl serialize failed: {}", e);
-                    return;
-                }
-            };
-            for member_bytes in &members {
-                if member_bytes == &my_pid_bytes {
-                    continue;
-                }
-                let member_pid = match PeerId::from_bytes(member_bytes) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!("group_send: bad member PID: {}", e);
-                        continue;
-                    }
-                };
-                self.deliver_kind_to_member(swarm, member_pid, 1, &ctrl_bytes);
-            }
-        }
-
-        // Megolm-encrypt the user plaintext.
-        let group_ad = crate::protocol::build_group_ad(&group_id, &my_pid_bytes);
-        let encrypted_msg = my_chain.encrypt(plaintext.as_bytes(), &group_ad);
-
-        // Persist advanced chain state + local plaintext copy.
-        if let Some(store) = self.message_store.as_ref() {
-            // F16 (WP-R): persist the advanced sender chain BEFORE fan-out. On
-            // failure abort the send — a reload would reuse (message_key, nonce=0).
-            match my_chain.to_json() {
-                Ok(blob) => {
-                    if let Err(e) = store.my_sender_key_save(&group_id, &blob) {
-                        warn!("group_send: my_sender_key_save failed, aborting send: {}", e);
-                        return;
-                    }
-                }
-                Err(e) => {
-                    warn!("group_send: chain serialize failed, aborting send: {}", e);
-                    return;
-                }
-            }
-            let _ = store.group_message_store(
-                &group_id,
-                &my_pid_bytes,
-                plaintext.as_bytes(),
-                7 * 24 * 3600,
-            );
-        }
-
-        // Wrap as kind=2 envelope and fan out.
-        let envelope = crate::protocol::GroupMessageEnvelope {
-            group_id,
-            msg: encrypted_msg,
-        };
-        let envelope_bytes = match envelope.to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("group_send: envelope serialize failed: {}", e);
-                return;
-            }
-        };
-
-        let mut delivered = 0usize;
-        let mut targeted = 0usize;
-        for member_bytes in &members {
-            if member_bytes == &my_pid_bytes {
-                continue;
-            }
-            targeted += 1;
-            let member_pid = match PeerId::from_bytes(member_bytes) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!("group_send: bad member PID: {}", e);
-                    continue;
-                }
-            };
-            if self.deliver_kind_to_member(swarm, member_pid, 2, &envelope_bytes) {
-                delivered += 1;
-            }
-        }
-        info!(
-            "Group send to {}: {}/{} member(s) reached",
-            hex::encode(group_id),
-            delivered,
-            targeted
-        );
-        println!(
-            "📨 Group message sent to {}/{} member(s) of {}",
-            delivered,
-            targeted,
-            hex::encode(group_id)
-        );
+        self.durable_group_send(swarm, group_id, plaintext);
     }
 
     /// Encrypt `body` with the 1:1 DR session to `peer` and send it as
@@ -3683,36 +3898,7 @@ impl P2PNode {
         kind: u8,
         body: &[u8],
     ) -> bool {
-        // Require an established session. Group ops in v0 expect a
-        // live (or persisted-and-restored) DR session with every
-        // member; the CLI surfaces a warning to the user if any are
-        // missing, and task #6 wires the prekey-fetch onboarding for
-        // new members.
-        let have_session = self.sessions.contains_key(&peer)
-            || self.restore_session_if_persisted(&peer);
-        if !have_session {
-            warn!(
-                "deliver_kind: no session with {} (kind={}); group payload dropped",
-                peer, kind
-            );
-            return false;
-        }
-        let Some((wire_bytes, _ttl)) =
-            self.ratchet_encrypt_and_wrap_bytes(peer, body, None, kind)
-        else {
-            return false;
-        };
-        // F16 (WP-R): persist the advanced DR ratchet BEFORE this group-fanout
-        // ciphertext leaves the host; on persist failure, do NOT send.
-        if !self.persist_session(&peer) {
-            warn!("deliver_kind: session persist failed for {}, not sending", peer);
-            return false;
-        }
-        swarm
-            .behaviour_mut()
-            .request_response
-            .send_request(&peer, DirectMessageRequest(wire_bytes));
-        true
+        self.durable_group_intent(swarm, peer, kind, body)
     }
 
     /// Handle an inbound `GroupMessageEnvelope` after the outer 1:1 DR
@@ -3727,7 +3913,9 @@ impl P2PNode {
         sender: PeerId,
         env: crate::protocol::GroupMessageEnvelope,
     ) {
-        let Some(store) = self.message_store.as_ref() else { return };
+        let Some(store) = self.message_store.as_ref() else {
+            return;
+        };
         let sender_bytes = sender.to_bytes();
 
         // Membership cross-check: non-members can't send into the group.
@@ -3738,7 +3926,9 @@ impl P2PNode {
                 return;
             }
         };
-        if !members.iter().any(|m| m == &sender_bytes) {
+        if !members.contains(&self.identity.peer_id().to_bytes())
+            || !members.iter().any(|m| m == &sender_bytes)
+        {
             warn!(
                 "Group message from non-member {} in group {} — dropping",
                 sender,
@@ -3795,12 +3985,7 @@ impl P2PNode {
                 warn!("their_sender_key_save failed: {}", e);
             }
         }
-        let _ = store.group_message_store(
-            &env.group_id,
-            &sender_bytes,
-            &plaintext,
-            7 * 24 * 3600,
-        );
+        let _ = store.group_message_store(&env.group_id, &sender_bytes, &plaintext, 7 * 24 * 3600);
 
         let text = String::from_utf8_lossy(&plaintext);
         debug!(
@@ -3840,81 +4025,9 @@ impl P2PNode {
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         name: String,
-        mut members: Vec<PeerId>,
+        members: Vec<PeerId>,
     ) {
-        let my_pid = self.identity.peer_id();
-        if !members.contains(&my_pid) {
-            members.insert(0, my_pid);
-        }
-
-        // Random 32-byte group id. OsRng matches the convention used
-        // elsewhere (otpk gen, x25519 ephemeral gen). The id is
-        // unlinkable (no founder bits leaked into the bytes).
-        let mut group_id = [0u8; 32];
-        use rand::RngCore;
-        rand::rngs::OsRng.fill_bytes(&mut group_id);
-
-        let founder_pid_bytes = my_pid.to_bytes();
-        let member_bytes: Vec<Vec<u8>> =
-            members.iter().map(|p| p.to_bytes()).collect();
-
-        let ctrl = match crate::protocol::GroupControl::new_create_group(
-            group_id,
-            name.clone(),
-            founder_pid_bytes.clone(),
-            member_bytes.clone(),
-            0,
-            self.identity.keypair(),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("❌ Group create: signature failed: {}", e);
-                return;
-            }
-        };
-        let ctrl_bytes = match ctrl.to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                println!("❌ Group create: serialize failed: {}", e);
-                return;
-            }
-        };
-
-        // Install locally before broadcast so a partial fan-out
-        // doesn't leave the founder without their own row.
-        let Some(store) = self.message_store.as_ref() else {
-            println!("❌ Group create: no message store");
-            return;
-        };
-        if let Err(e) = store.group_upsert(&group_id, &name, &founder_pid_bytes, 0) {
-            println!("❌ Group create: group_upsert failed: {}", e);
-            return;
-        }
-        for m in &member_bytes {
-            let _ = store.group_member_add(&group_id, m);
-        }
-
-        let mut delivered = 0usize;
-        let mut targeted = 0usize;
-        for peer in &members {
-            if *peer == my_pid {
-                continue;
-            }
-            targeted += 1;
-            if self.deliver_kind_to_member(swarm, *peer, 1, &ctrl_bytes) {
-                delivered += 1;
-            }
-        }
-
-        println!(
-            "✅ Created group '{}' id={}",
-            name,
-            hex::encode(group_id)
-        );
-        println!(
-            "   Broadcast CreateGroup to {}/{} member(s) — your sender-key bundle is distributed on first `group send`",
-            delivered, targeted
-        );
+        self.durable_group_create(swarm, name, members);
     }
 
     /// Print all local groups with member counts.
@@ -3971,7 +4084,17 @@ impl P2PNode {
                 let founder_pid = PeerId::from_bytes(&r.founder_pid)
                     .map(|p| p.to_base58())
                     .unwrap_or_else(|_| "?".to_string());
-                let member_count = store.group_members(&r.group_id).map(|v| v.len()).unwrap_or(0);
+                let member_count = store
+                    .group_members(&r.group_id)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let history = self.query_group_messages(&r.group_id);
+                let last_incoming_id = history
+                    .iter()
+                    .filter(|m| !m.is_own)
+                    .map(|m| m.id)
+                    .max()
+                    .unwrap_or(0);
                 GroupDto {
                     group_id: hex::encode(r.group_id),
                     name: r.name,
@@ -3979,6 +4102,8 @@ impl P2PNode {
                     epoch: r.epoch,
                     member_count,
                     is_founder: r.founder_pid == my_pid_bytes,
+                    latest_message: history.into_iter().last(),
+                    last_incoming_id,
                 }
             })
             .collect()
@@ -3999,6 +4124,8 @@ impl P2PNode {
                         .map(|p| p.to_base58())
                         .unwrap_or_else(|_| "?".to_string());
                     GroupMessageDto {
+                        id: m.id,
+                        expires_at: m.timestamp.saturating_add(m.ttl),
                         sender,
                         content: String::from_utf8_lossy(&m.plaintext).into_owned(),
                         timestamp: m.timestamp,
@@ -4021,194 +4148,23 @@ impl P2PNode {
         group_id: crate::protocol::GroupId,
         new_member: PeerId,
     ) {
-        let row = {
-            let Some(store) = self.message_store.as_ref() else {
-                println!("❌ no message store");
-                return;
-            };
-            match store.group_get(&group_id) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    println!("❌ unknown group {}", hex::encode(group_id));
-                    return;
-                }
-                Err(e) => {
-                    println!("❌ group_get: {}", e);
-                    return;
-                }
-            }
-        };
-
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        if row.founder_pid != my_pid_bytes {
-            println!("❌ group add: only the founder can add members");
-            return;
+        if let Err(e) = self.durable_group_change(swarm, group_id, new_member, true) {
+            warn!("Group add was not committed: {}", e);
         }
-
-        let new_epoch = row.epoch + 1;
-        let new_member_bytes = new_member.to_bytes();
-
-        let ctrl = match crate::protocol::GroupControl::new_membership_update(
-            group_id,
-            vec![new_member_bytes.clone()],
-            vec![],
-            new_epoch,
-            self.identity.keypair(),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("❌ MembershipUpdate sign failed: {}", e);
-                return;
-            }
-        };
-        let ctrl_bytes = match ctrl.to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                println!("❌ MembershipUpdate serialize failed: {}", e);
-                return;
-            }
-        };
-
-        // Apply locally first.
-        let Some(store) = self.message_store.as_ref() else { return };
-        let _ = store.group_member_add(&group_id, &new_member_bytes);
-        let _ = store.group_bump_epoch(&group_id, new_epoch);
-
-        // Broadcast to the FULL new member set (existing + newly added).
-        let current_members = store.group_members(&group_id).unwrap_or_default();
-        let mut delivered = 0usize;
-        let mut targeted = 0usize;
-        for m_bytes in &current_members {
-            if m_bytes == &my_pid_bytes {
-                continue;
-            }
-            targeted += 1;
-            let member_pid = match PeerId::from_bytes(m_bytes) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if self.deliver_kind_to_member(swarm, member_pid, 1, &ctrl_bytes) {
-                delivered += 1;
-            }
-        }
-
-        // Onboarding: if I (the founder) already have a SenderChain
-        // for this group, send my current bundle to the new joiner
-        // straight away so they can decrypt my next message without
-        // waiting for my next `group send` to trigger fresh-chain
-        // distribution. Other current members react symmetrically on
-        // receiving the MembershipUpdate (see process_group_control).
-        self.send_my_bundle_to(swarm, &group_id, new_member);
-
-        println!(
-            "✅ Added {} to group {} (epoch {} → {}); broadcast to {}/{} member(s)",
-            new_member,
-            hex::encode(group_id),
-            row.epoch,
-            new_epoch,
-            delivered,
-            targeted,
-        );
     }
 
     /// Founder-side member remove. Mirrors `handle_group_add` but
-    /// deletes the removed member from local state and drops their
-    /// cached sender-chain. Sender-chain rotation on our own end
-    /// (to deny the removed member future plaintext) is task #6.
+    /// removes membership and receiver state and rotates our sender chain
+    /// in the same transaction, before broadcasting either control.
     fn handle_group_remove(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         group_id: crate::protocol::GroupId,
         gone: PeerId,
     ) {
-        let row = {
-            let Some(store) = self.message_store.as_ref() else {
-                println!("❌ no message store");
-                return;
-            };
-            match store.group_get(&group_id) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    println!("❌ unknown group {}", hex::encode(group_id));
-                    return;
-                }
-                Err(e) => {
-                    println!("❌ group_get: {}", e);
-                    return;
-                }
-            }
-        };
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        if row.founder_pid != my_pid_bytes {
-            println!("❌ group remove: only the founder can remove members");
-            return;
+        if let Err(e) = self.durable_group_change(swarm, group_id, gone, false) {
+            warn!("Group removal was not committed: {}", e);
         }
-
-        let new_epoch = row.epoch + 1;
-        let gone_bytes = gone.to_bytes();
-
-        let ctrl = match crate::protocol::GroupControl::new_membership_update(
-            group_id,
-            vec![],
-            vec![gone_bytes.clone()],
-            new_epoch,
-            self.identity.keypair(),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("❌ MembershipUpdate sign failed: {}", e);
-                return;
-            }
-        };
-        let ctrl_bytes = match ctrl.to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                println!("❌ MembershipUpdate serialize failed: {}", e);
-                return;
-            }
-        };
-
-        // Apply locally first.
-        let Some(store) = self.message_store.as_ref() else { return };
-        let _ = store.group_member_remove(&group_id, &gone_bytes);
-        let _ = store.their_sender_key_delete(&group_id, &gone_bytes);
-        let _ = store.group_bump_epoch(&group_id, new_epoch);
-
-        // Broadcast to remaining members only. We deliberately do
-        // NOT send the update to the removed peer — they'll learn
-        // they're out from the absence of subsequent messages.
-        let remaining = store.group_members(&group_id).unwrap_or_default();
-        let mut delivered = 0usize;
-        let mut targeted = 0usize;
-        for m_bytes in &remaining {
-            if m_bytes == &my_pid_bytes || m_bytes == &gone_bytes {
-                continue;
-            }
-            targeted += 1;
-            let member_pid = match PeerId::from_bytes(m_bytes) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if self.deliver_kind_to_member(swarm, member_pid, 1, &ctrl_bytes) {
-                delivered += 1;
-            }
-        }
-
-        // Forward-secrecy step: rotate MY sender chain so the removed
-        // peer's cached chain key is dead-on-arrival for any future
-        // message of mine. Remaining members rotate themselves in
-        // response to the MembershipUpdate (see process_group_control).
-        self.rotate_my_sender_chain_and_broadcast(swarm, &group_id, new_epoch);
-
-        println!(
-            "✅ Removed {} from group {} (epoch {} → {}); broadcast to {}/{} remaining member(s); rotated my chain",
-            gone,
-            hex::encode(group_id),
-            row.epoch,
-            new_epoch,
-            delivered,
-            targeted,
-        );
     }
 
     /// Self-issued leave. Builds a `Leave` control message signed by
@@ -4219,134 +4175,46 @@ impl P2PNode {
         swarm: &mut Swarm<Behaviour>,
         group_id: crate::protocol::GroupId,
     ) {
-        // Phase A: collect the snapshot we need under an immutable
-        // self-borrow, then drop it before any &mut self calls.
-        let (row_epoch, members) = {
-            let Some(store) = self.message_store.as_ref() else { return };
-            let row = match store.group_get(&group_id) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    println!("❌ unknown group {}", hex::encode(group_id));
-                    return;
-                }
-                Err(e) => {
-                    println!("❌ group_get: {}", e);
-                    return;
-                }
-            };
-            let members = store.group_members(&group_id).unwrap_or_default();
-            (row.epoch, members)
-        };
-
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
-        let ctrl = match crate::protocol::GroupControl::new_leave(
-            group_id,
-            my_pid_bytes.clone(),
-            row_epoch,
-            self.identity.keypair(),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("❌ Leave sign failed: {}", e);
-                return;
-            }
-        };
-        let ctrl_bytes = match ctrl.to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                println!("❌ Leave serialize failed: {}", e);
-                return;
-            }
-        };
-
-        // Phase B: mutable fan-out.
-        let mut delivered = 0usize;
-        let mut targeted = 0usize;
-        for m_bytes in &members {
-            if m_bytes == &my_pid_bytes {
-                continue;
-            }
-            targeted += 1;
-            let member_pid = match PeerId::from_bytes(m_bytes) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if self.deliver_kind_to_member(swarm, member_pid, 1, &ctrl_bytes) {
-                delivered += 1;
-            }
-        }
-
-        // Phase C: drop the group locally. Group-message history rows
-        // survive (group_forget keeps the history table for audit).
-        if let Some(store) = self.message_store.as_ref() {
-            if let Err(e) = store.group_forget(&group_id) {
-                println!("⚠ group_forget failed: {}", e);
-            }
-        }
-
-        println!(
-            "✅ Left group {}; Leave broadcast to {}/{} member(s)",
-            hex::encode(group_id),
-            delivered,
-            targeted,
-        );
+        self.durable_group_leave(swarm, group_id);
     }
 
     // ────────────────── Phase 5 membership rotation (task #6) ──────────────────
 
-    /// Rotate my SenderChain for `group_id`: drop the old chain,
-    /// generate a fresh one, overwrite the stored `my_sender_keys`
-    /// row, and broadcast the new bundle as a kind=1
-    /// `SenderKeyDistribution` to every other member. Called on
-    /// remove / leave events so the removed-or-departed peer can no
-    /// longer decrypt our future messages even if they cached the
-    /// old chain key.
-    ///
-    /// `new_epoch` is stamped onto the SenderKeyDistribution.epoch
-    /// field so recipients can spot a distribution that pre-dates a
-    /// MembershipUpdate they haven't seen yet.
-    ///
-    /// Members without an active 1:1 DR session are skipped with a
-    /// warn — same v0 limitation as the rest of group fan-out.
-    fn rotate_my_sender_chain_and_broadcast(
+    /// Distribute the sender chain already committed with a membership change.
+    /// Missing DR sessions remain a group delivery limitation (M06).
+    fn broadcast_my_sender_bundle(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         group_id: &crate::protocol::GroupId,
-        new_epoch: u64,
     ) {
-        // F21 (WP-G): rotate to a FRESH chain with a new identity (verify_pub)
-        // and an incremented gen, so recipients accept it as a genuine new chain
-        // (different verify_pub) while a replay of the old chain is rejected.
-        let prev_gen = self
-            .message_store
-            .as_ref()
-            .and_then(|s| s.my_sender_key_load(group_id).ok().flatten())
-            .and_then(|blob| crate::crypto::megolm::SenderChain::from_json(&blob).ok())
-            .map(|c| c.gen())
-            .unwrap_or(0);
-        let new_chain = crate::crypto::megolm::SenderChain::rotated(prev_gen);
-        let bundle = new_chain.current_bundle();
-        let blob = match new_chain.to_json() {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("rotate: SenderChain serialize failed: {}", e);
-                return;
-            }
-        };
-
-        // Phase A: write under a short immutable self.message_store borrow.
-        let members = {
-            let Some(store) = self.message_store.as_ref() else { return };
-            if let Err(e) = store.my_sender_key_save(group_id, &blob) {
-                warn!("rotate: my_sender_key_save failed: {}", e);
-                return;
-            }
-            store.group_members(group_id).unwrap_or_default()
-        };
-
         let my_pid_bytes = self.identity.peer_id().to_bytes();
+        let (bundle, new_epoch, members) = {
+            let Some(store) = self.message_store.as_ref() else {
+                return;
+            };
+            let Ok(Some(row)) = store.group_get(group_id) else {
+                return;
+            };
+            let Ok(members) = store.group_members(group_id) else {
+                return;
+            };
+            if !members.contains(&my_pid_bytes) {
+                return;
+            }
+            let Ok(Some(blob)) = store.my_sender_key_load(group_id) else {
+                return;
+            };
+            let Ok(chain) = crate::crypto::megolm::SenderChain::from_json(&blob) else {
+                return;
+            };
+            (chain.current_bundle(), row.epoch, members)
+        };
         let ctrl = match crate::protocol::GroupControl::new_sender_key_distribution_signed(
-            *group_id, bundle, new_epoch, &my_pid_bytes, self.identity.keypair(),
+            *group_id,
+            bundle,
+            new_epoch,
+            &my_pid_bytes,
+            self.identity.keypair(),
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -4363,7 +4231,6 @@ impl P2PNode {
         };
 
         // Phase B: mutable fan-out.
-        let my_pid_bytes = self.identity.peer_id().to_bytes();
         let mut delivered = 0usize;
         for m_bytes in &members {
             if m_bytes == &my_pid_bytes {
@@ -4378,7 +4245,7 @@ impl P2PNode {
             }
         }
         info!(
-            "Rotated sender-chain for group {} at epoch {}; redistributed bundle to {} member(s)",
+            "Redistributed committed sender-chain for group {} at epoch {} to {} member(s)",
             hex::encode(group_id),
             new_epoch,
             delivered
@@ -4398,11 +4265,21 @@ impl P2PNode {
         peer: PeerId,
     ) -> bool {
         let (bundle, epoch) = {
-            let Some(store) = self.message_store.as_ref() else { return false };
+            let Some(store) = self.message_store.as_ref() else {
+                return false;
+            };
             let row = match store.group_get(group_id) {
                 Ok(Some(r)) => r,
                 _ => return false,
             };
+            let Ok(members) = store.group_members(group_id) else {
+                return false;
+            };
+            if !members.contains(&self.identity.peer_id().to_bytes())
+                || !members.contains(&peer.to_bytes())
+            {
+                return false;
+            }
             let blob = match store.my_sender_key_load(group_id) {
                 Ok(Some(b)) => b,
                 _ => return false,
@@ -4415,7 +4292,11 @@ impl P2PNode {
         };
         let my_pid_bytes = self.identity.peer_id().to_bytes();
         let ctrl = match crate::protocol::GroupControl::new_sender_key_distribution_signed(
-            *group_id, bundle, epoch, &my_pid_bytes, self.identity.keypair(),
+            *group_id,
+            bundle,
+            epoch,
+            &my_pid_bytes,
+            self.identity.keypair(),
         ) {
             Ok(c) => c,
             Err(_) => return false,
@@ -4425,6 +4306,61 @@ impl P2PNode {
             Err(_) => return false,
         };
         self.deliver_kind_to_member(swarm, peer, 1, &bytes)
+    }
+
+    fn prune_pending_recvs(&mut self) {
+        let now = unix_seconds_now();
+        self.pending_recvs.retain(|_, entries| {
+            entries.retain(|entry| entry.expires_at > now && entry.buffered_until > now);
+            !entries.is_empty()
+        });
+    }
+
+    /// Bounded, short-lived buffering before AEAD authentication. This is not
+    /// a durable receipt: buffered input must never cause a mailbox ACK.
+    fn queue_pending_recv(
+        &mut self,
+        peer: PeerId,
+        payload: EncryptedPayload,
+        expires_at: i64,
+    ) -> bool {
+        self.prune_pending_recvs();
+        let buffered_until = expires_at.min(unix_seconds_now() + 30);
+        if expires_at <= unix_seconds_now() {
+            return false;
+        }
+        let entries = self.pending_recvs.get(&peer);
+        if entries.is_some_and(|items| items.iter().any(|entry| entry.payload == payload)) {
+            return true;
+        }
+        let size =
+            |p: &EncryptedPayload| p.ct.len() + p.ml_kem_ct.as_ref().map_or(0, Vec::len) + 128;
+        let count: usize = self.pending_recvs.values().map(Vec::len).sum();
+        let bytes: usize = self
+            .pending_recvs
+            .values()
+            .flatten()
+            .map(|entry| size(&entry.payload))
+            .sum();
+        if entries.is_some_and(|items| items.len() >= 32)
+            || count >= 128
+            || bytes.saturating_add(size(&payload)) > 2 * 1024 * 1024
+        {
+            warn!(
+                "Pre-session receive buffer full; dropping packet from {}",
+                peer
+            );
+            return false;
+        }
+        self.pending_recvs
+            .entry(peer)
+            .or_default()
+            .push(PendingReceive {
+                payload,
+                expires_at,
+                buffered_until,
+            });
+        true
     }
 
     /// Drain any queued sends / recvs that were waiting on this prekey.
@@ -4438,36 +4374,86 @@ impl P2PNode {
         // Pending recvs first — these are messages from the peer that need
         // responder bootstrap. Order matters: we must process them before
         // pending sends so a session exists if both directions are queued.
-        if let Some(payloads) = self.pending_recvs.remove(&peer) {
-            for payload in payloads {
-                if self.restore_session_if_persisted(&peer) {
+        self.prune_pending_recvs();
+        if let Some(mut payloads) = self.pending_recvs.remove(&peer) {
+            // Bootstrap before ordinary packets, even if request streams
+            // delivered them in the opposite order.
+            payloads.sort_by_key(|entry| entry.payload.x3dh_eph.is_none());
+            for entry in payloads {
+                let payload = entry.payload;
+                match self.has_committed_dm(peer, &payload) {
+                    Ok(true) => continue,
+                    Err(e) => {
+                        warn!("Cannot read buffered DM receipt: {}", e);
+                        continue;
+                    }
+                    Ok(false) => {}
+                }
+                if let Some(store) = &self.message_store {
+                    match store.buffered_response(
+                        &peer.to_bytes(),
+                        &self.peer_id().to_bytes(),
+                        &payload.to_bytes().unwrap_or_default(),
+                    ) {
+                        Ok(Some(_)) => continue,
+                        Err(_) => continue,
+                        Ok(None) => {}
+                    }
+                    match store.load_receive_branch(&peer.to_bytes()) {
+                        Ok(Some((branch, _expiry)))
+                            if branch.matches_header(&crate::crypto::ratchet::Header {
+                                dh: payload.dh,
+                                pn: payload.pn,
+                                n: payload.n,
+                            }) =>
+                        {
+                            self.decrypt_received_content(
+                                swarm,
+                                peer,
+                                &payload,
+                                false,
+                                None,
+                                entry.expires_at,
+                                Some(branch),
+                            );
+                            continue;
+                        }
+                        Err(_) => continue,
+                        _ => {}
+                    }
+                }
+                let restored = self.restore_session_if_persisted(&peer);
+                if !restored
+                    && self
+                        .repair_store_pending_or_lost(peer, false)
+                        .unwrap_or(true)
+                {
+                    let _ = self.start_session_repair(peer);
+                    self.maintain_session_repairs(swarm);
+                    continue;
+                }
+                if restored {
                     // Mirror process_incoming_dm step 5: a bootstrap message
                     // our session can't decrypt is a simultaneous-init
                     // collision / peer reset, not an ordinary in-session DM.
                     if payload.x3dh_eph.is_none()
-                        || self.session_decrypts_clone(&peer, &payload)
+                        || self.session_decrypts_clone(&peer, &payload, entry.expires_at)
                     {
-                        self.decrypt_and_store(swarm, peer, &payload);
+                        self.decrypt_and_store(swarm, peer, &payload, entry.expires_at);
                     } else {
-                        self.resolve_bootstrap_collision(swarm, peer, &payload);
+                        self.resolve_bootstrap_collision(swarm, peer, &payload, entry.expires_at);
                     }
                 } else if let Some(eph_bytes) = payload.x3dh_eph {
-                    self.bootstrap_responder_and_decrypt(swarm, peer, eph_bytes, prekey_pub, &payload);
-                } else {
-                    warn!(
-                        "Pending recv from {} has no x3dh_eph and no session; dropping",
-                        peer
+                    self.bootstrap_responder_and_decrypt(
+                        swarm,
+                        peer,
+                        eph_bytes,
+                        prekey_pub,
+                        &payload,
+                        entry.expires_at,
                     );
-                }
-            }
-        }
-
-        if let Some(plaintexts) = self.pending_sends.remove(&peer) {
-            for plaintext in plaintexts {
-                if self.restore_session_if_persisted(&peer) {
-                    self.encrypt_and_send_existing(swarm, peer, &plaintext, None);
                 } else {
-                    self.bootstrap_initiator_and_send(swarm, peer, &plaintext, prekey_pub);
+                    self.queue_pending_recv(peer, payload, entry.expires_at);
                 }
             }
         }
@@ -4494,24 +4480,41 @@ impl P2PNode {
     /// Try to retrieve a peer's prekey from the persistent cache. Does not
     /// re-verify the signature — `verify_and_store_prekey` did that before
     /// the row was inserted.
+    fn cached_verified_bundle(&self, peer: &PeerId) -> Option<PrekeyResponse> {
+        let bundle = self
+            .message_store
+            .as_ref()?
+            .load_verified_prekey_bundle(&peer.to_bytes())
+            .ok()??;
+        self.validate_prekey_bundle(*peer, &bundle).ok()?;
+        Some(bundle)
+    }
     fn cached_prekey(&self, peer: &PeerId) -> Option<X25519Pub> {
-        let store = self.message_store.as_ref()?;
-        match store.load_prekey(&peer.to_bytes()) {
-            Ok(Some((pub_bytes, _sig))) => Some(X25519Pub::from(pub_bytes)),
-            _ => None,
-        }
+        self.cached_verified_bundle(peer)
+            .map(|bundle| X25519Pub::from(bundle.x25519_public))
+    }
+
+    /// A signed hello provides a reply address for an already-established DR.
+    /// It never supplies a capability bundle for a new X3DH/PQ establishment.
+    fn reply_prekey(&self, peer: &PeerId) -> Option<crate::protocol::prekey::PrekeyLocator> {
+        self.cached_verified_bundle(peer).and_then(|b|b.prekey.map(|r|r.locator))
+            .or_else(|| self.message_store.as_ref()?.return_prekey(&peer.to_bytes(),unix_seconds_now()).ok().flatten())
     }
 
     /// Serialize the current ratchet state for a peer and write it to the
-    /// store. Called after every encrypt and decrypt.
+    /// store. Used by legacy group sends; DMs use delivery transactions.
     /// Persist the in-memory session. Returns `true` if it is safe to proceed
     /// with a send (state durable, or nothing to persist), `false` on an actual
     /// persist failure. F16 (WP-R): send-critical callers MUST NOT emit a
     /// ciphertext when this returns `false` — a reload could otherwise reuse a
-    /// (message_key, zero-nonce) pair. Receive-side callers may ignore it.
+    /// (message_key, zero-nonce) pair.
     fn persist_session(&self, peer: &PeerId) -> bool {
-        let Some(store) = self.message_store.as_ref() else { return true; };
-        let Some(session) = self.sessions.get(peer) else { return true; };
+        let Some(store) = self.message_store.as_ref() else {
+            return true;
+        };
+        let Some(session) = self.sessions.get(peer) else {
+            return true;
+        };
         match session.to_json() {
             Ok(json) => match store.save_session(&peer.to_bytes(), json.as_bytes()) {
                 Ok(()) => true,
@@ -4672,7 +4675,9 @@ impl P2PNode {
         if self.sessions.contains_key(peer) {
             return true;
         }
-        let Some(store) = self.message_store.as_ref() else { return false; };
+        let Some(store) = self.message_store.as_ref() else {
+            return false;
+        };
         match store.load_session(&peer.to_bytes()) {
             Ok(Some(blob)) => match std::str::from_utf8(&blob)
                 .ok()
@@ -4704,6 +4709,7 @@ impl P2PNode {
     /// effective (no silent re-population). `session_id` is fixed at session
     /// creation, so the derived value is exactly what the live session would
     /// have produced.
+    #[cfg(test)]
     fn persisted_session_ids(&self) -> Vec<(PeerId, [u8; 32])> {
         let Some(store) = self.message_store.as_ref() else {
             return Vec::new();
@@ -4737,6 +4743,16 @@ impl P2PNode {
                 Err(e) => warn!("load_session (poll enumerate) failed: {}", e),
             }
         }
+        match store.receive_branch_session_ids() {
+            Ok(branches) => {
+                for (peer, sid) in branches {
+                    if let Ok(peer) = PeerId::from_bytes(&peer) {
+                        out.push((peer, sid));
+                    }
+                }
+            }
+            Err(e) => warn!("Collision mailbox enumeration failed: {}", e),
+        }
         out
     }
 
@@ -4746,7 +4762,7 @@ impl P2PNode {
     /// is persisted (F16/F32) so `updated_at` is truthful; we persist once
     /// more before dropping (belt-and-suspenders), and only evict if that
     /// succeeds. `restore_session_if_persisted` reloads on the next outbound
-    /// use and `poll_mailbox_slots` enumerates from disk, so neither inbound
+    /// use; mailbox discovery uses the durable keeper index, so neither inbound
     /// nor outbound delivery is affected.
     fn evict_idle_sessions(&mut self) {
         let threshold = unix_seconds_now() - SESSION_IDLE_EVICT_SECS;
@@ -4776,7 +4792,10 @@ impl P2PNode {
             }
         }
         if evicted > 0 {
-            debug!("Session eviction: dropped {} idle in-memory session(s)", evicted);
+            debug!(
+                "Session eviction: dropped {} idle in-memory session(s)",
+                evicted
+            );
         }
     }
 }
@@ -4825,7 +4844,7 @@ fn check_and_update_otpk_gate(
 /// `wm_*` is the stored watermark for (group, sender); an EMPTY `wm_verify_pub`
 /// means "no prior chain identity" (bootstrap / accept-and-seed).
 #[derive(Debug, PartialEq, Eq)]
-enum SkdGate {
+pub(crate) enum SkdGate {
     /// Install allowed: new chain identity, strict gen advance, or bootstrap.
     Accept,
     /// Signed epoch predates the current group epoch — stale distribution.
@@ -4834,7 +4853,7 @@ enum SkdGate {
     Replay,
 }
 
-fn skd_gate_decision(
+pub(crate) fn skd_gate_decision(
     skd_epoch: u64,
     group_epoch: u64,
     skd_gen: u64,
@@ -4845,11 +4864,11 @@ fn skd_gate_decision(
     if skd_epoch < group_epoch {
         return SkdGate::StaleEpoch;
     }
-    // A genuinely new chain (different — or absent — identity) is accepted even
-    // at gen 0 / same epoch (a rotation or a state-loss rejoin). Because the SKD
-    // is signed, a new verify_pub is authentic, so this cannot reopen replay.
-    let new_chain = wm_verify_pub.is_empty() || wm_verify_pub != bundle_verify_pub;
-    if new_chain || skd_gen > wm_gen {
+    // Old signed distributions remain signed. A different identity alone
+    // cannot prove freshness: require a strict generation advance too.
+    let first_chain = wm_verify_pub.is_empty();
+    let rotation = wm_verify_pub != bundle_verify_pub && skd_gen > wm_gen;
+    if first_chain || rotation {
         SkdGate::Accept
     } else {
         SkdGate::Replay
@@ -4883,6 +4902,7 @@ fn is_pq_downgrade(prev_pq_seen: bool, resp_has_pq: bool) -> bool {
 /// missing key), a cross-drop replay (same slot, different ciphertext → a
 /// different discriminator), or a truncated value all fail closed. Pure (no
 /// `&self` / swarm) so those cases are unit-tested.
+#[cfg(test)]
 fn verify_mailbox_ack_token(
     recipient_pid: &[u8],
     sender_pid: &[u8],
@@ -4918,22 +4938,1032 @@ fn verify_mailbox_ack_token(
 }
 
 #[cfg(test)]
+mod pending_delivery_tests {
+    use super::*;
+    use crate::crypto::keyring::DekSource;
+
+    pub(super) async fn node() -> (tempfile::TempDir, P2PNode) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_profile("pending-test")
+            .with_data_dir(dir.path().into())
+            .with_port(0);
+        config.disable_mdns = true;
+        config.use_default_bootstraps = false;
+        config.bootstrap_nodes.clear();
+        config.relay_addrs.clear();
+        let profile_lock = ProfileLock::acquire(&config.data_dir).unwrap();
+        let mut node = P2PNode::new(
+            config,
+            Identity::generate(),
+            [0; 32],
+            DekSource::Ephemeral,
+            profile_lock,
+        )
+        .await
+        .unwrap();
+        node.start().await.unwrap();
+        (dir, node)
+    }
+
+    pub(super) fn cache_prekey(node: &P2PNode, identity: &Identity) {
+        let mut bundle = PrekeyResponse {
+            prekey: None,
+            x25519_public: *identity.x25519_public().as_bytes(),
+            signature: identity.x25519_signature().to_bytes(),
+            otpk: None,
+            pq_prekey: Some(crate::network::MlKemPrekey {
+                ek: identity.ml_kem_ek_bytes().to_vec(),
+                signature: identity.ml_kem_signature().to_bytes(),
+            }),
+            suites: crate::core::identity::SUITE_CLASSICAL | crate::core::identity::SUITE_PQ,
+            capability_sig: None,
+        };
+        identity.attest_prekey_bundle(&mut bundle).unwrap();
+        node.verify_and_store_prekey(identity.peer_id(), &bundle)
+            .unwrap();
+    }
+
+    pub(super) fn cache_otpk(node: &mut P2PNode, remote: &Identity, otpk: OneTimePrekey) {
+        let mut bundle = node
+            .message_store
+            .as_ref()
+            .unwrap()
+            .load_verified_prekey_bundle(&remote.peer_id().to_bytes())
+            .unwrap()
+            .unwrap();
+        bundle.otpk = Some(otpk.clone());
+        bundle.suites |= crate::core::identity::SUITE_OTPK;
+        remote.attest_prekey_bundle(&mut bundle).unwrap();
+        node.verify_and_store_prekey(remote.peer_id(), &bundle)
+            .unwrap();
+        node.cached_otpks.insert(remote.peer_id(), otpk);
+    }
+
+    pub(super) async fn established_pair(
+    ) -> (tempfile::TempDir, P2PNode, tempfile::TempDir, P2PNode) {
+        let (ad, mut a) = node().await;
+        let (bd, mut b) = node().await;
+        cache_prekey(&a, &b.identity);
+        cache_prekey(&b, &a.identity);
+        let first = a.try_encrypt_offline(b.peer_id(), "old hello").unwrap();
+        let mut bs = b.swarm.take().unwrap();
+        assert!(b
+            .process_incoming_dm(&mut bs, a.peer_id(), &first)
+            .is_applied());
+        b.swarm = Some(bs);
+        let reply = b.try_encrypt_offline(a.peer_id(), "old reply").unwrap();
+        let mut asw = a.swarm.take().unwrap();
+        assert!(a
+            .process_incoming_dm(&mut asw, b.peer_id(), &reply)
+            .is_applied());
+        a.swarm = Some(asw);
+        (ad, a, bd, b)
+    }
+
+    #[tokio::test]
+    async fn session_repair_both_roles_commit_restart_lost_ack_and_tag_binding() {
+        use crate::protocol::session_repair::RepairBody as Body;
+        for lose_lower in [false, true] {
+            let (ad, mut a, bd, mut b) = established_pair().await;
+            let (lower, upper, ld, ud) = if a.wins_initiator_tiebreak(&b.peer_id()) {
+                (&mut a, &mut b, &ad, &bd)
+            } else {
+                (&mut b, &mut a, &bd, &ad)
+            };
+            let old = lower
+                .message_store
+                .as_ref()
+                .unwrap()
+                .session_anchor(&upper.peer_id().to_bytes())
+                .unwrap()
+                .unwrap();
+            let (lost, peer) = if lose_lower {
+                (&mut *lower, upper.peer_id())
+            } else {
+                (&mut *upper, lower.peer_id())
+            };
+            lost.sessions.remove(&peer);
+            lost.message_store
+                .as_ref()
+                .unwrap()
+                .delete_session(&peer.to_bytes())
+                .unwrap();
+            lost.start_session_repair(peer).unwrap();
+            let mut frame = lost
+                .message_store
+                .as_ref()
+                .unwrap()
+                .pending_repair(&peer.to_bytes())
+                .unwrap()
+                .unwrap()
+                .outgoing
+                .clone();
+            if matches!(frame.body, Body::Probe) {
+                frame = lower
+                    .process_session_repair(upper.peer_id(), &frame)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(matches!(frame.body, Body::Offer { .. }));
+            let offer = frame.clone();
+            let challenge = upper
+                .process_session_repair(lower.peer_id(), &frame)
+                .unwrap()
+                .unwrap();
+            let commit = lower
+                .process_session_repair(upper.peer_id(), &challenge)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(commit.body, Body::Commit { .. }));
+            assert!(serde_json::to_vec(&commit).unwrap().len() <= 16 * 1024);
+            // Crash/reopen both pending records, then commit at the responder.
+            for (client, dir) in [(&mut *lower, ld), (&mut *upper, ud)] {
+                client.sessions.clear();
+                client.message_store.take();
+                client.message_store = Some(MessageStore::open(dir.path(), [0; 32]).unwrap());
+            }
+            let ack = upper
+                .process_session_repair(lower.peer_id(), &commit)
+                .unwrap()
+                .unwrap();
+            // The coordinator has not replaced the old session before signed ACK.
+            assert_eq!(
+                lower
+                    .message_store
+                    .as_ref()
+                    .unwrap()
+                    .session_anchor(&upper.peer_id().to_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .commitment,
+                old.commitment
+            );
+            let upper_state = upper
+                .message_store
+                .as_ref()
+                .unwrap()
+                .load_session(&lower.peer_id().to_bytes())
+                .unwrap()
+                .unwrap();
+            let repeated = upper
+                .process_session_repair(lower.peer_id(), &commit)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                upper
+                    .message_store
+                    .as_ref()
+                    .unwrap()
+                    .load_session(&lower.peer_id().to_bytes())
+                    .unwrap()
+                    .unwrap(),
+                upper_state
+            );
+            assert_eq!(ack.body, repeated.body);
+            assert!(lower
+                .process_session_repair(upper.peer_id(), &repeated)
+                .unwrap()
+                .is_none());
+            assert!(upper
+                .process_session_repair(lower.peer_id(), &offer)
+                .is_err());
+            let la = lower
+                .message_store
+                .as_ref()
+                .unwrap()
+                .session_anchor(&upper.peer_id().to_bytes())
+                .unwrap()
+                .unwrap();
+            let ua = upper
+                .message_store
+                .as_ref()
+                .unwrap()
+                .session_anchor(&lower.peer_id().to_bytes())
+                .unwrap()
+                .unwrap();
+            assert_eq!(la.commitment, ua.commitment);
+            assert_ne!(la.commitment, old.commitment);
+            assert_eq!(la.generation, 1);
+            assert_eq!(la.repair_tag, ua.repair_tag);
+            // Upper can speak first: the Commit authenticated DR initialization.
+            let wire = upper
+                .try_encrypt_offline(lower.peer_id(), "repaired upper first")
+                .unwrap();
+            let mut sw = lower.swarm.take().unwrap();
+            let envelope = ProtocolMessage::from_bytes(&wire).unwrap();
+            let mut stripped = EncryptedPayload::from_bytes(&envelope.payload).unwrap();
+            stripped.repair_tag = None;
+            let forged = ProtocolMessage::new_dm_expiring(
+                lower.peer_id().to_bytes(),
+                upper.peer_id().to_bytes(),
+                stripped.to_bytes().unwrap(),
+                upper.identity.keypair(),
+                None,
+                false,
+                unix_seconds_now() + 600,
+            )
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+            let before = lower
+                .message_store
+                .as_ref()
+                .unwrap()
+                .load_session(&upper.peer_id().to_bytes())
+                .unwrap()
+                .unwrap();
+            assert!(!lower
+                .process_incoming_dm(&mut sw, upper.peer_id(), &forged)
+                .is_applied());
+            assert_eq!(
+                lower
+                    .message_store
+                    .as_ref()
+                    .unwrap()
+                    .load_session(&upper.peer_id().to_bytes())
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+            assert!(lower
+                .process_incoming_dm(&mut sw, upper.peer_id(), &wire)
+                .is_applied());
+            lower.swarm = Some(sw);
+            let wire = lower
+                .try_encrypt_offline(upper.peer_id(), "repaired lower")
+                .unwrap();
+            let mut sw = upper.swarm.take().unwrap();
+            assert!(upper
+                .process_incoming_dm(&mut sw, lower.peer_id(), &wire)
+                .is_applied());
+            upper.swarm = Some(sw);
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_twenty_message_bursts_survive_restart_reordering_and_lost_ack() {
+        let (adir, mut a) = node().await;
+        let (bdir, mut b) = node().await;
+        cache_prekey(&a, &b.identity);
+        cache_prekey(&b, &a.identity);
+        let aw: Vec<_> = (0..20)
+            .map(|i| {
+                a.try_encrypt_offline(b.peer_id(), &format!("a{i}"))
+                    .unwrap()
+            })
+            .collect();
+        let bw: Vec<_> = (0..20)
+            .map(|i| {
+                b.try_encrypt_offline(a.peer_id(), &format!("b{i}"))
+                    .unwrap()
+            })
+            .collect();
+        let mut aswarm = a.swarm.take().unwrap();
+        let mut bswarm = b.swarm.take().unwrap();
+        assert!(a
+            .process_incoming_dm(&mut aswarm, b.peer_id(), &bw[0])
+            .is_applied());
+        assert!(b
+            .process_incoming_dm(&mut bswarm, a.peer_id(), &aw[0])
+            .is_applied());
+        let (winner, peer) = if a.wins_initiator_tiebreak(&b.peer_id()) {
+            (&a, b.peer_id())
+        } else {
+            (&b, a.peer_id())
+        };
+        assert!(winner
+            .message_store
+            .as_ref()
+            .unwrap()
+            .load_receive_branch(&peer.to_bytes())
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            winner
+                .persisted_session_ids()
+                .iter()
+                .filter(|(p, _)| *p == peer)
+                .count(),
+            2
+        );
+        // Reopen both stores and discard all transient session/prekey/receive state.
+        for (client, dir) in [(&mut a, &adir), (&mut b, &bdir)] {
+            client.sessions.clear();
+            client.pending_recvs.clear();
+            client.message_store.take();
+            client.message_store = Some(MessageStore::open(dir.path(), [0; 32]).unwrap());
+        }
+        for i in (1..20).rev() {
+            assert!(
+                a.process_incoming_dm(&mut aswarm, b.peer_id(), &bw[i])
+                    .is_applied(),
+                "b{i}"
+            );
+            assert!(
+                b.process_incoming_dm(&mut bswarm, a.peer_id(), &aw[i])
+                    .is_applied(),
+                "a{i}"
+            );
+        }
+        // Lost ACKs replay the immutable first and later wire, displaying once.
+        for i in [0, 1, 19] {
+            assert!(a
+                .process_incoming_dm(&mut aswarm, b.peer_id(), &bw[i])
+                .is_applied());
+            assert!(b
+                .process_incoming_dm(&mut bswarm, a.peer_id(), &aw[i])
+                .is_applied());
+        }
+        for (client, peer) in [(&a, b.peer_id()), (&b, a.peer_id())] {
+            assert_eq!(
+                client
+                    .message_store
+                    .as_ref()
+                    .unwrap()
+                    .get_conversation(&client.peer_id().to_bytes(), &peer.to_bytes(), 50)
+                    .unwrap()
+                    .len(),
+                20
+            );
+        }
+        let reply = b.try_encrypt_offline(a.peer_id(), "active reply").unwrap();
+        assert!(a
+            .process_incoming_dm(&mut aswarm, b.peer_id(), &reply)
+            .is_applied());
+        let reply = a
+            .try_encrypt_offline(b.peer_id(), "active response")
+            .unwrap();
+        assert!(b
+            .process_incoming_dm(&mut bswarm, a.peer_id(), &reply)
+            .is_applied());
+    }
+
+    #[tokio::test]
+    async fn group_control_commit_failure_and_bootstrap_replay_preserve_membership() {
+        use crate::protocol::GroupControl;
+        let (dir, mut node) = node().await;
+        let mut swarm = node.swarm.take().unwrap();
+        let founder = Identity::generate();
+        let gone = Identity::generate();
+        let me = node.identity.peer_id().to_bytes();
+        let gid = [87; 32];
+        let create = GroupControl::new_create_group(
+            gid,
+            "team".into(),
+            founder.peer_id().to_bytes(),
+            vec![
+                me.clone(),
+                founder.peer_id().to_bytes(),
+                gone.peer_id().to_bytes(),
+            ],
+            0,
+            founder.keypair(),
+        )
+        .unwrap();
+        node.process_group_control(&mut swarm, founder.peer_id(), create.clone());
+        let chain = crate::crypto::megolm::SenderChain::new().to_json().unwrap();
+        node.message_store
+            .as_ref()
+            .unwrap()
+            .my_sender_key_save(&gid, &chain)
+            .unwrap();
+        let update = GroupControl::new_membership_update(
+            gid,
+            vec![],
+            vec![gone.peer_id().to_bytes()],
+            1,
+            founder.keypair(),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("messages.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_epoch BEFORE UPDATE ON groups BEGIN SELECT RAISE(ABORT, 'injected epoch failure'); END;").unwrap();
+        node.process_group_control(&mut swarm, founder.peer_id(), update.clone());
+        let store = node.message_store.as_ref().unwrap();
+        assert_eq!(store.group_get(&gid).unwrap().unwrap().epoch, 0);
+        assert!(store
+            .group_members(&gid)
+            .unwrap()
+            .contains(&gone.peer_id().to_bytes()));
+        assert_eq!(store.my_sender_key_load(&gid).unwrap().unwrap(), chain);
+        db.execute_batch("DROP TRIGGER fail_epoch").unwrap();
+        node.process_group_control(&mut swarm, founder.peer_id(), update);
+        node.process_group_control(&mut swarm, founder.peer_id(), create);
+        let store = node.message_store.as_ref().unwrap();
+        assert_eq!(store.group_get(&gid).unwrap().unwrap().epoch, 1);
+        assert!(!store
+            .group_members(&gid)
+            .unwrap()
+            .contains(&gone.peer_id().to_bytes()));
+    }
+
+    #[tokio::test]
+    async fn removed_local_member_cannot_send_install_keys_or_receive_group_messages() {
+        use crate::crypto::megolm::{ReceiverChain, SenderChain};
+        use crate::protocol::{GroupControl, GroupMessageEnvelope};
+        let (_dir, mut node) = node().await;
+        let mut swarm = node.swarm.take().unwrap();
+        let founder = Identity::generate();
+        let me = node.identity.peer_id().to_bytes();
+        let gid = [88; 32];
+        let create = GroupControl::new_create_group(
+            gid,
+            "team".into(),
+            founder.peer_id().to_bytes(),
+            vec![me.clone(), founder.peer_id().to_bytes()],
+            0,
+            founder.keypair(),
+        )
+        .unwrap();
+        node.process_group_control(&mut swarm, founder.peer_id(), create.clone());
+        let remove = GroupControl::new_membership_update(
+            gid,
+            vec![],
+            vec![me.clone()],
+            1,
+            founder.keypair(),
+        )
+        .unwrap();
+        node.process_group_control(&mut swarm, founder.peer_id(), remove);
+        node.process_group_control(&mut swarm, founder.peer_id(), create);
+        node.group_send(&mut swarm, gid, "must not send");
+        assert!(!node.send_my_bundle_to(&mut swarm, &gid, founder.peer_id()));
+        let mut chain = SenderChain::new();
+        let bundle = chain.current_bundle();
+        let skd = GroupControl::new_sender_key_distribution_signed(
+            gid,
+            bundle.clone(),
+            1,
+            &founder.peer_id().to_bytes(),
+            founder.keypair(),
+        )
+        .unwrap();
+        node.process_group_control(&mut swarm, founder.peer_id(), skd);
+        assert!(node
+            .message_store
+            .as_ref()
+            .unwrap()
+            .their_sender_key_load(&gid, &founder.peer_id().to_bytes())
+            .unwrap()
+            .is_none());
+        // Even if an old receiver key remains on disk, local exclusion gates
+        // decryption before advancing it or writing history.
+        let receiver = ReceiverChain::from_bundle(&bundle).to_json().unwrap();
+        node.message_store
+            .as_ref()
+            .unwrap()
+            .their_sender_key_save(&gid, &founder.peer_id().to_bytes(), &receiver)
+            .unwrap();
+        let msg = chain.encrypt(
+            b"must not receive",
+            &crate::protocol::build_group_ad(&gid, &founder.peer_id().to_bytes()),
+        );
+        node.process_group_message(
+            founder.peer_id(),
+            GroupMessageEnvelope {
+                ver: 0,
+                epoch: 0,
+                generation: 0,
+                verify_pub: [0; 32],
+                group_id: gid,
+                msg,
+            },
+        );
+        let store = node.message_store.as_ref().unwrap();
+        assert!(store.group_messages_get(&gid).unwrap().is_empty());
+        assert!(store.my_sender_key_load(&gid).unwrap().is_none());
+        assert_eq!(
+            store
+                .their_sender_key_load(&gid, &founder.peer_id().to_bytes())
+                .unwrap()
+                .unwrap(),
+            receiver
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_prekey_wait_keeps_row_and_can_retry_after_failure() {
+        let (_dir, mut node) = node().await;
+        let peer = Identity::generate().peer_id();
+        let mut swarm = node.swarm.take().unwrap();
+        node.try_send_or_queue(&mut swarm, peer, "queued".into())
+            .unwrap();
+        let original = node
+            .message_store
+            .as_ref()
+            .unwrap()
+            .outbox_get_for(&peer.to_bytes())
+            .unwrap();
+        assert_eq!(original.len(), 1);
+        node.drain_outbox_for(&mut swarm, peer);
+        assert!(node.inflight_prekey_fetches.contains(&peer));
+        node.drain_outbox_for(&mut swarm, peer);
+        assert_eq!(
+            node.message_store
+                .as_ref()
+                .unwrap()
+                .outbox_get_for(&peer.to_bytes())
+                .unwrap(),
+            original
+        );
+        // Real request failure removes this marker. A retry must start another
+        // fetch while retaining the original encrypted-at-rest pending row.
+        node.inflight_prekey_fetches.remove(&peer);
+        node.drain_outbox_for(&mut swarm, peer);
+        assert!(node.inflight_prekey_fetches.contains(&peer));
+        assert_eq!(
+            node.message_store
+                .as_ref()
+                .unwrap()
+                .outbox_get_for(&peer.to_bytes())
+                .unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_session_packets_reorder_without_loss_or_duplicate_history() {
+        for cached in [false, true] {
+            for reverse in [false, true] {
+                let (_a_dir, mut alice) = node().await;
+                let (_b_dir, mut bob) = node().await;
+                cache_prekey(&alice, &bob.identity);
+                if cached {
+                    cache_prekey(&bob, &alice.identity);
+                }
+                let first = alice.try_encrypt_offline(bob.peer_id(), "first").unwrap();
+                let second = alice.try_encrypt_offline(bob.peer_id(), "second").unwrap();
+                let mut swarm = bob.swarm.take().unwrap();
+                let order = if reverse {
+                    [&second, &first]
+                } else {
+                    [&first, &second]
+                };
+                for wire in order {
+                    bob.process_incoming_dm(&mut swarm, alice.peer_id(), wire)
+                        .is_applied();
+                }
+                if !cached {
+                    cache_prekey(&bob, &alice.identity);
+                    bob.process_pending(
+                        &mut swarm,
+                        alice.peer_id(),
+                        *alice.identity.x25519_public(),
+                    );
+                }
+                // A repeated ordinary packet must neither corrupt the live
+                // session nor create a second visible history row.
+                assert!(
+                    bob.process_incoming_dm(&mut swarm, alice.peer_id(), &second)
+                        .is_applied(),
+                    "durable replay must be ACKed again"
+                );
+                let third = alice.try_encrypt_offline(bob.peer_id(), "third").unwrap();
+                assert!(bob
+                    .process_incoming_dm(&mut swarm, alice.peer_id(), &third)
+                    .is_applied());
+                let history = bob
+                    .message_store
+                    .as_ref()
+                    .unwrap()
+                    .get_conversation(&alice.peer_id().to_bytes(), &bob.peer_id().to_bytes(), 10)
+                    .unwrap();
+                assert!(
+                    history.iter().all(|m| m.ttl > 600),
+                    "RAM buffer lifetime shortened message retention"
+                );
+                let texts: Vec<_> = history
+                    .into_iter()
+                    .map(|m| String::from_utf8(m.ciphertext).unwrap())
+                    .collect();
+                assert_eq!(
+                    texts,
+                    ["first", "second", "third"],
+                    "cached={cached}, reverse={reverse}"
+                );
+                assert!(bob.pending_recvs.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_session_buffer_is_bounded_deduplicated_and_expires() {
+        let (_dir, mut node) = node().await;
+        let peer = Identity::generate().peer_id();
+        let payload = EncryptedPayload {
+            ad_ver: 1,
+            authored_at: None,
+            recipient_prekey: None,
+            x3dh_identity: None,
+            x3dh_responder: None,
+            dh: [1; 32],
+            pn: 0,
+            n: 0,
+            ct: vec![0; 16],
+            x3dh_eph: None,
+            otpk_id: None,
+            kind: 0,
+            ml_kem_ct: None,
+            repair_tag: None,
+        };
+        assert!(!node.queue_pending_recv(peer, payload.clone(), unix_seconds_now() - 1));
+        for _ in 0..40 {
+            assert!(node.queue_pending_recv(peer, payload.clone(), i64::MAX));
+        }
+        assert_eq!(node.pending_recvs[&peer].len(), 1);
+        for n in 1..32 {
+            let mut next = payload.clone();
+            next.n = n;
+            assert!(node.queue_pending_recv(peer, next, i64::MAX));
+        }
+        let mut extra = payload.clone();
+        extra.n = 32;
+        assert!(!node.queue_pending_recv(peer, extra, i64::MAX));
+        let other = Identity::generate().peer_id();
+        let mut oversized = payload.clone();
+        oversized.ct = vec![0; 2 * 1024 * 1024];
+        assert!(!node.queue_pending_recv(other, oversized, i64::MAX));
+        for entry in node.pending_recvs.get_mut(&peer).unwrap() {
+            entry.expires_at = unix_seconds_now() - 1;
+        }
+        node.prune_pending_recvs();
+        assert!(node.pending_recvs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn receive_commit_failure_preserves_live_state_otpk_and_replay_after_restart() {
+        for first_message in [true, false] {
+            let (_a_dir, mut alice) = node().await;
+            let (b_dir, mut bob) = node().await;
+            cache_prekey(&alice, &bob.identity);
+            cache_prekey(&bob, &alice.identity);
+            let otpk = bob.pop_one_otpk_bundle().unwrap();
+            let otpk_id = otpk.id;
+            cache_otpk(&mut alice, &bob.identity, otpk);
+            let first = alice.try_encrypt_offline(bob.peer_id(), "first").unwrap();
+            let mut swarm = bob.swarm.take().unwrap();
+            let wire = if first_message {
+                first
+            } else {
+                assert!(bob
+                    .process_incoming_dm(&mut swarm, alice.peer_id(), &first)
+                    .is_applied());
+                alice.try_encrypt_offline(bob.peer_id(), "next").unwrap()
+            };
+            let (events, mut receiver) = mpsc::channel(8);
+            bob.set_gui_event_sender(events);
+            let before = bob
+                .sessions
+                .get(&alice.peer_id())
+                .map(|s| s.to_json().unwrap());
+            let disk_before = bob
+                .message_store
+                .as_ref()
+                .unwrap()
+                .load_session(&alice.peer_id().to_bytes())
+                .unwrap();
+            let fault_db = rusqlite::Connection::open(b_dir.path().join("messages.db")).unwrap();
+            fault_db.execute_batch("CREATE TRIGGER fail_receive BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+            assert!(!bob
+                .process_incoming_dm(&mut swarm, alice.peer_id(), &wire)
+                .is_applied());
+            assert!(
+                bob.sessions
+                    .get(&alice.peer_id())
+                    .map(|s| s.to_json().unwrap())
+                    == before
+            );
+            assert!(
+                bob.message_store
+                    .as_ref()
+                    .unwrap()
+                    .load_session(&alice.peer_id().to_bytes())
+                    .unwrap()
+                    == disk_before
+            );
+            assert!(
+                receiver.try_recv().is_err(),
+                "uncommitted message notified GUI"
+            );
+            if first_message {
+                assert!(bob
+                    .message_store
+                    .as_ref()
+                    .unwrap()
+                    .load_otpk_private(otpk_id)
+                    .unwrap()
+                    .is_some());
+            }
+            fault_db
+                .execute_batch("DROP TRIGGER fail_receive;")
+                .unwrap();
+            drop(fault_db);
+            assert!(bob
+                .process_incoming_dm(&mut swarm, alice.peer_id(), &wire)
+                .is_applied());
+            assert!(receiver.try_recv().is_ok());
+            assert!(bob
+                .process_incoming_dm(&mut swarm, alice.peer_id(), &wire)
+                .is_applied());
+            assert!(receiver.try_recv().is_err(), "duplicate notified GUI");
+            let config = bob.config.clone();
+            let identity = bob.identity.clone();
+            drop(bob);
+            let profile_lock = ProfileLock::acquire(&config.data_dir).unwrap();
+            let mut bob = P2PNode::new(
+                config,
+                identity,
+                [0; 32],
+                DekSource::Ephemeral,
+                profile_lock,
+            )
+            .await
+            .unwrap();
+            assert!(
+                bob.process_incoming_dm(&mut swarm, alice.peer_id(), &wire)
+                    .is_applied(),
+                "lost ACK retry after receiver restart"
+            );
+            let history = bob
+                .message_store
+                .as_ref()
+                .unwrap()
+                .get_conversation(&alice.peer_id().to_bytes(), &bob.peer_id().to_bytes(), 10)
+                .unwrap();
+            assert_eq!(history.len(), if first_message { 1 } else { 2 });
+            assert!(bob
+                .message_store
+                .as_ref()
+                .unwrap()
+                .load_otpk_private(otpk_id)
+                .unwrap()
+                .is_none());
+            let next = alice
+                .try_encrypt_offline(bob.peer_id(), "after retry")
+                .unwrap();
+            assert!(bob
+                .process_incoming_dm(&mut swarm, alice.peer_id(), &next)
+                .is_applied());
+        }
+    }
+
+    #[tokio::test]
+    async fn send_commit_failure_rolls_back_and_ack_is_peer_request_bound() {
+        let (a_dir, mut alice) = node().await;
+        let (_b_dir, mut bob) = node().await;
+        cache_prekey(&alice, &bob.identity);
+        cache_prekey(&bob, &alice.identity);
+        let otpk = bob.pop_one_otpk_bundle().unwrap();
+        let otpk_id = otpk.id;
+        cache_otpk(&mut alice, &bob.identity, otpk);
+        let id = alice
+            .message_store
+            .as_ref()
+            .unwrap()
+            .queue_dm(
+                &alice.peer_id().to_bytes(),
+                &bob.peer_id().to_bytes(),
+                b"durable",
+                600,
+            )
+            .unwrap();
+        let original = alice
+            .message_store
+            .as_ref()
+            .unwrap()
+            .outbox_get_for(&bob.peer_id().to_bytes())
+            .unwrap();
+        let expiry = alice
+            .message_store
+            .as_ref()
+            .unwrap()
+            .outbox_expires_at(id)
+            .unwrap();
+        let fault_db = rusqlite::Connection::open(a_dir.path().join("messages.db")).unwrap();
+        fault_db.execute_batch("CREATE TRIGGER fail_send BEFORE INSERT ON ratchet_sessions BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        let mut swarm = alice.swarm.take().unwrap();
+        assert!(alice
+            .prepare_queued_dm(&mut swarm, bob.peer_id(), id, b"durable")
+            .is_none());
+        assert!(!alice.sessions.contains_key(&bob.peer_id()));
+        assert_eq!(alice.cached_otpks[&bob.peer_id()].id, otpk_id);
+        assert_eq!(
+            alice
+                .message_store
+                .as_ref()
+                .unwrap()
+                .outbox_get_for(&bob.peer_id().to_bytes())
+                .unwrap(),
+            original
+        );
+        fault_db.execute_batch("DROP TRIGGER fail_send;").unwrap();
+        drop(fault_db);
+        let wire = alice
+            .prepare_queued_dm(&mut swarm, bob.peer_id(), id, b"durable")
+            .unwrap();
+        let envelope = ProtocolMessage::from_bytes(&wire).unwrap();
+        assert_eq!(envelope.timestamp + envelope.ttl, expiry);
+        let config = alice.config.clone();
+        let identity = alice.identity.clone();
+        drop(alice);
+        let profile_lock = ProfileLock::acquire(&config.data_dir).unwrap();
+        let mut alice = P2PNode::new(
+            config,
+            identity,
+            [0; 32],
+            DekSource::Ephemeral,
+            profile_lock,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            alice
+                .message_store
+                .as_ref()
+                .unwrap()
+                .outbox_get_for(&bob.peer_id().to_bytes())
+                .unwrap(),
+            [(id, wire.clone(), true)]
+        );
+        let request = swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&bob.peer_id(), DirectMessageRequest(wire.clone()));
+        alice.inflight_dms.insert(request, (bob.peer_id(), id));
+        alice.handle_direct_ack(
+            Identity::generate().peer_id(),
+            request,
+            DirectMessageResponse::Applied,
+        );
+        assert!(alice.inflight_dms.contains_key(&request));
+        alice.handle_direct_ack(bob.peer_id(), request, DirectMessageResponse::rejected());
+        assert_eq!(
+            alice
+                .message_store
+                .as_ref()
+                .unwrap()
+                .outbox_get_for(&bob.peer_id().to_bytes())
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut receiver_swarm = bob.swarm.take().unwrap();
+        assert!(bob
+            .process_incoming_dm(&mut receiver_swarm, alice.peer_id(), &wire)
+            .is_applied());
+        // Lose the response: retry the identical persisted wire, without another encryption.
+        assert!(bob
+            .process_incoming_dm(&mut receiver_swarm, alice.peer_id(), &wire)
+            .is_applied());
+        let retry = swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&bob.peer_id(), DirectMessageRequest(wire));
+        alice.inflight_dms.insert(retry, (bob.peer_id(), id));
+        alice.handle_direct_ack(bob.peer_id(), request, DirectMessageResponse::Applied); // stale response from the earlier attempt
+        assert_eq!(
+            alice
+                .message_store
+                .as_ref()
+                .unwrap()
+                .outbox_get_for(&bob.peer_id().to_bytes())
+                .unwrap()
+                .len(),
+            1
+        );
+        alice.handle_direct_ack(bob.peer_id(), retry, DirectMessageResponse::Applied);
+        assert!(alice
+            .message_store
+            .as_ref()
+            .unwrap()
+            .outbox_get_for(&bob.peer_id().to_bytes())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            bob.message_store
+                .as_ref()
+                .unwrap()
+                .get_messages(&bob.peer_id().to_bytes())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_protocol_negotiation_keeps_v8_outbox_pending() {
+        let (_a_dir, mut alice) = node().await;
+        let (_b_dir, mut bob) = node().await;
+        cache_prekey(&alice, &bob.identity);
+        let mut a_swarm = alice.swarm.take().unwrap();
+        let mut b_swarm = bob.swarm.take().unwrap();
+        b_swarm.behaviour_mut().request_response = request_response::cbor::Behaviour::new(
+            [(
+                libp2p::StreamProtocol::new("/ME55/direct-message/7.0.0"),
+                request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default(),
+        );
+        let port = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                    b_swarm.select_next_some().await
+                {
+                    if let Some(port) = address.iter().find_map(|p| match p {
+                        libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+                        _ => None,
+                    }) {
+                        break port;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        a_swarm
+            .dial(
+                format!("/ip4/127.0.0.1/tcp/{}/p2p/{}", port, bob.peer_id())
+                    .parse::<Multiaddr>()
+                    .unwrap(),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut sent = false;
+            loop {
+                if !sent && a_swarm.is_connected(&bob.peer_id()) {
+                    alice.try_send_or_queue(&mut a_swarm, bob.peer_id(), "requires durable recipient".into()).unwrap();
+                    sent = true;
+                }
+                tokio::select! {
+                    event = a_swarm.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(event) = event {
+                            let unsupported = matches!(&event,
+                                crate::network::BehaviourEvent::RequestResponse(request_response::Event::OutboundFailure {
+                                    error: request_response::OutboundFailure::UnsupportedProtocols, ..
+                                }));
+                            alice.handle_behaviour_event(&mut a_swarm, event).unwrap();
+                            if unsupported { break; }
+                        }
+                    }
+                    event = b_swarm.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(event) = event {
+                            bob.handle_behaviour_event(&mut b_swarm, event).unwrap();
+                        }
+                    }
+                }
+            }
+        }).await.expect("v3 peer did not reject v4 negotiation");
+        let rows = alice
+            .message_store
+            .as_ref()
+            .unwrap()
+            .outbox_get_for(&bob.peer_id().to_bytes())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].2);
+        assert!(alice.inflight_dms.is_empty());
+        assert!(bob
+            .message_store
+            .as_ref()
+            .unwrap()
+            .get_messages(&bob.peer_id().to_bytes())
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[cfg(test)]
 mod capability_tests {
     use super::*;
     use crate::core::identity::{SUITE_CLASSICAL, SUITE_OTPK, SUITE_PQ};
 
     #[test]
     fn matching_suites_and_fields_ok() {
-        assert!(capability_consistent(SUITE_CLASSICAL | SUITE_OTPK | SUITE_PQ, true, true));
+        assert!(capability_consistent(
+            SUITE_CLASSICAL | SUITE_OTPK | SUITE_PQ,
+            true,
+            true
+        ));
         assert!(capability_consistent(SUITE_CLASSICAL, false, false));
-        assert!(capability_consistent(SUITE_CLASSICAL | SUITE_PQ, false, true));
+        assert!(capability_consistent(
+            SUITE_CLASSICAL | SUITE_PQ,
+            false,
+            true
+        ));
     }
 
     #[test]
     fn stripped_field_detected() {
         // Bit set but field gone (the F13 strip) → inconsistent.
-        assert!(!capability_consistent(SUITE_CLASSICAL | SUITE_PQ, false, false));
-        assert!(!capability_consistent(SUITE_CLASSICAL | SUITE_OTPK, false, false));
+        assert!(!capability_consistent(
+            SUITE_CLASSICAL | SUITE_PQ,
+            false,
+            false
+        ));
+        assert!(!capability_consistent(
+            SUITE_CLASSICAL | SUITE_OTPK,
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -5013,9 +6043,21 @@ mod mailbox_ack_tests {
         let (rpid, rsk) = recipient(7);
         let spid = vec![2u8; 38];
         let sig = signed_ack(&rsk, &rpid, &spid, 5, b"drop-A-ciphertext");
-        assert!(!verify_mailbox_ack_token(&rpid, &spid, 5, b"drop-B-ciphertext", &sig));
+        assert!(!verify_mailbox_ack_token(
+            &rpid,
+            &spid,
+            5,
+            b"drop-B-ciphertext",
+            &sig
+        ));
         // A different slot is rejected too.
-        assert!(!verify_mailbox_ack_token(&rpid, &spid, 6, b"drop-A-ciphertext", &sig));
+        assert!(!verify_mailbox_ack_token(
+            &rpid,
+            &spid,
+            6,
+            b"drop-A-ciphertext",
+            &sig
+        ));
     }
 
     #[test]
@@ -5049,25 +6091,30 @@ mod skd_gate_tests {
     }
 
     #[test]
-    fn same_chain_advance_accepted() {
-        // Same verify_pub, strict gen advance → accept.
-        assert_eq!(skd_gate_decision(5, 5, 4, VP1, 3, VP1), SkdGate::Accept);
+    fn same_identity_cannot_reset_index_by_changing_generation() {
+        assert_eq!(skd_gate_decision(5, 5, 4, VP1, 3, VP1), SkdGate::Replay);
     }
 
     #[test]
-    fn rotation_new_identity_accepted_even_if_gen_resets() {
-        // Different verify_pub (rotation / state-loss rejoin) → accept even when
-        // gen is NOT greater than stored — the F21 self-DoS fix. A replay can't
-        // exploit this because forging a new verify_pub needs the sender's key.
-        assert_eq!(skd_gate_decision(5, 5, 0, VP2, 9, VP1), SkdGate::Accept);
-        assert_eq!(skd_gate_decision(5, 5, 1, VP2, 1, VP1), SkdGate::Accept);
+    fn rotation_requires_fresh_identity_and_strict_generation_advance() {
+        // A previously signed old key remains signed: identity difference
+        // alone is not freshness. State loss must use explicit recovery.
+        assert_eq!(skd_gate_decision(5, 5, 0, VP2, 9, VP1), SkdGate::Replay);
+        assert_eq!(skd_gate_decision(5, 5, 1, VP2, 1, VP1), SkdGate::Replay);
+        assert_eq!(skd_gate_decision(5, 5, 2, VP2, 1, VP1), SkdGate::Accept);
     }
 
     #[test]
     fn stale_epoch_rejected_regardless_of_chain() {
         // Epoch floor takes precedence over the chain decision.
-        assert_eq!(skd_gate_decision(4, 5, 100, VP2, 0, &[]), SkdGate::StaleEpoch);
-        assert_eq!(skd_gate_decision(4, 5, 100, VP1, 1, VP1), SkdGate::StaleEpoch);
+        assert_eq!(
+            skd_gate_decision(4, 5, 100, VP2, 0, &[]),
+            SkdGate::StaleEpoch
+        );
+        assert_eq!(
+            skd_gate_decision(4, 5, 100, VP1, 1, VP1),
+            SkdGate::StaleEpoch
+        );
     }
 }
 
@@ -5130,15 +6177,15 @@ fn chrono_format(timestamp: i64) -> String {
     let duration = SystemTime::UNIX_EPOCH
         .checked_add(std::time::Duration::from_secs(timestamp as u64))
         .unwrap_or(UNIX_EPOCH);
-    
+
     let datetime = duration.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = datetime.as_secs();
-    
+
     // Get hours, minutes, seconds
     let hours = (secs % 86400) / 3600;
     let minutes = (secs % 3600) / 60;
     let seconds = secs % 60;
-    
+
     format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
 }
 
@@ -5155,5 +6202,148 @@ fn truncate_peer(peer: &str, max_len: usize) -> String {
         format!("{}...", truncated)
     } else {
         peer.to_string()
+    }
+}
+
+#[cfg(all(test, feature = "https-transport"))]
+mod https_wss_node_tests {
+    use super::*;
+    use crate::crypto::keyring::DekSource;
+    use crate::network::https_transport::DEFAULT_WSS_PATH;
+    use crate::network::TransportPolicy;
+    use libp2p::multiaddr::Protocol;
+    use libp2p::swarm::SwarmEvent;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+
+    fn lab_tls(host: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "ME55 HC04 Lab CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf_params = CertificateParams::new(vec![host.to_string()]).unwrap();
+        leaf_params
+            .distinguished_name
+            .push(DnType::CommonName, host);
+        leaf_params.is_ca = IsCa::NoCa;
+        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .unwrap();
+        (
+            ca_cert.der().to_vec(),
+            leaf.der().to_vec(),
+            leaf_key.serialize_der(),
+        )
+    }
+
+    async fn lab_node(
+        dir: &std::path::Path,
+        ca: Vec<u8>,
+        cert: Vec<u8>,
+        key: Vec<u8>,
+    ) -> P2PNode {
+        let config = Config {
+            data_dir: dir.to_path_buf(),
+            use_default_bootstraps: false,
+            disable_mdns: true,
+            transport_policy: TransportPolicy::HttpsOnly,
+            https_lab_ports: true,
+            https_lab_trust_ders: vec![ca],
+            https_lab_server_cert_key: Some((cert, key)),
+            listen_port: 0,
+            ..Config::default()
+        };
+        let lock = ProfileLock::acquire(&config.data_dir).unwrap();
+        let mut node = P2PNode::new(
+            config,
+            Identity::generate(),
+            [9u8; 32],
+            DekSource::Ephemeral,
+            lock,
+        )
+        .await
+        .unwrap();
+        node.start().await.unwrap();
+        node
+    }
+
+    #[tokio::test]
+    async fn two_p2p_nodes_establish_over_wss() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let (ca, cert, key) = lab_tls("localhost");
+        let mut a = lab_node(a_dir.path(), ca.clone(), cert.clone(), key.clone()).await;
+        let mut b = lab_node(b_dir.path(), ca, cert, key).await;
+        let a_peer = a.peer_id();
+        let mut swarm_a = a.swarm.take().unwrap();
+        let mut swarm_b = b.swarm.take().unwrap();
+
+        let a_listen = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } = swarm_a.select_next_some().await {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("A NewListenAddr");
+        let port = a_listen
+            .iter()
+            .find_map(|p| match p {
+                Protocol::Tcp(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        let mut dial = Multiaddr::empty();
+        dial.push(Protocol::Dns4("localhost".into()));
+        dial.push(Protocol::Tcp(port));
+        dial.push(Protocol::Wss(DEFAULT_WSS_PATH.into()));
+        dial.push(Protocol::P2p(a_peer));
+        b.authorize_manual_route(&dial).unwrap();
+        swarm_b.dial(dial).unwrap();
+
+        let mut ok = false;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                tokio::select! {
+                    ev = swarm_a.select_next_some() => {
+                        if let SwarmEvent::ConnectionEstablished { peer_id, .. } = ev {
+                            assert_eq!(peer_id, *swarm_b.local_peer_id());
+                            ok = true;
+                        }
+                    }
+                    ev = swarm_b.select_next_some() => {
+                        match ev {
+                            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                                assert_eq!(peer_id, a_peer);
+                                ok = true;
+                            }
+                            SwarmEvent::OutgoingConnectionError { error, .. } => {
+                                panic!("dial failed: {error}");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if ok {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("wss p2p connect");
     }
 }

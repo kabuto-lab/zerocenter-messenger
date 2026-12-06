@@ -26,6 +26,9 @@
 //! It carries plaintext commands/replies, exactly as Tauri IPC does in the
 //! desktop/Android builds — the E2EE boundary is on the libp2p wire, not
 //! here. Do NOT bind a routable address.
+//! A private per-process ME55_WEBBRIDGE_TOKEN is required. Only the supported
+//! file:// shell (Origin: null) can negotiate; its first frame authenticates
+//! before commands or events. The token is never part of a URL or log.
 
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
@@ -33,10 +36,21 @@ use libp2p::PeerId;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use crate::core::{GuiEvent, NodeCommand};
+
+#[path = "webbridge_auth.rs"]
+mod auth;
+use auth::BridgeAuth;
+
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Run the bridge until the listener errors. Binds `127.0.0.1:<port>`,
 /// fans node-side [`GuiEvent`]s to every connected client, and dispatches
@@ -46,6 +60,9 @@ pub async fn serve(
     cmd_tx: mpsc::Sender<NodeCommand>,
     mut gui_event_rx: mpsc::Receiver<GuiEvent>,
 ) -> Result<()> {
+    let auth = Arc::new(BridgeAuth::from_environment()?);
+    let connection_slots = Arc::new(Semaphore::new(4));
+    let active_client = Arc::new(Semaphore::new(1));
     // One broadcast channel fans the single node event stream out to all
     // live WebSocket clients (normally just the one WebView).
     let (evt_tx, _) = broadcast::channel::<String>(128);
@@ -74,11 +91,17 @@ pub async fn serve(
 
     loop {
         let (stream, _peer) = listener.accept().await?;
+        let Ok(slot) = connection_slots.clone().try_acquire_owned() else { continue; };
         let cmd_tx = cmd_tx.clone();
         let evt_rx = evt_tx.subscribe();
+        let auth = auth.clone();
+        let active_client = active_client.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, cmd_tx, evt_rx).await {
-                warn!("webbridge connection closed: {e}");
+            let _slot = slot;
+            if handle_conn(stream, cmd_tx, evt_rx, auth, active_client).await.is_err() {
+                // Protocol errors may contain frames. Never log a token or a
+                // plaintext command/history through an error's Display value.
+                warn!("webbridge connection closed or rejected");
             }
         });
     }
@@ -90,9 +113,28 @@ async fn handle_conn(
     stream: TcpStream,
     cmd_tx: mpsc::Sender<NodeCommand>,
     mut evt_rx: broadcast::Receiver<String>,
+    auth: Arc<BridgeAuth>,
+    active_client: Arc<Semaphore>,
 ) -> Result<()> {
-    let ws = tokio_tungstenite::accept_async(stream).await?;
+    let config = WebSocketConfig {
+        max_message_size: Some(MAX_REQUEST_BYTES), max_frame_size: Some(MAX_REQUEST_BYTES),
+        write_buffer_size: 4096, max_write_buffer_size: 2 * MAX_RESPONSE_BYTES,
+        ..Default::default()
+    };
+    let mut ws = tokio::time::timeout(Duration::from_secs(3),
+        tokio_tungstenite::accept_hdr_async_with_config(stream, auth::BridgeOrigin, Some(config))).await??;
+    let frame = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?
+        .ok_or_else(|| anyhow::anyhow!("bridge authentication missing"))??;
+    let Message::Text(frame) = frame else { anyhow::bail!("bridge authentication required"); };
+    let auth_frame: Value = serde_json::from_str(&frame).map_err(|_| anyhow::anyhow!("invalid authentication frame"))?;
+    anyhow::ensure!(auth_frame.get("type").and_then(Value::as_str) == Some("authenticate")
+        && auth_frame.get("token").and_then(Value::as_str).is_some_and(|token| auth.accepts(token)),
+        "bridge authentication rejected");
+    let _active = active_client.try_acquire_owned().map_err(|_| anyhow::anyhow!("bridge already has a client"))?;
+    ws.send(Message::Text("{\"authenticated\":true}".into())).await?;
     let (mut write, mut read) = ws.split();
+    let mut window = tokio::time::Instant::now();
+    let mut requests = 0_u32;
 
     loop {
         tokio::select! {
@@ -100,7 +142,13 @@ async fn handle_conn(
                 let Some(msg) = incoming else { break };
                 match msg? {
                     Message::Text(txt) => {
-                        let resp = dispatch(&cmd_tx, &txt).await;
+                        if window.elapsed() >= Duration::from_secs(1) {
+                            window = tokio::time::Instant::now(); requests = 0;
+                        }
+                        requests += 1;
+                        anyhow::ensure!(requests <= 64, "bridge request rate exceeded");
+                        let resp = tokio::time::timeout(Duration::from_secs(5), dispatch(&cmd_tx, &txt)).await?;
+                        anyhow::ensure!(resp.len() <= MAX_RESPONSE_BYTES, "bridge response limit exceeded");
                         write.send(Message::Text(resp)).await?;
                     }
                     Message::Ping(p) => write.send(Message::Pong(p)).await?,
@@ -124,6 +172,10 @@ async fn handle_conn(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "webbridge_tests.rs"]
+mod tests;
 
 /// Parse one request frame and return the serialized response frame.
 async fn dispatch(cmd_tx: &mpsc::Sender<NodeCommand>, txt: &str) -> String {
@@ -200,6 +252,34 @@ async fn handle_method(
         "get_peer_id" => query(cmd_tx, NodeCommand::QueryPeerId).await,
         "get_contacts" => query(cmd_tx, NodeCommand::QueryContacts).await,
         "get_groups" => query(cmd_tx, NodeCommand::QueryGroups).await,
+        "get_node_status" => query(cmd_tx, NodeCommand::QueryStatus).await,
+        "get_delivery_status" | "retry_message" => {
+            let history_id = params.get("historyId").or_else(|| params.get("history_id"))
+                .and_then(Value::as_i64).filter(|id| *id > 0)
+                .ok_or_else(|| "Invalid history ID".to_string())?;
+            if method == "get_delivery_status" {
+                let (tx, rx) = oneshot::channel();
+                cmd_tx.send(NodeCommand::QueryDeliveryStatus(history_id, tx)).await.map_err(|e| e.to_string())?;
+                let snapshot = rx.await.map_err(|e| e.to_string())??;
+                serde_json::to_value(snapshot).map_err(|e| e.to_string())
+            } else {
+                let (tx, rx) = oneshot::channel();
+                cmd_tx.send(NodeCommand::RetryDm(history_id, tx)).await.map_err(|e| e.to_string())?;
+                rx.await.map_err(|e| e.to_string())??;
+                Ok(Value::Null)
+            }
+        }
+
+        "get_message_page" => {
+            let peer = parse_peer(params, &["contact", "peerId", "peer_id"])?;
+            let timestamp = params.get("beforeTimestamp").or_else(|| params.get("before_timestamp")).and_then(Value::as_i64);
+            let row_id = params.get("beforeId").or_else(|| params.get("before_id")).and_then(Value::as_i64);
+            if timestamp.is_some() != row_id.is_some() { return Err("Incomplete history cursor".into()); }
+            let (tx, rx) = oneshot::channel();
+            cmd_tx.send(NodeCommand::QueryMessagePage(peer, timestamp.zip(row_id), tx)).await.map_err(|e| e.to_string())?;
+            let rows = rx.await.map_err(|e| e.to_string())??;
+            serde_json::to_value(rows).map_err(|e| e.to_string())
+        }
 
         "get_messages" => {
             let peer = parse_peer(params, &["contact", "peerId", "peer_id"])?;
@@ -213,7 +293,10 @@ async fn handle_method(
         "send_message" => {
             let peer = parse_peer(params, &["recipient", "peerId", "peer_id"])?;
             let content = pstr(params, &["content"])?.to_string();
-            fire(cmd_tx, NodeCommand::Send(peer, content)).await
+            let (tx, rx) = oneshot::channel();
+            cmd_tx.send(NodeCommand::SendStored(peer, content, tx)).await.map_err(|e| e.to_string())?;
+            let id = rx.await.map_err(|e| e.to_string())??;
+            Ok(json!(id))
         }
         "send_group_message" => {
             let gid = parse_gid(params, &["groupId", "group_id"])?;
@@ -261,15 +344,13 @@ async fn handle_method(
                 .collect::<Result<Vec<PeerId>, String>>()?;
             fire(cmd_tx, NodeCommand::GroupCreate(name, members)).await
         }
-        "add_group_member" => {
+        "add_group_member" | "remove_group_member" => {
             let gid = parse_gid(params, &["groupId", "group_id"])?;
             let peer = parse_peer(params, &["peerId", "peer_id"])?;
-            fire(cmd_tx, NodeCommand::GroupAdd(gid, peer)).await
-        }
-        "remove_group_member" => {
-            let gid = parse_gid(params, &["groupId", "group_id"])?;
-            let peer = parse_peer(params, &["peerId", "peer_id"])?;
-            fire(cmd_tx, NodeCommand::GroupRemove(gid, peer)).await
+            let (reply, response) = oneshot::channel();
+            cmd_tx.send(NodeCommand::GroupMembershipStored { group_id: gid, peer_id: peer,
+                adding: method == "add_group_member", reply }).await.map_err(|e| e.to_string())?;
+            response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
         }
         "leave_group" => {
             let gid = parse_gid(params, &["groupId", "group_id"])?;

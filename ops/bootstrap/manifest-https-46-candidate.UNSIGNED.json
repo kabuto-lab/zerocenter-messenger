@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "issued_at": 1793617127,
+  "expires_at": 1795697202,
+  "min_client_version": "0.1.0",
+  "bootstraps": [
+    {
+      "multiaddr": "/ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9",
+      "added_at": 1793105202
+    },
+    {
+      "multiaddr": "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
+      "added_at": 1793105202
+    }
+  ],
+  "roles": [
+    {
+      "multiaddr": "/ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9",
+      "protocol": "/ME55/mailbox/1.0.0",
+      "max_record_bytes": 262144,
+      "max_retention_secs": 604800
+    },
+    {
+      "multiaddr": "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
+      "protocol": "/ME55/mailbox/1.0.0",
+      "max_record_bytes": 262144,
+      "max_retention_secs": 604800
+    }
+  ],
+  "https_endpoints": [
+    {
+      "peer_id": "12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
+      "host": "xn--h1aaqp8c.xn--p1ai",
+      "port": 443,
+      "path": "/me55/transport/v1",
+      "roles": [
+        "bootstrap",
+        "relay",
+        "mailbox"
+      ]
+    }
+  ]
+}

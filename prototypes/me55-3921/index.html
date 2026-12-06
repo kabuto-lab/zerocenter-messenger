@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#eef0f5">
+  <title>ME55 — 3921 / Interface studies</title>
+  <link rel="icon" href="data:,">
+  <link rel="preload" href="assets/fonts/JetBrainsMono-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="materials.css">
+  <script src="assets/vk-icons.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body data-world="lumen">
+  <header class="studio">
+    <a class="studio-brand" href="./" aria-label="ME55, начало прототипа">ME<span>55</span><small>3921</small></a>
+    <div class="worlds" role="group" aria-label="Визуальное направление">
+      <button data-world-choice="lumen" aria-pressed="true"><i class="swatch lumen"></i>Lumen</button>
+      <button data-world-choice="orbit" aria-pressed="false"><i class="swatch orbit"></i>Orbit</button>
+    </div>
+    <div class="studio-tools">
+      <div class="devices" role="group" aria-label="Размер превью"><button data-device="desktop" aria-label="Desktop" aria-pressed="true"></button><button data-device="phone" aria-label="Android" aria-pressed="false"></button></div>
+      <label class="scenario"><span>Сценарий</span><select id="scenario" aria-label="Сценарий связи"><option value="online">Связь доступна</option><option value="offline">Нет сети</option><option value="error">Ошибка отправки</option><option value="background">Фон Android</option></select></label>
+      <button class="studio-info" data-action="about" aria-label="О направлениях">О дизайне</button>
+    </div>
+  </header>
+  <main class="stage" id="stage">
+    <section class="app" id="app" aria-label="Демонстрация ME55">
+      <nav class="navigation" id="navigation" aria-label="Разделы мессенджера"></nav>
+      <section class="inbox" id="inbox" aria-label="Список разговоров"></section>
+      <section class="conversation" id="conversation" aria-label="Переписка"></section>
+    </section>
+  </main>
+  <footer class="studio-footer"><span class="demo-mark">Интерактивный прототип · вымышленные данные</span><span id="direction-caption">Lumen · мягкая глубина, ясный разговор</span><button data-action="about">Как попробовать <span aria-hidden="true">↗</span></button></footer>
+  <dialog id="sheet" aria-labelledby="sheet-title"><div id="sheet-content"></div></dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

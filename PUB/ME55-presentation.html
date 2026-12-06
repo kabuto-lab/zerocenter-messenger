@@ -1,0 +1,807 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>ME55 — личный мессенджер</title>
+<style>
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../dist/assets/fonts/JetBrainsMono-Variable.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --canvas: #071614;
+  --surface: #0c211d;
+  --surface-2: #10261f;
+  --ink: #e5eee8;
+  --name: #d7e5dc;
+  --muted: #94afa2;
+  --faint: #6e8b7c;
+  --line: #243d32;
+  --accent: #b7d6c3;
+  --accent-ink: #10281c;
+  --warn: #e7cd9f;
+  --porcelain: #f4f6fb;
+  --porcelain-ink: #192232;
+  --cobalt: #334de8;
+  --good: #a3c4af;
+  --shadow: 0 18px 50px rgba(0, 0, 0, .28);
+  --font: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --pad: clamp(20px, 4vw, 64px);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  font-family: var(--font);
+  color: var(--ink);
+  background: var(--canvas);
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+
+.atmosphere {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(670px 420px at 12% 8%, rgba(183, 214, 195, .16), transparent 62%),
+    radial-gradient(520px 380px at 88% 92%, rgba(20, 62, 48, .55), transparent 70%),
+    radial-gradient(420px 280px at 78% 0%, rgba(51, 77, 232, .07), transparent 68%),
+    linear-gradient(180deg, #0c211d 0%, #071614 46%, #061210 100%);
+}
+.atmosphere::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: .14;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+.deck { position: relative; min-height: 100%; min-height: 100dvh; }
+
+.topbar, .bottombar {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px var(--pad);
+}
+.topbar { min-height: 64px; }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--name);
+  letter-spacing: -.04em;
+  font-weight: 650;
+  font-size: 15px;
+}
+.brand small {
+  color: var(--faint);
+  font-weight: 450;
+  letter-spacing: .14em;
+  font-size: 10px;
+  text-transform: uppercase;
+}
+.progress {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  z-index: 5;
+  background: transparent;
+}
+.progress > span {
+  display: block;
+  height: 100%;
+  width: 12.5%;
+  background: var(--accent);
+}
+
+.stage {
+  position: relative;
+  z-index: 1;
+  min-height: calc(100dvh - 132px);
+}
+.deck.is-ready .stage { height: calc(100dvh - 132px); min-height: 420px; }
+
+.slide {
+  padding: 8px var(--pad) 28px;
+}
+.deck.is-ready .slide {
+  position: absolute;
+  inset: 0;
+  padding: 8px var(--pad) 20px;
+  overflow: auto;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(10px);
+  transition: opacity .42s ease, transform .42s ease, visibility .42s;
+}
+.deck.is-ready .slide.is-active {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+}
+
+.frame {
+  width: min(1120px, 100%);
+  margin: 0 auto;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 22px;
+}
+.slide-table .frame { justify-content: flex-start; padding-top: 8px; }
+
+.kicker {
+  margin: 0;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+}
+h1, h2, p { margin: 0; }
+h1 {
+  font-size: clamp(64px, 13vw, 148px);
+  line-height: .86;
+  font-weight: 650;
+  letter-spacing: -.06em;
+  color: var(--porcelain);
+}
+h2 {
+  font-size: clamp(32px, 5vw, 58px);
+  line-height: 1.05;
+  font-weight: 620;
+  letter-spacing: -.045em;
+  color: var(--name);
+  max-width: 16ch;
+}
+.lede {
+  max-width: 38em;
+  color: var(--muted);
+  font-size: clamp(15px, 1.6vw, 18px);
+  line-height: 1.55;
+  font-weight: 400;
+}
+.lede strong { color: var(--ink); font-weight: 620; }
+
+.hero-grid {
+  display: grid;
+  grid-template-columns: 1.3fr .7fr;
+  gap: 28px;
+  align-items: end;
+}
+.mark {
+  width: 86px;
+  height: 86px;
+  position: relative;
+  margin-bottom: 18px;
+}
+.mark i {
+  position: absolute;
+  width: 58px;
+  height: 58px;
+  border-radius: 16px;
+}
+.mark .lumen {
+  left: 0; top: 0;
+  background: linear-gradient(160deg, #fff 0%, #e7ebf6 100%);
+  box-shadow: 8px 12px 28px rgba(0, 0, 0, .25);
+}
+.mark .orbit {
+  right: 0; bottom: 0;
+  background:
+    radial-gradient(28px 28px at 30% 25%, rgba(215, 229, 220, .45), transparent 70%),
+    linear-gradient(160deg, #1b3529, #0c211d);
+  border: 1px solid rgba(183, 214, 195, .35);
+}
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.chip {
+  border: 1px solid var(--line);
+  background: rgba(12, 33, 29, .72);
+  color: var(--name);
+  border-radius: 999px;
+  padding: 8px 12px;
+  font-size: 12px;
+  letter-spacing: -.01em;
+}
+.chip em { font-style: normal; color: var(--faint); }
+
+.side-card {
+  background: rgba(10, 29, 26, .78);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  padding: 22px;
+  box-shadow: var(--shadow);
+}
+.side-card p { color: var(--muted); font-size: 14px; line-height: 1.55; }
+.side-card strong { display: block; color: var(--name); font-size: 13px; margin-bottom: 8px; letter-spacing: -.02em; }
+.pair { display: grid; gap: 10px; margin-top: 16px; }
+.swatch {
+  display: flex; align-items: center; gap: 10px;
+  border-radius: 14px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.swatch.lumen { background: var(--porcelain); color: var(--porcelain-ink); }
+.swatch.orbit { background: #10281f; color: var(--name); border: 1px solid var(--line); }
+.swatch b {
+  width: 18px; height: 18px; border-radius: 6px; display: inline-block;
+}
+.swatch.lumen b { background: var(--cobalt); }
+.swatch.orbit b { background: var(--accent); }
+
+.pillars, .split, .scenes, .steps {
+  display: grid;
+  gap: 12px;
+}
+.pillars { grid-template-columns: 1fr 1fr; }
+.split { grid-template-columns: 1fr 1fr; align-items: stretch; }
+.scenes { grid-template-columns: 1.15fr .85fr; }
+.steps { grid-template-columns: repeat(3, 1fr); }
+
+.plate, .scene, .step, .bound {
+  background: rgba(10, 29, 26, .72);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 18px 18px 16px;
+}
+.plate .n, .step .n {
+  display: block;
+  color: var(--accent);
+  font-size: 11px;
+  letter-spacing: .14em;
+  margin-bottom: 10px;
+}
+.plate h3, .scene h3, .bound h3, .step h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 620;
+  letter-spacing: -.03em;
+  color: var(--name);
+}
+.plate p, .scene p, .bound li, .step p, .fine {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.bound ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+.bound li { padding-left: 14px; position: relative; }
+.bound li::before {
+  content: "";
+  width: 6px; height: 6px; border-radius: 50%;
+  position: absolute; left: 0; top: .55em;
+  background: var(--accent);
+}
+.bound.limit { background: rgba(43, 43, 30, .35); }
+.bound.limit li::before { background: var(--warn); }
+.bound.hold { box-shadow: inset 0 1px 0 rgba(183, 214, 195, .18); }
+
+.wins { display: grid; gap: 0; border-top: 1px solid var(--line); }
+.win {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  gap: 8px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+  align-items: baseline;
+}
+.win b {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: .08em;
+}
+.win p { margin: 0; font-size: 16px; line-height: 1.45; letter-spacing: -.02em; color: var(--ink); }
+.win span { display: block; margin-top: 4px; color: var(--muted); font-size: 13px; line-height: 1.45; }
+
+.table-wrap {
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(7, 22, 20, .55);
+}
+table { width: 100%; border-collapse: collapse; min-width: 860px; }
+th, td {
+  text-align: left;
+  vertical-align: top;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(36, 61, 50, .85);
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-weight: 450;
+}
+th {
+  position: sticky; top: 0;
+  background: #0d221c;
+  color: var(--name);
+  font-size: 11px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  font-weight: 650;
+}
+td { color: var(--muted); }
+td:first-child, th:first-child { color: var(--ink); font-weight: 600; width: 16%; }
+td.me, th.me { background: rgba(183, 214, 195, .07); color: var(--ink); }
+tr:last-child td { border-bottom: 0; }
+.tag {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  font-weight: 650;
+}
+.tag.up { background: #1b3529; color: var(--accent); }
+.tag.mid { background: #172e28; color: var(--good); }
+.tag.down { background: #2b2b1e; color: var(--warn); }
+
+.not-for {
+  border-radius: 18px;
+  padding: 18px;
+  background: #f4f6fb;
+  color: var(--porcelain-ink);
+}
+.not-for h3 { margin: 0 0 8px; font-size: 15px; letter-spacing: -.03em; }
+.not-for ul { margin: 0; padding-left: 18px; }
+.not-for li { margin: 6px 0; font-size: 13.5px; line-height: 1.45; }
+
+.close-grid {
+  display: grid;
+  grid-template-columns: 1.1fr .9fr;
+  gap: 28px;
+  align-items: end;
+}
+.fine { max-width: 62em; font-size: 12px; color: var(--faint); }
+
+.bottombar { min-height: 68px; }
+.arrows, .dots { display: flex; align-items: center; gap: 8px; }
+button {
+  font-family: inherit;
+  color: var(--name);
+  background: rgba(23, 46, 35, .9);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  cursor: pointer;
+}
+button:hover { border-color: #3d624d; }
+button:focus-visible, .dot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.hint { color: var(--faint); font-size: 11px; letter-spacing: .04em; }
+.dots { gap: 6px; }
+.dot {
+  width: 8px; height: 8px; border-radius: 99px;
+  padding: 0; min-width: 8px; min-height: 8px;
+  background: #243d32; border: 0;
+}
+.dot[aria-current="true"] { width: 22px; background: var(--accent); }
+
+@media (max-width: 900px) {
+  .hero-grid, .pillars, .split, .scenes, .steps, .close-grid, .win {
+    grid-template-columns: 1fr;
+  }
+  h1 { font-size: clamp(56px, 18vw, 96px); }
+  h2 { max-width: none; }
+  .hint { display: none; }
+  .topbar small { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .deck.is-ready .slide { transition: none; transform: none; }
+}
+</style>
+</head>
+<body>
+<div class="atmosphere" aria-hidden="true"></div>
+<div class="progress" aria-hidden="true"><span id="bar"></span></div>
+
+<div class="deck" id="deck">
+  <header class="topbar">
+    <div class="brand">ME55 <small>личный мессенджер</small></div>
+    <div class="hint" id="count">01 / 08</div>
+  </header>
+
+  <main class="stage" id="stage">
+    <section class="slide is-active" aria-label="Обложка">
+      <div class="frame">
+        <div class="hero-grid">
+          <div>
+            <div class="mark" aria-hidden="true"><i class="lumen"></i><i class="orbit"></i></div>
+            <p class="kicker">Windows и Android</p>
+            <h1>ME55</h1>
+            <p class="lede" style="margin-top:18px">Личный мессенджер для двоих и небольшой группы. Без регистрации и без номера телефона. Текст шифруется на вашем устройстве и открывается только на устройстве собеседника.</p>
+            <div class="chips">
+              <span class="chip">Контакт — ID или QR</span>
+              <span class="chip">История остаётся у вас</span>
+              <span class="chip">Два света <em>Lumen / Orbit</em></span>
+            </div>
+          </div>
+          <aside class="side-card">
+            <strong>Коротко</strong>
+            <p>Скачали, запустили, обменялись ID. Аккаунта, который компания может закрыть, нет: личность создаётся при первом запуске и живёт в профиле на этом компьютере или телефоне.</p>
+            <div class="pair">
+              <div class="swatch lumen"><b></b> Lumen — светлый фарфор</div>
+              <div class="swatch orbit"><b></b> Orbit — тёмный лес</div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide" aria-label="Что такое ME55">
+      <div class="frame">
+        <p class="kicker">01 — что это</p>
+        <h2>Разговор без чужого ящика.</h2>
+        <p class="lede">ME55 — повседневный мессенджер на русском. Личные переписки и небольшие группы. Интерфейс один и тот же на Windows и Android: список чатов, диалог, профиль, две утверждённые темы.</p>
+        <div class="pillars">
+          <article class="plate">
+            <span class="n">01</span>
+            <h3>Нет номера и регистрации</h3>
+            <p>Вас не просят телефон или почту. Имя в профиле — подпись для людей. Настоящий контакт — PeerId, длинный идентификатор ключа. Его копируют или показывают QR-кодом.</p>
+          </article>
+          <article class="plate">
+            <span class="n">02</span>
+            <h3>Связь устройство к устройству</h3>
+            <p>Когда оба в сети, сообщение идёт по прямому пути. Relay нужен, чтобы найти друг друга за NAT: по нему проходит шифротекст, не открытый разговор. Это не почта компании.</p>
+          </article>
+          <article class="plate">
+            <span class="n">03</span>
+            <h3>Очередь — ещё не доставка</h3>
+            <p>Пока связи нет, исходящее ждёт на вашем устройстве. Очередь снимается, когда получатель зафиксировал сообщение у себя. На экране это локальное сохранение, не «доставлено» и не «прочитано».</p>
+          </article>
+          <article class="plate">
+            <span class="n">04</span>
+            <h3>ID привязан к установке</h3>
+            <p>Переустановили приложение — появился новый ID, его нужно сообщить заново. Папку уже запущенного профиля не пересылают: в ней ключи.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide" aria-label="Архитектура">
+      <div class="frame">
+        <p class="kicker">02 — как устроено</p>
+        <h2>Четыре слоя, и ни один не заменяет другой.</h2>
+        <div class="pillars">
+          <article class="plate">
+            <span class="n">Путь</span>
+            <h3>libp2p между узлами</h3>
+            <p>Транспорт шифрует участок сети. Поверх него — свой конверт сообщения. В сборке для Windows стартовый скрипт передаёт адрес relay, иначе собеседник за роутером может не найтись. Relay видит адреса и шифротекст, не текст переписки.</p>
+          </article>
+          <article class="plate">
+            <span class="n">Сессия</span>
+            <h3>Double Ratchet</h3>
+            <p>Первый контакт собирает общий секрет через X3DH, с одноразовым ключом, когда он есть. Дальше у каждого сообщения свой ключ. Сессия помнит пропуски и переживает перезапуск: состояние хранится локально и зашифровано.</p>
+          </article>
+          <article class="plate">
+            <span class="n">Конверт</span>
+            <h3>Подпись и sealed sender</h3>
+            <p>Обычный конверт подписан ключом отправителя. Запечатанный конверт прячет его PeerId от транзитного узла: восстановить отправителя может получатель. Получатель и IP при этом остаются видны сети. На самом первом контакте возможен короткий прямой конверт.</p>
+          </article>
+          <article class="plate">
+            <span class="n">Диск</span>
+            <h3>История под ключом устройства</h3>
+            <p>Текст, состояние сессии, очередь исходящих и одноразовые ключи в базе закрыты отдельным ключом. На Windows он в связке системы, на Android — в Keystore. Долговременный ключ личности в профиле лежит отдельно и открыто.</p>
+          </article>
+        </div>
+        <p class="fine">Группы есть: текст, состав подписывает основатель, у каждого участника своя цепочка. Надёжность групп, восстановление relay и фон Android продукт пока не считает законченными. Звонков, вложений и одной личности на несколько устройств в этой версии нет.</p>
+      </div>
+    </section>
+
+    <section class="slide" aria-label="Шифрование">
+      <div class="frame">
+        <p class="kicker">03 — шифрование без рекламы</p>
+        <h2>Что держится, и что сознательно не обещано.</h2>
+        <div class="split">
+          <article class="bound hold">
+            <h3>Держит</h3>
+            <ul>
+              <li>Наблюдатель на проводе не читает текст: ChaCha20-Poly1305 и новый ключ на каждое сообщение.</li>
+              <li>Кража текущего ключа цепочки не открывает уже ушедший трафик. Следующий шаг Диффи–Хеллмана отрезает и будущее после компрометации сессии.</li>
+              <li>Чужой prekey не подставить: его подписывает долговременный ключ личности.</li>
+              <li>Старт сессии по умолчанию гибридный: X25519 вместе с ML-KEM-768. Это запас против архивного чтения именно такого рукопожатия.</li>
+              <li>На Windows и Android снимок диска без связки ОС не отдаёт историю, очередь и состояние ratchet.</li>
+            </ul>
+          </article>
+          <article class="bound limit">
+            <h3>Не держит</h3>
+            <ul>
+              <li>Подписи и следующие шаги ratchet остаются классическими. Это не постквантовая аутентификация и не квантовый ratchet на каждое сообщение.</li>
+              <li>Кто читает профиль и сессию вашей учётной записи, читает переписку. Отдельного пароля при каждом запуске нет.</li>
+              <li>Сеть видит IP и получателя. Это не анонимность и не луковая маршрутизация.</li>
+              <li>Узел временного хранения, если им пользуются, видит PeerId сторон и может запись не отдать. Это не облако «доставим когда-нибудь».</li>
+              <li>Нет защиты от принуждения отдать устройство: ни скрытого тома, ни кнопки паники.</li>
+              <li>Маскировка трафика есть в протоколе и включается общим ключом. Обычный запуск её не обещает.</li>
+            </ul>
+          </article>
+        </div>
+        <p class="fine">Первый контакт честен ровно настолько, насколько честен канал, по которому вы передали ID. Если подменили идентификатор, сеть это сама не разоблачит.</p>
+      </div>
+    </section>
+
+    <section class="slide slide-table" aria-label="Сравнение">
+      <div class="frame">
+        <p class="kicker">04 — рядом с другими</p>
+        <h2>Где другой класс, а не «больше функций».</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Вопрос</th>
+                <th class="me">ME55</th>
+                <th>Signal</th>
+                <th>Telegram</th>
+                <th>WhatsApp</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Кто вы</td>
+                <td class="me"><span class="tag up">сильнее</span><br>Ключ на устройстве. Номер не нужен.</td>
+                <td>Аккаунт. Для регистрации нужен номер.</td>
+                <td>Аккаунт с номером.</td>
+                <td>Аккаунт Meta с номером.</td>
+              </tr>
+              <tr>
+                <td>Текст по умолчанию</td>
+                <td class="me"><span class="tag mid">наравне</span><br>Сквозное шифрование личного сообщения.</td>
+                <td>Сквозное шифрование.</td>
+                <td>Облачный чат сервер может прочитать. Секретный чат — отдельно и не по умолчанию.</td>
+                <td>Сквозное шифрование чата.</td>
+              </tr>
+              <tr>
+                <td>Чей ящик</td>
+                <td class="me"><span class="tag up">сильнее</span><br>Нет компании, у которой лежит открытая переписка. Relay — путь, не архив.</td>
+                <td>Серверы Signal держат сообщение до доставки, текст им не принадлежит.</td>
+                <td>Обычная переписка живёт в облаке Telegram.</td>
+                <td>Серверы Meta держат сообщение до доставки. Облачная копия — отдельное решение.</td>
+              </tr>
+              <tr>
+                <td>Квантовый запас</td>
+                <td class="me"><span class="tag mid">тот же класс</span><br>ML-KEM-768 только на установлении сессии. Дальше классика.</td>
+                <td>PQXDH закрывает похожую задачу на старте сессии.</td>
+                <td>У обычного облачного чата такого запаса нет.</td>
+                <td>Классический протокол Signal.</td>
+              </tr>
+              <tr>
+                <td>Метаданные</td>
+                <td class="me"><span class="tag mid">иначе</span><br>Телефонной книги нет. IP и получатель видны. Отправитель от relay скрыт не всегда.</td>
+                <td>Сервер знает номер и факт доставки. Sealed sender ограничен.</td>
+                <td>Сервер видит облачные диалоги.</td>
+                <td>Meta видит номера и граф общения.</td>
+              </tr>
+              <tr>
+                <td>Прочитано</td>
+                <td class="me"><span class="tag mid">так задумано</span><br>Галочек нет. Экран говорит о локальном сохранении.</td>
+                <td>Есть, можно выключить.</td>
+                <td>Есть.</td>
+                <td>Есть.</td>
+              </tr>
+              <tr>
+                <td>Собеседник офлайн</td>
+                <td class="me"><span class="tag down">слабее</span><br>Очередь на вашем устройстве. Долгая доставка и фон Android не обещаны.</td>
+                <td>Сервер хранит, пока клиент не заберёт.</td>
+                <td>Облако хранит переписку.</td>
+                <td>Сервер хранит, пока клиент не заберёт.</td>
+              </tr>
+              <tr>
+                <td>Группы и медиа</td>
+                <td class="me"><span class="tag down">уже</span><br>Небольшие текстовые группы. Звонков и вложений нет. Надёжность групп ещё доводится.</td>
+                <td>Группы, звонки, медиа, связанные устройства.</td>
+                <td>Каналы, боты, медиа, очень большие аудитории.</td>
+                <td>Группы, звонки, медиа, максимальный охват.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="fine">Сравнение класса архитектуры по открытому устройству продуктов, не аудит их кода. «Сильнее» стоит только там, где у ME55 нет номера и нет корпоративного архива открытого текста.</p>
+      </div>
+    </section>
+
+    <section class="slide" aria-label="Преимущества">
+      <div class="frame">
+        <p class="kicker">05 — зачем человеку</p>
+        <h2>Пять вещей, которые чувствуются без спецификации.</h2>
+        <div class="wins">
+          <div class="win">
+            <b>01</b>
+            <p>Номер не уходит в чужую базу.<span>Чтобы начать, не нужно отдавать телефон компании, которая потом знает, с кем вы говорите.</span></p>
+          </div>
+          <div class="win">
+            <b>02</b>
+            <p>Текст не лежит в облаке посредника.<span>Ключи сессии на концах. Транзитный узел нужен, чтобы пакет нашёл путь, и этого недостаточно, чтобы прочитать разговор.</span></p>
+          </div>
+          <div class="win">
+            <b>03</b>
+            <p>История на диске не открытый файл.<span>На Windows и Android ключ базы живёт в связке системы, а не рядом с перепиской простой строкой.</span></p>
+          </div>
+          <div class="win">
+            <b>04</b>
+            <p>Старт — это ID, не анкета.<span>Первый запуск создаёт идентификатор. Собеседнику отправляют строку или QR. Первое сообщение может занять несколько секунд: ставится шифрованный канал.</span></p>
+          </div>
+          <div class="win">
+            <b>05</b>
+            <p>Один спокойный интерфейс на двух системах.<span>Русский, компактный, темы Lumen и Orbit. Имя, список, диалог. Связь узла не выдаёт за «собеседник в сети».</span></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide" aria-label="Сценарии">
+      <div class="frame">
+        <p class="kicker">06 — кому</p>
+        <h2>Маленький круг, который может быть на связи.</h2>
+        <div class="scenes">
+          <div style="display:grid;gap:12px">
+            <article class="scene">
+              <h3>Двое за одним столом</h3>
+              <p>Показали QR, вставили ID, написали. Оба с открытым приложением: на компьютере или на телефоне. Переписка не заводится через чужой аккаунт.</p>
+            </article>
+            <article class="scene">
+              <h3>Несколько своих</h3>
+              <p>Небольшая группа на Windows и Android. Основатель задаёт состав. Это разговор участников, не канал и не лента на тысячи людей.</p>
+            </article>
+            <article class="scene">
+              <h3>Тот, кому важен свой ключ</h3>
+              <p>Человек не хочет, чтобы «удалить аккаунт» решалось письмом в поддержку. Цена понятная: ID живёт в установке, папку профиля берегут как связку ключей, заново поставить программу — значит представиться снова.</p>
+            </article>
+          </div>
+          <aside class="not-for">
+            <h3>Сюда не идут, если нужно</h3>
+            <ul>
+              <li>писать в выключенный телефон и быть уверенным, что дойдёт через сутки;</li>
+              <li>звонить, слать файлы, стикеры и ботов;</li>
+              <li>держать одну личность на нескольких устройствах;</li>
+              <li>прятать IP или переживать, что устройство уже в чужих руках;</li>
+              <li>опереться на фон Android как на всегда включённый приёмник.</li>
+            </ul>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide" aria-label="Финал">
+      <div class="frame">
+        <div class="close-grid">
+          <div>
+            <div class="mark" aria-hidden="true"><i class="lumen"></i><i class="orbit"></i></div>
+            <p class="kicker">07 — начать</p>
+            <h1>ME55</h1>
+          </div>
+          <div class="steps">
+            <article class="step">
+              <span class="n">01</span>
+              <h3>Запустить</h3>
+              <p>Windows: папка PC и ME55-START.bat, не голый exe — скрипт указывает relay. Android: установить APK.</p>
+            </article>
+            <article class="step">
+              <span class="n">02</span>
+              <h3>Обменяться</h3>
+              <p>Свой ID в профиле. Строка или QR. Чужой ID — через «+».</p>
+            </article>
+            <article class="step">
+              <span class="n">03</span>
+              <h3>Писать</h3>
+              <p>Оба в сети. Первое сообщение ставит канал. Папку профиля никому не отправлять.</p>
+            </article>
+          </div>
+        </div>
+        <p class="lede">Скачал. Запустил. Обменялся ID. Пишешь — без номера и без чужого ящика для текста.</p>
+        <p class="fine">Опора слайдов: PRODUCT.md, оформление Lumen/Orbit, инструкция сборки и модель угроз. Локальное сохранение не означает доставку или прочтение. Группы, восстановление relay и фон Android — открытая работа.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="bottombar">
+    <div class="arrows">
+      <button type="button" id="prev" aria-label="Предыдущий слайд">←</button>
+      <button type="button" id="next" aria-label="Следующий слайд">→</button>
+      <span class="hint">стрелки · пробел · точки</span>
+    </div>
+    <nav class="dots" id="dots" aria-label="Слайды"></nav>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var deck = document.getElementById("deck");
+  var slides = Array.prototype.slice.call(document.querySelectorAll(".slide"));
+  var dots = document.getElementById("dots");
+  var bar = document.getElementById("bar");
+  var count = document.getElementById("count");
+  var index = 0;
+  var touchX = null;
+
+  slides.forEach(function (_, i) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "dot";
+    b.setAttribute("aria-label", "Слайд " + (i + 1));
+    b.addEventListener("click", function () { go(i); });
+    dots.appendChild(b);
+  });
+
+  function go(n) {
+    index = Math.max(0, Math.min(slides.length - 1, n));
+    slides.forEach(function (slide, i) {
+      var on = i === index;
+      slide.classList.toggle("is-active", on);
+      slide.setAttribute("aria-hidden", on ? "false" : "true");
+      if (on) slide.removeAttribute("inert");
+      else slide.setAttribute("inert", "");
+    });
+    Array.prototype.forEach.call(dots.children, function (dot, i) {
+      if (i === index) dot.setAttribute("aria-current", "true");
+      else dot.removeAttribute("aria-current");
+    });
+    bar.style.width = ((index + 1) / slides.length * 100) + "%";
+    count.textContent = String(index + 1).padStart(2, "0") + " / " + String(slides.length).padStart(2, "0");
+    if (location.hash !== "#" + (index + 1)) {
+      history.replaceState(null, "", "#" + (index + 1));
+    }
+  }
+
+  document.getElementById("prev").addEventListener("click", function () { go(index - 1); });
+  document.getElementById("next").addEventListener("click", function () { go(index + 1); });
+
+  document.addEventListener("keydown", function (e) {
+    var tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
+      e.preventDefault();
+      go(index + 1);
+    } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+      e.preventDefault();
+      go(index - 1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      go(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      go(slides.length - 1);
+    }
+  });
+
+  document.getElementById("stage").addEventListener("click", function (e) {
+    if (e.target.closest("a, button, input, textarea, label, table")) return;
+    var x = e.clientX;
+    if (x < 72) go(index - 1);
+    else if (x > window.innerWidth - 72) go(index + 1);
+  });
+
+  document.getElementById("stage").addEventListener("touchstart", function (e) {
+    touchX = e.changedTouches[0].clientX;
+  }, { passive: true });
+  document.getElementById("stage").addEventListener("touchend", function (e) {
+    if (touchX == null) return;
+    var dx = e.changedTouches[0].clientX - touchX;
+    if (Math.abs(dx) > 48) go(index + (dx < 0 ? 1 : -1));
+    touchX = null;
+  }, { passive: true });
+
+  deck.classList.add("is-ready");
+  var start = 0;
+  var hash = /^#(\d+)$/.exec(location.hash);
+  if (hash) start = Number(hash[1]) - 1;
+  go(start);
+})();
+</script>
+</body>
+</html>

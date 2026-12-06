@@ -1,0 +1,11 @@
+KDX preview icon sources
+
+Interface icons: Phosphor Icons Core 2.1.1, Bold SVGs, MIT license.
+https://github.com/phosphor-icons/core
+See PHOSPHOR-LICENSE.txt in this directory.
+
+WhatsApp service mark: Simple Icons, whatsapp.svg, CC0 1.0.
+https://github.com/simple-icons/simple-icons
+The WhatsApp name and mark belong to their respective owner. The icon identifies a third-party service; it does not imply affiliation.
+
+ME55 share: same Phosphor Bold pack as KDX preview icons.

@@ -38,6 +38,8 @@ pub const GROUP_CTRL_DOMAIN_SEPARATOR_V2: &[u8] = b"ME55-group-ctrl-v2";
 /// Current group-control authority version, stamped into the SKD `ver` field
 /// and bound into `canonical_skd_bytes` so a version downgrade fails closed.
 pub const GROUP_CTRL_VER_CURRENT: u32 = 2;
+pub const GROUP_SNAPSHOT_DOMAIN: &[u8] = b"ME55-group-snapshot-v1";
+pub const GROUP_SNAPSHOT_VERSION: u32 = 1;
 
 /// Domain separator for per-message Ed25519 signatures inside the
 /// Megolm sender-chain. Distinct from the founder-control separator
@@ -47,6 +49,7 @@ pub const GROUP_CTRL_VER_CURRENT: u32 = 2;
 /// per-message signature even when the signer happens to be the same
 /// principal.
 pub const GROUP_MSG_DOMAIN_SEPARATOR: &[u8] = b"ME55-group-msg-v1";
+pub const GROUP_MSG_DOMAIN_V2: &[u8] = b"ME55-group-msg-v2";
 
 /// In-memory representation of a `groups` table row. Returned by
 /// `MessageStore::group_get` and `group_list`.
@@ -93,7 +96,15 @@ pub struct GroupStoredMessage {
 /// peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupMessageEnvelope {
+    #[serde(default)]
+    pub ver: u32,
     pub group_id: GroupId,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub verify_pub: [u8; 32],
     pub msg: EncryptedGroupMessage,
 }
 
@@ -119,6 +130,20 @@ pub fn build_group_ad(group_id: &GroupId, sender_pid: &[u8]) -> Vec<u8> {
     out
 }
 
+/// v2 binds membership and the exact sender chain before decrypting any bytes.
+pub fn build_group_ad_v2(
+    group_id: &GroupId, sender_pid: &[u8], epoch: u64, generation: u64,
+    verify_pub: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = GROUP_MSG_DOMAIN_V2.to_vec();
+    out.extend_from_slice(&2_u32.to_be_bytes());
+    out.extend_from_slice(&build_group_ad(group_id, sender_pid));
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&generation.to_be_bytes());
+    out.extend_from_slice(verify_pub);
+    out
+}
+
 // ─────────────────────── GroupControl wire types ────────────────────────
 
 #[derive(Debug, thiserror::Error)]
@@ -133,6 +158,8 @@ pub enum GroupControlError {
     BadSignature,
     #[error("could not sign with the supplied keypair: {0}")]
     SignFailed(String),
+    #[error("invalid membership snapshot: {0}")]
+    InvalidSnapshot(&'static str),
 }
 
 impl From<ProtocolError> for GroupControlError {
@@ -153,10 +180,9 @@ impl From<ProtocolError> for GroupControlError {
 /// Signature semantics:
 /// - `CreateGroup` / `MembershipUpdate` carry a **founder** signature.
 ///   Only the founder can legitimately produce these.
-/// - `SenderKeyDistribution` is unsigned at this layer because the
-///   outer 1:1 DR channel already authenticates the sender (only the
-///   real chain owner can encrypt under the DR session). The recipient
-///   trusts the bundle as "sent by `verified_sender`".
+/// - `MembershipSnapshot` is founder-signed and also binds its recipient.
+/// - `SenderKeyDistribution` carries a v2 sender signature, verified against
+///   the outer DR sender by `verify_skd` before the replay/install gate.
 /// - `Leave` carries a **leaver** signature so other members can
 ///   verify the announcement even when the leaver isn't currently a
 ///   peer of theirs at the moment they see the message (e.g. via
@@ -164,6 +190,8 @@ impl From<ProtocolError> for GroupControlError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum GroupControl {
+    /// Nonce-bound recovery over the existing pairwise encrypted channel.
+    RecoveryResponse { response: super::group_recovery::RecoveryResponse },
     /// Founder-issued group creation. Includes the initial member list.
     /// Recipients drop the message if they aren't in `members`.
     CreateGroup {
@@ -183,8 +211,20 @@ pub enum GroupControl {
         epoch: u64,
         founder_sig: Vec<u8>,
     },
+    /// Complete founder-authorized roster, bound to a specific recipient.
+    /// Used when the recipient has no prior state or missed membership deltas.
+    MembershipSnapshot {
+        ver: u32,
+        group_id: GroupId,
+        name: String,
+        founder_pid: Vec<u8>,
+        members: Vec<Vec<u8>>,
+        epoch: u64,
+        recipient_pid: Vec<u8>,
+        founder_sig: Vec<u8>,
+    },
     /// Sender hands the recipient their current Megolm chain bundle.
-    /// Authenticated by the outer DR session (no inner signature).
+    /// Authenticated by the outer DR session and the v2 inner signature.
     SenderKeyDistribution {
         group_id: GroupId,
         bundle: SenderKeyBundle,
@@ -271,6 +311,104 @@ impl GroupControl {
         })
     }
 
+    pub fn new_membership_snapshot(
+        group_id: GroupId,
+        name: String,
+        founder_pid: Vec<u8>,
+        members: Vec<Vec<u8>>,
+        epoch: u64,
+        recipient_pid: Vec<u8>,
+        founder_keypair: &Keypair,
+    ) -> Result<Self, GroupControlError> {
+        let mut snapshot = Self::MembershipSnapshot {
+            ver: GROUP_SNAPSHOT_VERSION,
+            group_id,
+            name,
+            founder_pid,
+            members,
+            epoch,
+            recipient_pid,
+            founder_sig: Vec::new(),
+        };
+        let signing_bytes = snapshot.snapshot_signing_bytes()?;
+        let signature = founder_keypair
+            .sign(&signing_bytes)
+            .map_err(|e| GroupControlError::SignFailed(e.to_string()))?;
+        if let Self::MembershipSnapshot { founder_sig, .. } = &mut snapshot {
+            *founder_sig = signature;
+        }
+        Ok(snapshot)
+    }
+
+    fn snapshot_signing_bytes(&self) -> Result<Vec<u8>, GroupControlError> {
+        let Self::MembershipSnapshot {
+            ver,
+            group_id,
+            name,
+            founder_pid,
+            members,
+            epoch,
+            recipient_pid,
+            ..
+        } = self
+        else {
+            return Err(GroupControlError::BadSignature);
+        };
+        if *ver != GROUP_SNAPSHOT_VERSION
+            || name.trim().is_empty()
+            || name.len() > 1024
+            || members.is_empty()
+            || members.len() > 256
+            || *epoch > i64::MAX as u64
+        {
+            return Err(GroupControlError::InvalidSnapshot(
+                "version, name, epoch or roster limits",
+            ));
+        }
+        let mut sorted = members.clone();
+        sorted.sort();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(GroupControlError::InvalidSnapshot("duplicate member"));
+        }
+        for pid in sorted.iter().chain([founder_pid, recipient_pid]) {
+            PeerId::from_bytes(pid).map_err(|e| GroupControlError::BadPeerId(e.to_string()))?;
+        }
+        let mut out = GROUP_SNAPSHOT_DOMAIN.to_vec();
+        out.extend_from_slice(&ver.to_be_bytes());
+        out.extend_from_slice(group_id);
+        push_lp(&mut out, name.as_bytes());
+        push_lp(&mut out, founder_pid);
+        push_lp(&mut out, recipient_pid);
+        out.extend_from_slice(&epoch.to_be_bytes());
+        out.extend_from_slice(&(sorted.len() as u32).to_be_bytes());
+        for member in sorted {
+            push_lp(&mut out, &member);
+        }
+        Ok(out)
+    }
+
+    /// Signature alone is insufficient: only the DR-authenticated founder may
+    /// install a snapshot, and it must name this exact local recipient.
+    pub fn verify_snapshot(
+        &self,
+        dr_sender: &[u8],
+        recipient: &[u8],
+    ) -> Result<(), GroupControlError> {
+        let Self::MembershipSnapshot {
+            founder_pid,
+            recipient_pid,
+            founder_sig,
+            ..
+        } = self
+        else {
+            return Err(GroupControlError::BadSignature);
+        };
+        if founder_pid != dr_sender || recipient_pid != recipient {
+            return Err(GroupControlError::BadSignature);
+        }
+        verify_pid_sig(founder_pid, &self.snapshot_signing_bytes()?, founder_sig)
+    }
+
     /// Build (unsigned) SenderKeyDistribution. Authentication is
     /// inherited from the outer DR session.
     pub fn new_sender_key_distribution(
@@ -338,9 +476,8 @@ impl GroupControl {
         })
     }
 
-    /// Verify the inner signature on a signed variant. `SenderKeyDistribution`
-    /// is always Ok — it has no inner signature to verify (the outer DR
-    /// session authenticates it).
+    /// Verify CreateGroup/Leave. MembershipUpdate, MembershipSnapshot and
+    /// SenderKeyDistribution require their context-binding dedicated helpers.
     ///
     /// Verifies that the `founder_sig` / `leaver_sig` was produced by
     /// the Ed25519 key embedded in `founder_pid` / `leaver_pid` (only
@@ -348,6 +485,7 @@ impl GroupControl {
     /// an out-of-band lookup we don't yet do).
     pub fn verify_signature(&self) -> Result<(), GroupControlError> {
         match self {
+            Self::RecoveryResponse { .. } => Err(GroupControlError::BadSignature),
             Self::CreateGroup {
                 group_id,
                 name,
@@ -360,7 +498,7 @@ impl GroupControl {
                     canonical_create_bytes(group_id, name, founder_pid, members, *epoch);
                 verify_pid_sig(founder_pid, &signing_bytes, founder_sig)
             }
-            Self::MembershipUpdate { .. } => {
+            Self::MembershipUpdate { .. } | Self::MembershipSnapshot { .. } => {
                 // Founder PID is NOT carried inside this variant — the
                 // caller (node.rs) MUST look it up from the local
                 // `groups` row and re-attach via `verify_membership_update`
@@ -567,6 +705,10 @@ fn push_lp(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 #[cfg(test)]
+#[path = "group_snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -653,14 +795,8 @@ mod tests {
     fn membership_update_verifies_against_founder_pid() {
         let (kp, founder_pid) = pair_keypair_and_pid();
         let (_, alice) = pair_keypair_and_pid();
-        let ctrl = GroupControl::new_membership_update(
-            gid(),
-            vec![alice.clone()],
-            vec![],
-            1,
-            &kp,
-        )
-        .unwrap();
+        let ctrl = GroupControl::new_membership_update(gid(), vec![alice.clone()], vec![], 1, &kp)
+            .unwrap();
         // Plain verify_signature returns BadSignature for MembershipUpdate
         // (founder PID isn't inside it; caller MUST use the helper).
         assert!(matches!(
@@ -675,8 +811,7 @@ mod tests {
     fn membership_update_wrong_founder_fails() {
         let (kp, _founder_pid) = pair_keypair_and_pid();
         let (_kp_other, other_pid) = pair_keypair_and_pid();
-        let ctrl =
-            GroupControl::new_membership_update(gid(), vec![], vec![], 1, &kp).unwrap();
+        let ctrl = GroupControl::new_membership_update(gid(), vec![], vec![], 1, &kp).unwrap();
         // Re-attaching the wrong founder PID fails.
         assert!(matches!(
             ctrl.verify_membership_update(&other_pid),
@@ -712,10 +847,9 @@ mod tests {
             verify_pub: [9u8; 32],
             gen: 4,
         };
-        let ctrl = GroupControl::new_sender_key_distribution_signed(
-            gid(), bundle, 3, &sender_pid, &kp,
-        )
-        .unwrap();
+        let ctrl =
+            GroupControl::new_sender_key_distribution_signed(gid(), bundle, 3, &sender_pid, &kp)
+                .unwrap();
         // Plain verify_signature returns BadSignature, forcing callers to verify_skd.
         assert!(matches!(
             ctrl.verify_signature(),
@@ -735,10 +869,9 @@ mod tests {
             verify_pub: [9u8; 32],
             gen: 4,
         };
-        let ctrl = GroupControl::new_sender_key_distribution_signed(
-            gid(), bundle, 3, &sender_pid, &kp,
-        )
-        .unwrap();
+        let ctrl =
+            GroupControl::new_sender_key_distribution_signed(gid(), bundle, 3, &sender_pid, &kp)
+                .unwrap();
         // Re-attributing to a different DR sender fails (anti-re-attribution).
         assert!(matches!(
             ctrl.verify_skd(&other_pid),
@@ -787,6 +920,7 @@ mod tests {
 
         let encrypted = sender_chain.encrypt(b"hello group", &ad);
         let envelope = GroupMessageEnvelope {
+            ver: 0, epoch: 0,generation: 0,verify_pub:[0;32],
             group_id,
             msg: encrypted,
         };

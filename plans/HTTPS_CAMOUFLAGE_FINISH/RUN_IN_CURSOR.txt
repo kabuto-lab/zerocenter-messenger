@@ -1,0 +1,25 @@
+Рабочая папка: E:\__Qwen1\ME55.
+
+Полностью прочитай:
+E:\__Qwen1\ME55\plans\HTTPS_CAMOUFLAGE_FINISH\00_START_HERE.md
+
+Затем по порядку выполняй prompts\F01_*.md … prompts\F10_*.md до завершения
+(файлы: F01_SWARM_APPLICATION … F10_FINAL_ACCEPTANCE).
+Каждый шаг: сначала прочитай указанный исходный HC-промпт/контракт из
+E:\__Qwen1\ME55\plans\HTTPS_CAMOUFLAGE\, затем делай работу, фиксируй STATUS и evidence
+в E:\__Qwen1\ME55\plans\HTTPS_CAMOUFLAGE\ (не дублируй второй журнал без нужды).
+Журнал пакета FINISH веди в E:\__Qwen1\ME55\plans\HTTPS_CAMOUFLAGE_FINISH\STATUS.md.
+
+Я разрешаю весь пакет доводки HTTPS-маскировки транспорта: код, тесты, сборки,
+конфиги, документацию, развёртывание на моей инфраструктуре (серверы 45.9.40.37 и
+46.21.250.147, домен этоии.рф) в границах исходного HC-пакета. Не запрашивай
+повторное подтверждение каждого файла или этапа.
+
+Сохрани профили, identity/DEK, E2E/PQ/Noise/ciphertext/TTL/ACK. Браузеры не открывай.
+Не делай git reset/clean, commit/push, не меняй VPN/routes, не создавай новый
+постоянный APK signing key, не публикуй stable release без отдельного основания.
+
+Цель: режим https-only с реальным TLS1.3+WSS снаружи и существующим libp2p внутри;
+без незаметного raw/Scramble/QUIC fallback. Не обещай browser-indistinguishability.
+Не выдавай непроведённые проверки за PASS. При нехватке доступов — вся независимая
+работа + один список EXTERNAL_BLOCKERS. В конце: артефакты, хеши, инструкция, границы.

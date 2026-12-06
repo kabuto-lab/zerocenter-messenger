@@ -1,0 +1,20 @@
+{
+  "checked_at": "2026-10-28T17:18:56+03:00",
+  "prompt_count": 16,
+  "acceptance_count": 51,
+  "source_file_count": 192,
+  "source_canonical_sha256": "7e44a25420a195e8ed69fd06bcecd81f31b0fc9ed71d388db2c6cbce2b4382e1",
+  "errors": [],
+  "checks": [
+    "expected prompt sequence",
+    "support files",
+    "balanced fences",
+    "UTF-8",
+    "Windows path style",
+    "prompt contract fields",
+    "browser constraint",
+    "entrypoint files",
+    "unique acceptance IDs"
+  ],
+  "scope": "Documentation/package validation only; no messenger runtime/build/network tests executed"
+}

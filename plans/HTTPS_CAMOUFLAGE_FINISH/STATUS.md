@@ -1,0 +1,44 @@
+# HTTPS camouflage FINISH — журнал
+
+Статус: **SINGLE_ORIGIN_EDGE_LIVE on 46.21.250.147** (02.11.2026).
+Off-box WSS+Noise Identify **PASS**. 45.x deferred. Dual-origin **NOT PASS**.
+Signed `https_endpoints` **PUBLISHED** (1 origin, sha256 `88c2b55d…`, 02.11 evening).
+Crypto/profile/keys/PeerId сохранены. Браузеры не открывались.
+
+| Шаг | Статус | Evidence |
+|---|---|---|
+| F01–F07 | LOCAL_VERIFIED (prior) | HC04–HC12 |
+| F08 | **SINGLE_ORIGIN_EDGE_LIVE (46)** | [HC13_SINGLE_ORIGIN_46.md](../HTTPS_CAMOUFLAGE/evidence/HC13_SINGLE_ORIGIN_46.md) |
+| F09 | LOCAL_VERIFIED + Linux on 46 | `sha256=43d0e289…` `--features https-transport` |
+| F10 | **PARTIAL PASS** (single-origin) | edge + off-box WSS Identify PASS; signed `https_endpoints` published on 46 |
+
+## Shipped on 46 (Zomro)
+
+- ME55 `--features https-transport` → `/opt/me55/current` → `versions/43d0e289…`
+- `me55-relay@standby` drop-in: Legacy `:4001` + ingress `127.0.0.1:19443` + `--https-external` typed WSS
+- PeerId `12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1` unchanged
+- nginx limits + transport location in `etoii.conf`; `nginx -t` + reload OK
+- Smoke: TLS1.3/ALPN/426/101/405 + Legacy Noise Identify PASS (re-checked 02.11)
+- **Off-box WSS+Noise Identify PASS** via Windows hosts → 46 (see hc15-finish-20261102)
+- Flaky lib test `lost_applied_after_receiver_commit…` still FAIL (timeout)
+
+## Pending / out of scope
+
+- Second independent HTTPS origin (45 deferred) — dual **NOT** claimed
+- Browser fingerprint equality — NOT_TESTED
+- Manifest rollback backup: `/var/backups/me55/manifest-p12-20261102T121232Z.*`
+
+## Optional Win GUI rebuild (02.11)
+
+- `cargo build --release --features gui --bin ME55AGUI` → EXIT 0 (~11m36s)
+- `target/release/ME55AGUI.exe` SHA256 `17b233f785fcbd18dd9316656903fd93cdeade7f743e81a2e035032fdf88fb62`
+- Evidence: `../HTTPS_CAMOUFLAGE/evidence/hc15-finish-20261102/ME55AGUI_BUILD.md`
+
+## Owner test pack (02.11 evening) — UI rename + fresh builds
+
+- GUI copy: **«Прямое»** / **«Через веб»** (`dist/app.js`); wire `legacy`/`https_only` unchanged
+- Edge re-check 46: GET `/me55/transport/v1` → **426**, Upgrade → **101**; live `https_endpoints` still **0**
+- `ME55AGUI.exe` SHA256 `8306f139472220372f71726ed87d98273747b666b53b5deb814253b21de65b95`
+- APK `ME55-0.1.0-hc15-20261102-arm64-x86_64.apk` SHA256 `6b918c2fea8765d2eab94be6ccbe76a90b3578e6fe6f33e992d43c13050b2a96`
+- Owner pack: `PUB/HTTPS_CAMOUFLAGE_FINISH/HC15-20261102/` + `TEST.md` (RU)
+- Signed live publish of `https_endpoints`: **DONE** (1 endpoint; public fetch validated)

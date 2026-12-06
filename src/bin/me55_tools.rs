@@ -45,6 +45,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Validate a signed manifest with the exact production pin and runtime rules.
+    ValidateManifest {
+        /// JSON file; its detached .sig must be present alongside it.
+        #[arg(long, value_name = "MANIFEST_JSON")]
+        r#in: PathBuf,
+    },
+    /// Build and validate a canonical public WSS multiaddr (no network access).
+    HttpsAddress {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        peer: libp2p::PeerId,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        #[arg(long, default_value = "/me55/transport/v1")]
+        path: String,
+        /// Explicit isolated-lab allowance for a non-443 port.
+        #[arg(long)]
+        lab: bool,
+    },
     /// Generate a fresh Ed25519 maintainer keypair, write private to file.
     Keygen {
         /// Path to write the 32-byte private key (raw bytes).
@@ -80,11 +100,45 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::ValidateManifest { r#in } => validate_runtime_manifest(r#in),
+        Cmd::HttpsAddress { host, peer, port, path, lab } => {
+            use libp2p::{multiaddr::Protocol, Multiaddr};
+            use ME55_messenger::network::{admission, TransportPolicy};
+            let host = host.to_ascii_lowercase();
+            anyhow::ensure!(lab || (host != "localhost" && !host.ends_with(".localhost")), "localhost is lab-only");
+            let mut address = Multiaddr::empty();
+            address.push(Protocol::Dns4(host.into()));
+            address.push(Protocol::Tcp(port));
+            address.push(Protocol::Wss(path.into()));
+            address.push(Protocol::P2p(peer));
+            admission::admit_dial(TransportPolicy::HttpsOnly, &address,
+                admission::AdmitOpts { allow_non_443: lab, privileged_ingress: false })?;
+            anyhow::ensure!(address.to_string().len() <= 1024, "endpoint too long");
+            println!("{address}");
+            Ok(())
+        }
         Cmd::Keygen { out } => keygen(out),
         Cmd::Pubkey { r#in } => pubkey(r#in),
         Cmd::Sign { key, r#in } => sign_manifest(key, r#in),
         Cmd::Verify { pubkey, r#in } => verify_manifest(pubkey, r#in),
     }
+}
+
+fn validate_runtime_manifest(input: PathBuf) -> Result<()> {
+    use ME55_messenger::network::bootstrap::{verify_manifest_bytes, MAINTAINER_PUBKEY};
+    anyhow::ensure!(std::fs::metadata(&input)?.len() <= 64 * 1024, "manifest body too large");
+    let signature_path = sig_path_for(&input);
+    anyhow::ensure!(std::fs::metadata(&signature_path)?.len() == 64, "signature must be 64 bytes");
+    let body = std::fs::read(&input)?;
+    let signature = std::fs::read(&signature_path)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    let manifest = verify_manifest_bytes(&body, &signature, &MAINTAINER_PUBKEY, now)?;
+    println!("VALID: production signature, lifetime, schema and capabilities; {} legacy seeds, {} keeper identities, {} HTTPS endpoints; expires_at={}",
+        manifest.bootstraps.len(), manifest.roles.len(), manifest.https_endpoints.len(), manifest.expires_at);
+    for endpoint in manifest.https_endpoints {
+        println!("{} roles={}", endpoint.multiaddr()?, endpoint.roles.join(","));
+    }
+    Ok(())
 }
 
 fn keygen(out: PathBuf) -> Result<()> {

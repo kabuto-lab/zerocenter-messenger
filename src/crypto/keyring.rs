@@ -387,6 +387,15 @@ fn parse_wrapped_dek(blob: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((iv.to_vec(), ct_and_tag.to_vec()))
 }
 
+/// True when a profile directory already holds encrypted / key material that
+/// must not be paired with a freshly minted DEK.
+#[cfg_attr(not(all(target_os = "android", feature = "gui")), allow(dead_code))]
+fn profile_dir_has_protected_state(dir: &Path) -> bool {
+    ["messages.db", "messages.db-wal", "messages.db-shm", "dek.key"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
 // ─────────────────────────────────────────────────────────────────────────
 // Android Keystore JNI backend.
 //
@@ -412,44 +421,33 @@ mod android {
     /// GCM authentication-tag length advertised to `GCMParameterSpec`, in BITS.
     const GCM_TAG_BITS: i32 = (GCM_TAG_LEN * 8) as i32;
 
-    /// How long to wait for tao to publish the Android context before giving up.
-    /// The node bootstrap is deferred to Tauri's `setup` hook (after the webview
-    /// window — and thus `onActivityCreate`, which populates the context — has
-    /// run), so this is normally satisfied on the first probe. The bounded poll
-    /// only guards a narrow race where the bootstrap task is scheduled on a
-    /// worker thread a hair before tao finishes publishing.
+    /// How long to wait for the process Application context (or tao Activity
+    /// promotion) before giving up. Service cold-start installs the context
+    /// before Keystore; Tauri setup promotes tao's Activity once.
     const CONTEXT_WAIT: Duration = Duration::from_secs(5);
     const CONTEXT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-    /// The live JavaVM + Activity `Context` for this Android process.
-    ///
-    /// Neither Tauri, wry, nor tao initialize the `ndk_context` crate's global
-    /// (`ndk_context::android_context()` would panic "android context was not
-    /// initialized"). tao instead stores the real JavaVM pointer and the
-    /// Activity `GlobalRef` in its own registry, populated by its
-    /// `onActivityCreate` JNI callback and exposed via
-    /// `tao::platform::android::prelude::main_android_context()`. `tauri`
-    /// re-exports `tao`, and the Android build always enables `gui` (Tauri), so
-    /// this path is always available on-device.
-    ///
-    /// Fails closed with a clear error if the context is still absent after
-    /// [`CONTEXT_WAIT`] — far better than the upstream `ndk_context` panic that
-    /// aborted the whole process.
-    fn android_context() -> Result<tauri::tao::platform::android::prelude::AndroidContext> {
-        use tauri::tao::platform::android::prelude::main_android_context;
+    /// Ensure [`crate::android_ctx`] holds the Application context. Prefers an
+    /// already-installed process context (Service path); otherwise promotes
+    /// tao's Activity handle via getApplicationContext().
+    fn ensure_application_context() -> Result<()> {
+        if crate::android_ctx::is_installed() {
+            return Ok(());
+        }
         let deadline = Instant::now() + CONTEXT_WAIT;
         loop {
-            if let Some(ctx) = main_android_context() {
-                return Ok(ctx);
+            match crate::android_ctx::install_from_tao_activity() {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "Android application context unavailable after {:?}: {e:#}",
+                            CONTEXT_WAIT
+                        ));
+                    }
+                    std::thread::sleep(CONTEXT_POLL_INTERVAL);
+                }
             }
-            if Instant::now() >= deadline {
-                return Err(anyhow!(
-                    "tao has not published the Android JavaVM/Activity context after {:?}; \
-                     cannot reach the Android Keystore",
-                    CONTEXT_WAIT
-                ));
-            }
-            std::thread::sleep(CONTEXT_POLL_INTERVAL);
         }
     }
 
@@ -461,56 +459,80 @@ mod android {
     /// Entry point for the Android DEK flow. Returns the 32-byte DEK,
     /// generating + wrapping a fresh one (and creating the KEK) on first run,
     /// or unwrapping the persisted blob on subsequent runs.
+    ///
+    /// Fail-closed:
+    /// - wrapped blob present but Keystore alias missing → refuse (do not
+    ///   create a replacement KEK that cannot unwrap the blob);
+    /// - protected profile state present but blob missing → refuse (do not
+    ///   mint a new DEK over an existing encrypted DB).
     pub fn run(profile: &str, alias: &str, blob_path: &Path) -> Result<[u8; DEK_LEN]> {
-        // Adopt the live JavaVM tao registered for this process (see
-        // `android_context()` below). `attach_current_thread` binds *this*
-        // tokio worker thread to the JVM so the Keystore JNI calls run on a
-        // valid `JNIEnv`.
-        let ctx = android_context()?;
-        // SAFETY: `ctx.java_vm` is the JavaVM pointer tao captured in its
-        // `onActivityCreate` JNI callback; it is valid for the process lifetime.
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.java_vm.cast()) }
-            .context("failed to adopt the process JavaVM from tao's android context")?;
-        let mut env = vm
-            .attach_current_thread()
-            .context("failed to attach JNIEnv to the current thread")?;
-
-        // Ensure the non-exportable KEK exists (idempotent).
-        ensure_kek(&mut env, alias)
-            .with_context(|| format!("failed to ensure Keystore KEK '{alias}'"))?;
-
-        if blob_path.exists() {
-            let blob = std::fs::read(blob_path)
-                .with_context(|| format!("failed to read wrapped DEK at {blob_path:?}"))?;
-            let dek = unwrap_dek(&mut env, alias, &blob)
-                .context("failed to unwrap DEK with Keystore KEK")?;
-            info!("Unwrapped DEK via Android Keystore KEK for profile '{profile}'");
-            Ok(dek)
-        } else {
-            let dek = random_dek();
-            let blob = wrap_dek(&mut env, alias, &dek)
-                .context("failed to wrap fresh DEK with Keystore KEK")?;
-            // Write atomically-ish: write to a temp sibling then rename so a
-            // crash mid-write can't leave a truncated blob that would later
-            // fail to unwrap and (with --allow-ephemeral-dek) silently rotate.
-            let tmp = blob_path.with_extension("kek.tmp");
-            std::fs::write(&tmp, &blob)
-                .with_context(|| format!("failed to write wrapped DEK to {tmp:?}"))?;
-            std::fs::rename(&tmp, blob_path)
-                .with_context(|| format!("failed to finalize wrapped DEK at {blob_path:?}"))?;
-            info!("Generated DEK and wrapped it via Android Keystore KEK for profile '{profile}'");
-            Ok(dek)
-        }
+        ensure_application_context()?;
+        crate::android_ctx::with_application(|env, app| {
+            if blob_path.exists() {
+                if !alias_exists(env, alias)? {
+                    return Err(anyhow!(
+                        "wrapped DEK blob exists at {blob_path:?} but Keystore alias '{alias}' \
+                         is missing; refusing to create a new KEK (existing at-rest data would \
+                         be unrecoverable). Restore the Keystore key or the profile backup."
+                    ));
+                }
+                let blob = std::fs::read(blob_path)
+                    .with_context(|| format!("failed to read wrapped DEK at {blob_path:?}"))?;
+                let dek = unwrap_dek(env, alias, &blob)
+                    .context("failed to unwrap DEK with Keystore KEK")?;
+                info!("Unwrapped DEK via Android Keystore KEK for profile '{profile}'");
+                Ok(dek)
+            } else {
+                if profile_has_protected_state(blob_path) {
+                    return Err(anyhow!(
+                        "profile at {:?} has encrypted state but no dek.kek blob; refusing to \
+                         create a new DEK (would orphan existing messages.db). Restore dek.kek \
+                         or the full profile backup.",
+                        blob_path.parent().unwrap_or_else(|| Path::new("."))
+                    ));
+                }
+                ensure_kek(env, app, alias)
+                    .with_context(|| format!("failed to ensure Keystore KEK '{alias}'"))?;
+                let dek = random_dek();
+                let blob = wrap_dek(env, alias, &dek)
+                    .context("failed to wrap fresh DEK with Keystore KEK")?;
+                write_wrapped_blob_atomic(blob_path, &blob)?;
+                info!(
+                    "Generated DEK and wrapped it via Android Keystore KEK for profile '{profile}'"
+                );
+                Ok(dek)
+            }
+        })
     }
 
-    /// Create the AES-256-GCM KEK in the `AndroidKeyStore` if it does not
-    /// already exist. StrongBox-backed when the device advertises
-    /// `FEATURE_STRONGBOX_KEYSTORE`, else TEE-backed.
-    fn ensure_kek(env: &mut JNIEnv, alias: &str) -> Result<()> {
-        // KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
-        let ks = keystore_instance(env)?;
+    fn profile_has_protected_state(blob_path: &Path) -> bool {
+        let Some(dir) = blob_path.parent() else {
+            return false;
+        };
+        super::profile_dir_has_protected_state(dir)
+    }
 
-        // if (ks.containsAlias(alias)) return;
+    fn write_wrapped_blob_atomic(blob_path: &Path, blob: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let tmp = blob_path.with_extension("kek.tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to open wrapped DEK temp {tmp:?}"))?;
+        file.write_all(blob)
+            .with_context(|| format!("failed to write wrapped DEK to {tmp:?}"))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync wrapped DEK temp {tmp:?}"))?;
+        drop(file);
+        std::fs::rename(&tmp, blob_path)
+            .with_context(|| format!("failed to finalize wrapped DEK at {blob_path:?}"))?;
+        Ok(())
+    }
+
+    fn alias_exists(env: &mut JNIEnv, alias: &str) -> Result<bool> {
+        let ks = keystore_instance(env)?;
         let j_alias = env.new_string(alias)?;
         let contains = env
             .call_method(
@@ -520,11 +542,19 @@ mod android {
                 &[JValue::Object(&j_alias)],
             )?
             .z()?;
-        if contains {
+        Ok(contains)
+    }
+
+    /// Create the AES-256-GCM KEK in the `AndroidKeyStore` if it does not
+    /// already exist. StrongBox-backed when the device advertises
+    /// `FEATURE_STRONGBOX_KEYSTORE`, else TEE-backed.
+    fn ensure_kek(env: &mut JNIEnv, app: &JObject, alias: &str) -> Result<()> {
+        if alias_exists(env, alias)? {
             return Ok(());
         }
 
-        let strongbox = has_strongbox(env).unwrap_or(false);
+        let j_alias = env.new_string(alias)?;
+        let strongbox = has_strongbox_feature(env, app).unwrap_or(false);
         info!("Creating Android Keystore KEK (strongbox={strongbox})");
 
         // KeyGenParameterSpec.Builder builder =
@@ -743,19 +773,15 @@ mod android {
         Ok(env.convert_byte_array(JByteArray::from(arr))?)
     }
 
-    /// Detect StrongBox support:
-    /// `context.getPackageManager().hasSystemFeature("android.hardware.strongbox_keystore")`.
-    /// The Activity `Context` is the one tao registered (see `android_context`).
-    fn has_strongbox(env: &mut JNIEnv) -> Result<bool> {
-        let ctx = android_context()?;
-        // SAFETY: `ctx.context_jobject` is the Activity `GlobalRef` tao holds
-        // for the process lifetime; the Activity is a `Context` subclass.
-        let context = unsafe { JObject::from_raw(ctx.context_jobject.cast()) };
-        if context.is_null() {
-            return Ok(false);
-        }
+    /// Detect StrongBox via the provided Application context.
+    fn has_strongbox_feature(env: &mut JNIEnv, context: &JObject) -> Result<bool> {
         let pm = env
-            .call_method(&context, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?
+            .call_method(
+                context,
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            )?
             .l()?;
         let feature = env.new_string("android.hardware.strongbox_keystore")?;
         let has = env
@@ -862,5 +888,13 @@ mod tests {
         assert!(parse_wrapped_dek(&[0u8; WRAPPED_DEK_LEN - 1]).is_err());
         assert!(parse_wrapped_dek(&[0u8; WRAPPED_DEK_LEN + 1]).is_err());
         assert!(parse_wrapped_dek(&[]).is_err());
+    }
+
+    #[test]
+    fn protected_profile_without_blob_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!profile_dir_has_protected_state(dir.path()));
+        std::fs::write(dir.path().join("messages.db"), b"x").unwrap();
+        assert!(profile_dir_has_protected_state(dir.path()));
     }
 }

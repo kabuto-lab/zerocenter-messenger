@@ -5,6 +5,13 @@
 > (1/3 sound; persist passed) + orchestrator consolidation with the two red-team fixes folded in,
 > 2026-06-08. **Status: design CONVERGED.** Impl + `cargo test --lib` blocked on M0; crypto-gates noted.
 
+> Актуализация P07 (27.10.2026): исторический §2/остаток F31b ниже заменён
+> разрешённым `P07_PREKEY_ROTATION_DESIGN.md` и INVARIANTS §40: current + до 8
+> retained с фиксированными сроками, обе оси wire operands, sealed/repair v2,
+> schema v8 и atomic scheduler. Одного previous/trial недостаточно. Проверки и
+> границы принятия — COMPLETION_STATUS.md. Остальные старые статусы не являются
+> подтверждением текущей сборки.
+
 ## 0. Single migration seam
 
 All new at-rest state lands in ONE `user_version 2→3 (after WP-G's 1→2; see MASTER_PLAN migration allocation)` bump inside one transaction (extends the

@@ -1,0 +1,90 @@
+* Added xn--h1aaqp8c.xn--p1ai:443:46.21.250.147 to DNS cache
+* Hostname xn--h1aaqp8c.xn--p1ai was found in DNS cache
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0*   Trying 46.21.250.147:443...
+* schannel: disabled automatic use of client certificate
+* ALPN: curl offers http/1.1
+
+  0     0    0     0    0     0      0      0 --:--:--  0:00:01 --:--:--     0
+  0     0    0     0    0     0      0      0 --:--:--  0:00:02 --:--:--     0
+  0     0    0     0    0     0      0      0 --:--:--  0:00:03 --:--:--     0
+  0     0    0     0    0     0      0      0 --:--:--  0:00:04 --:--:--     0
+  0     0    0     0    0     0      0      0 --:--:--  0:00:05 --:--:--     0* ALPN: server accepted http/1.1
+*    Subject: CN=xn--h1aaqp8c.xn--p1ai
+*    Issuer: C=US, O=Let's Encrypt, CN=YE2
+*    Version: 2
+*    Serial Number: 05:6b:9c:5c:21:9b:c5:fa:ad:3b:4a:69:48:86:d6:c5:4f:96:
+*    Signature Algorithm: ecdsa-with-SHA384
+*    Start Date: 2026-10-06 18:54:50 GMT
+*    Expire Date: 2027-01-04 18:54:49 GMT
+*    Public Key Algorithm: ecPublicKey
+*    ECC Public Key (256 bits)
+*    ecPublicKey: 04:ce:64:a9:6d:f4:8b:f4:4a:b2:9e:37:3d:b9:4b:ee:fb:3d:a2:cb:79:6b:95:4c:33:43:f8:5f:c4:46:8c:fd:b5:0e:99:99:8e:94:c5:51:34:4a:75:1f:06:dc:8e:53:04:f5:36:f7:62:ab:45:04:d3:58:ec:ca:37:62:ca:48:89:
+*    Signature: 30:65:02:30:37:24:a0:ee:43:a6:35:dc:81:0a:37:12:65:9b:95:6e:f3:eb:0e:e2:59:89:49:59:0b:80:b5:ec:01:88:a8:20:22:9c:69:cb:dc:f8:0b:ce:d0:99:93:ec:2b:a1:33:9f:02:31:00:c0:07:bc:93:67:f3:38:d9:8b:ee:b4:27:8c:e0:7e:c8:e2:1c:4f:dd:ae:a8:4e:1b:ab:60:ac:40:b1:06:aa:08:02:fb:a1:cd:15:e8:c5:53:b2:cb:2a:41:fe:b4:37:8c:
+*    Cert: -----BEGIN CERTIFICATE-----
+MIIDtDCCAzqgAwIBAgISBWucXCGbxfqtO0ppSIbWxU+WMAoGCCqGSM49BAMDMDMx
+CzAJBgNVBAYTAlVTMRYwFAYDVQQKEw1MZXQncyBFbmNyeXB0MQwwCgYDVQQDEwNZ
+RTIwHhcNMjYxMDA2MTg1NDUwWhcNMjcwMTA0MTg1NDQ5WjAgMR4wHAYDVQQDExV4
+bi0taDFhYXFwOGMueG4tLXAxYWkwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATO
+ZKlt9Iv0SrKeNz25S+77PaLLeWuVTDND+F/ERoz9tQ6ZmY6UxVE0SnUfBtyOUwT1
+Nvdiq0UE01jsyjdiykiJo4ICPzCCAjswDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM
+MAoGCCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwHQYDVR0OBBYEFGuRUA2j/jqI9zIR
+WH9UIEqlyPaFMB8GA1UdIwQYMBaAFLlZ8o7PIvCG0zdI/3YUGLqC2FWHMDMGCCsG
+AQUFBwEBBCcwJTAjBggrBgEFBQcwAoYXaHR0cDovL3llMi5pLmxlbmNyLm9yZy8w
+OwYDVR0RBDQwMoIZd3d3LnhuLS1oMWFhcXA4Yy54bi0tcDFhaYIVeG4tLWgxYWFx
+cDhjLnhuLS1wMWFpMBMGA1UdIAQMMAowCAYGZ4EMAQIBMC4GA1UdHwQnMCUwI6Ah
+oB+GHWh0dHA6Ly95ZTIuYy5sZW5jci5vcmcvMjMuY3JsMIIBDQYKKwYBBAHWeQIE
+AgSB/gSB+wD5AHcATGPcmOWcHauI9h6KPd6uj6tEozd7X5uUw/uhnPzBviYAAAGh
+EscbOgAABAMASDBGAiEAw7Ojb908evzf6vqn3cCvmBQfIfygfKdW7fz+c2cBDnMC
+IQCa8BvyIDWLZ+2vFHaBCzqaPGp0kTVcLa7hwmyVRU/YrgB+AKKBABhzThduHUfg
+lUDzgbpUZpfNY6hDUHFuuAlO2vENAAABoRLHHfUACAAABQAd/pFbBAMARzBFAiEA
+nLR9N4q1muGeUDARhtUhLUd2wY6szYVeK0gyXaa6OlwCIEtzTUbij260nJRMg2zF
+n/uP3NxZSx1et5n4NLwm6wVKMAoGCCqGSM49BAMDA2gAMGUCMDckoO5DpjXcgQo3
+EmWblW7z6w7iWYlJWQuAtewBiKggIpxpy9z4C87QmZPsK6EznwIxAMAHvJNn8zjZ
+i+60J4zgfsjiHE/drqhOG6tgrECxBqoIAvuhzRXoxVOyyypB/rQ3jA==
+-----END CERTIFICATE-----
+
+* Connected to xn--h1aaqp8c.xn--p1ai (46.21.250.147) port 443
+* using HTTP/1.x
+> GET /me55/transport/v1 HTTP/1.1
+
+> Host: xn--h1aaqp8c.xn--p1ai
+
+> User-Agent: curl/8.13.0
+
+> Accept: */*
+
+> 
+
+* Request completely sent off
+< HTTP/1.1 426 
+
+< Server: nginx
+
+< Date: Mon, 02 Nov 2026 10:56:11 GMT
+
+< Content-Length: 0
+
+< Connection: keep-alive
+
+< X-Content-Type-Options: nosniff
+
+< X-Frame-Options: SAMEORIGIN
+
+< Referrer-Policy: strict-origin-when-cross-origin
+
+< Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+< Strict-Transport-Security: max-age=31536000
+
+< X-Robots-Tag: noindex, nofollow, noarchive, nosnippet
+
+< Cache-Control: private, no-store
+
+< 
+
+
+  0     0    0     0    0     0      0      0 --:--:--  0:00:05 --:--:--     0
+* Connection #0 to host xn--h1aaqp8c.xn--p1ai left intact

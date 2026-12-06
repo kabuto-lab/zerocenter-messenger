@@ -1,0 +1,4 @@
+.private/vendor/
+.private/qa/
+.private/*.log
+.impeccable/review/

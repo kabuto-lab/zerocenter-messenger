@@ -41,11 +41,9 @@ ME55 --webbridge 8787  ──libp2p/relay──►  peers
    cp target/aarch64-unknown-linux-gnu/release/ME55 stage/ME55
    cp packaging/ubuntu-touch/{run.sh,me55.png,manifest.json,me55.apparmor,me55.desktop} stage/
    cp packaging/ubuntu-touch/www/me55-bridge.js stage/www/
-   # patched frontend: dist/index.html with the shim <script> added right
-   # after the qrcode.js include:
-   sed 's#<script src="qrcode.js"></script>#&\n    <script src="me55-bridge.js"></script>#' \
-       dist/index.html > stage/www/index.html
-   cp dist/qrcode.js stage/www/qrcode.js
+   cp dist/index.html stage/www/index.html
+   cp dist/qrcode.js dist/app.js dist/styles.css dist/materials.css dist/messenger.css stage/www/
+   cp -r dist/assets stage/www/
    ```
 
 3. Build + install:
@@ -57,6 +55,26 @@ ME55 --webbridge 8787  ──libp2p/relay──►  peers
 
 The ME55 icon then appears in the app grid. `run.sh` reuses the `ut2` profile
 under `~/.local/share/ME55/ut2` (identity + file-backed DEK).
+
+## Private bridge session
+
+The optional bridge now fails closed without a private 32-byte hexadecimal
+`ME55_WEBBRIDGE_TOKEN`. `run.sh` generates it from `/dev/urandom` for each node
+session and reuses it only with the matching live node. It creates a 0700 runtime
+directory containing a 0600 bootstrap script and HTML shell; the installed `www`
+assets contain no credential. The runtime HTML loads those assets through its
+base URL. Open the app through its launcher so that private bootstrap is present.
+
+Only `Origin: null` file shells are accepted. A first `authenticate` frame must
+succeed before commands or events; the token is never in a query URL or logs.
+One authenticated client, bounded handshakes, 64 KiB requests, timeouts and request
+rate limits protect the IPC endpoint. Disconnected or expired queued commands are
+rejected and are not silently replayed. Refresh message state before retrying an
+operation whose response was lost. This protects against unauthorised clients;
+another process already controlling the same user/app sandbox remains trusted.
+
+Browser-free checks: `cargo test --lib --features webbridge --locked webbridge::tests`
+and `node tests/webbridge_shim.cjs`. These do not assert Ubuntu Touch device runtime.
 
 ## Gotchas (learned the hard way)
 

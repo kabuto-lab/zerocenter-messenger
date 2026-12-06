@@ -27,6 +27,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }
+# Already locked transitively by libp2p; its Codec trait uses async_trait.
+async-trait = "0.1"
 
 # P2P networking
 # NOTE: "quic" is temporarily disabled because it transitively requires `ring`,
@@ -44,6 +46,7 @@ libp2p = { version = "0.53", features = [
     "relay",
     "dcutr",
     "identify",
+    "ping",
     "dns",
     "macros",
     "request-response",
@@ -115,6 +118,8 @@ curve25519-elligator2 = { version = "0.1.0-alpha.2", default-features = false, f
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Already locked by libp2p's CBOR codec; explicit for the bounded mailbox codec.
+cbor4ii = { version = "0.3.3", features = ["serde1", "use_std"] }
 
 # Storage
 rusqlite = { version = "0.30", features = ["bundled"] }
@@ -126,6 +131,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Utilities
 anyhow = "1.0"
 thiserror = "1.0"
+semver = "1.0"
 dirs = "5.0"
 
 # CLI
@@ -200,10 +206,14 @@ tauri-build = { version = "2", optional = true , features = [] }
 # implementation is gated on this feature so the default CLI build
 # stays slim.
 #
+# Product GUI builds always include the HTTPS camouflage carrier so the
+# in-app "Способ соединения" can select HttpsOnly. Runtime default policy
+# remains Legacy until the user/operator opts into HTTPS.
+#
 # Build: `cargo build --release --features gui`. Run: `ME55 --gui`.
 # The Tauri runtime + build script are pulled in only when this is on,
 # courtesy of the `optional = true` flags on the deps below.
-gui = ["dep:tauri", "dep:tauri-build"]
+gui = ["dep:tauri", "dep:tauri-build", "https-transport"]
 
 # WebSocket command bridge — the non-Tauri GUI transport. Exposes the same
 # command surface as the Tauri `invoke` handler over a localhost WebSocket so
@@ -212,9 +222,26 @@ gui = ["dep:tauri", "dep:tauri-build"]
 # `--features webbridge`; run with `ME55 --webbridge <port>`.
 webbridge = ["dep:tokio-tungstenite"]
 
+# HTTPS camouflage carrier (HC02+): libp2p WebSocket over TLS (WSS).
+# Headless/default CLI stays Legacy-only unless this feature is enabled.
+# GUI builds pull it transitively via `gui`. Relay ingress builds:
+# `cargo build --release --features https-transport`.
+https-transport = ["libp2p/websocket"]
+
+# Lab-only CLI knobs for non-443 WSS (HC12-01). Production/release builds omit
+# this feature; integration tests set Config fields in-process instead.
+https-lab = ["https-transport"]
+
 [dev-dependencies]
+# HC10: perform only HTTP Upgrade in the adversary, then write crafted raw frames.
+# Same already locked version used by the carrier; no additional runtime graph.
+soketto = "0.8.1"
 # Temp dirs for identity/load-roundtrip tests.
 tempfile = "3"
+# HC02 WSS spike: ephemeral self-signed leaf + CA for isolated trust store.
+rcgen = "0.13"
+# F03 isolated HTTPS discovery fixture uses the already locked rustls runtime.
+tokio-rustls = "0.24.1"
 # `compat` feature lets us bridge `tokio::io::duplex` (the natural way
 # to spin up an in-memory paired stream) into the `futures::io` traits
 # `ScrambleStream` is implemented over.
@@ -247,3 +274,8 @@ required-features = ["gui"]
 lto = true
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+# HC: pinned, licensed carrier hardening; see vendor README and upstream.patch.
+libp2p-websocket = { path = "vendor/libp2p-websocket" }
+soketto = { path = "vendor/soketto" }
