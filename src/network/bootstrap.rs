@@ -29,6 +29,42 @@ pub const DEFAULT_BOOTSTRAPS: &[&str] = &[
     "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
 ];
 
+/// Owner-operated HTTPS (WSS on TCP/443) ingress compiled into the client:
+/// the HttpsOnly counterpart of [`DEFAULT_BOOTSTRAPS`]. Format:
+/// `(host, path, peer_id, roles)`; port is always 443.
+///
+/// Used only when signed discovery yields no `https_endpoints` (manifest
+/// unreachable, blocked or expired). Without it an expired manifest left
+/// HttpsOnly with zero routes (observed 06.12.2026 after the 26.11 expiry).
+/// The route is authenticated exactly like a hardcoded legacy seed: real
+/// TLS certificate validation for the host plus the Noise PeerId pin. It
+/// is an explicit owner grant (D04) and never enables a raw TCP fallback;
+/// the manifest expiry itself is not relaxed (D08).
+pub const DEFAULT_HTTPS_ENDPOINTS: &[(&str, &str, &str, &[&str])] = &[(
+    // этоии.рф → Zomro 46.21.250.147, nginx /me55/transport/v1 → standby relay.
+    "xn--h1aaqp8c.xn--p1ai",
+    "/me55/transport/v1",
+    "12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
+    &["bootstrap", "relay", "mailbox"],
+)];
+
+/// Canonical multiaddrs + roles of [`DEFAULT_HTTPS_ENDPOINTS`], built the
+/// same way as a signed [`HttpsEndpointEntry::multiaddr`].
+pub fn default_https_endpoints() -> Result<Vec<(Multiaddr, &'static [&'static str])>> {
+    use libp2p::multiaddr::Protocol;
+    DEFAULT_HTTPS_ENDPOINTS
+        .iter()
+        .map(|(host, path, peer, roles)| {
+            let address = Multiaddr::empty()
+                .with(Protocol::Dns4((*host).into()))
+                .with(Protocol::Tcp(443))
+                .with(Protocol::Wss((*path).into()))
+                .with(Protocol::P2p(peer.parse()?));
+            Ok((address, *roles))
+        })
+        .collect()
+}
+
 /// Pinned Ed25519 public key of the project maintainer. Used to verify
 /// the detached signature on the fetched bootstrap manifest. Generated with
 /// me55-tools on 2026-10-27 at the owner's explicit request; provenance and
@@ -604,5 +640,40 @@ mod tests {
         assert!(!client_below_floor("1.0.0", "1.0.0")); // equal is not "below"
         assert!(!client_below_floor("0.1.0", "")); // empty floor = no minimum
         assert!(client_below_floor("0.1.0-rc1", "0.1.0"));
+    }
+
+    /// Built-in owner HTTPS ingress must be a canonical, PeerId-pinned WSS/443
+    /// route that HttpsOnly admission and authority accept exactly like a
+    /// signed endpoint, and must equal the signed-entry construction.
+    #[test]
+    fn built_in_https_endpoints_are_canonical_pinned_wss_443() {
+        use crate::network::admission::{admit_dial, classify, AddrClass, AdmitOpts};
+        use crate::network::TransportPolicy;
+        let routes = default_https_endpoints().unwrap();
+        assert!(!routes.is_empty() && routes.len() <= 16);
+        for ((host, path, peer, roles), (address, built_roles)) in
+            DEFAULT_HTTPS_ENDPOINTS.iter().zip(&routes)
+        {
+            let signed_form = HttpsEndpointEntry {
+                peer_id: (*peer).to_owned(),
+                host: (*host).to_owned(),
+                port: 443,
+                path: (*path).to_owned(),
+                roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            };
+            assert_eq!(&signed_form.multiaddr().unwrap(), address);
+            assert_eq!(roles, built_roles);
+            assert!(roles.iter().all(|r| ["bootstrap", "relay", "mailbox"].contains(r)));
+            assert!(matches!(classify(address),
+                AddrClass::Wss { port: 443, peer: Some(_), .. }));
+            admit_dial(TransportPolicy::HttpsOnly, address, AdmitOpts::default()).unwrap();
+            assert!(seed_address(&address.to_string()).is_ok());
+            #[cfg(feature = "https-transport")]
+            crate::network::https_transport::HttpsAuthority::new(AdmitOpts::default())
+                .authorize_explicit(address)
+                .unwrap();
+        }
+        // The legacy hardcoded peer and the HTTPS ingress are the same keeper.
+        assert!(DEFAULT_BOOTSTRAPS.iter().any(|s| s.ends_with(DEFAULT_HTTPS_ENDPOINTS[0].2)));
     }
 }

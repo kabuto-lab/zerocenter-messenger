@@ -42,3 +42,12 @@ Crypto/profile/keys/PeerId сохранены. Браузеры не откры�
 - APK `ME55-0.1.0-hc15-20261102-arm64-x86_64.apk` SHA256 `6b918c2fea8765d2eab94be6ccbe76a90b3578e6fe6f33e992d43c13050b2a96`
 - Owner pack: `PUB/HTTPS_CAMOUFLAGE_FINISH/HC15-20261102/` + `TEST.md` (RU)
 - Signed live publish of `https_endpoints`: **DONE** (1 endpoint; public fetch validated)
+
+## 06.12.2026 — «Через веб» снова работает; исправлен Connect
+
+- **Найдено (проверено запуском):** подписанный manifest истёк 26.11.2026 (`expires_at=1795697202`). В HttpsOnly endpoints брались только из него → клиент стартовал с нулём маршрутов (`Signed bootstrap manifest unavailable: manifest expired…`, ни одного dial).
+- **Исправление 1:** `bootstrap::DEFAULT_HTTPS_ENDPOINTS` / `default_https_endpoints()` — вшитый owner WSS/443 ingress (этоии.рф, `/me55/transport/v1`, PeerId standby 46). Используется в `seed_recovery.rs` только для `ManifestSource::Production`, только при HttpsOnly и только если signed discovery не дала ни одного https_endpoint. Explicit owner grant (D04): TLS-проверка + Noise PeerId pin; raw fallback нет; срок manifest не ослаблен (D08). Тест `built_in_https_endpoints_are_canonical_pinned_wss_443`.
+- **Исправление 2 (причина «flaky» `lost_applied_after_receiver_commit…`):** `NodeCommand::Connect` в работающем event loop вызывал `connect_to_peer`, который искал уже вынутый `self.swarm` → «Swarm not initialized», dial не выполнялся (ручной адрес/CLI `connect` не работали в обоих режимах). Теперь `dial_manual_route(&mut swarm, …)`. Тест проходит за ~12 s.
+- **Проверки (Linux, Rust 1.97, источник = рабочее дерево 06.12 + эти правки):** lib `--features https-transport,webbridge` **442/442**; https_* интеграционные — все PASS кроме `ipv6_raw_plain_…` (нет IPv6 в стенде, не продукт); two_node_e2e 21/21, relay_recovery 3/3, profile 4/4, mailbox_keeper_e2e 7/7 (вкл. 40 offline DM).
+- **Живой тест (VM на ПК владельца, реальный интернет, при истёкшем manifest):** два свежих HttpsOnly CLI-клиента → WSS 443 этоии.рф → Noise Identify standby → relay circuit → DM «Привет через веб 443» расшифрован получателем.
+- **Осталось:** пересобрать Windows EXE / APK с этими правками; переподписать manifest (нужен owner key); второй origin (45) — DOWN; browser fingerprint — NOT_TESTED.

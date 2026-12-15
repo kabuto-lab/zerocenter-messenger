@@ -288,6 +288,41 @@ impl P2PNode {
                 }
                 Err(e) => info!("Signed bootstrap manifest unavailable: {}", e),
             }
+            if strict && signed.is_empty()
+                && matches!(source, bootstrap::ManifestSource::Production) {
+                // No signed HTTPS route (manifest unreachable/expired or
+                // without https_endpoints): fall back to the compiled-in owner
+                // ingress instead of leaving HttpsOnly with zero routes. Still
+                // WSS/443 only; admission is re-checked before any dial. Lab
+                // discovery fixtures never reach the production ingress.
+                for (address, roles) in bootstrap::default_https_endpoints()? {
+                    crate::network::admission::admit_dial(
+                        self.config.transport_policy, &address,
+                        crate::network::admission::AdmitOpts {
+                            allow_non_443: false,
+                            privileged_ingress: false,
+                        },
+                    )?;
+                    let value = address.to_string();
+                    if roles.contains(&"bootstrap") {
+                        candidates.push((SeedTier::Hardcoded, value.clone()));
+                    }
+                    if !self.config.enable_relay_server {
+                        if self.config.relay_addrs.is_empty() && roles.contains(&"relay")
+                            && !relays.contains(&value) {
+                            relays.push(value.clone());
+                        }
+                        if self.config.mailbox_keepers.is_empty() && roles.contains(&"mailbox")
+                            && !keepers.contains(&value) {
+                            keepers.push(value);
+                        }
+                    }
+                    if !explicit.contains(&address) {
+                        explicit.push(address);
+                    }
+                }
+                info!("HttpsOnly: no signed HTTPS endpoint; using built-in owner ingress");
+            }
             if !strict { candidates.extend(
                 bootstrap::DEFAULT_BOOTSTRAPS
                     .iter()

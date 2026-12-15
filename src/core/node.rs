@@ -920,6 +920,21 @@ impl P2PNode {
 
     /// Connect to a specific peer by Multiaddr
     pub fn connect_to_peer(&mut self, address: Multiaddr) -> Result<()> {
+        let mut swarm = self
+            .swarm
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Swarm not initialized"))?;
+        let result = self.dial_manual_route(&mut swarm, address);
+        self.swarm = Some(swarm);
+        result
+    }
+
+    /// Manual dial (CLI `connect`, GUI typed address) against the swarm the
+    /// caller owns. The running event loop has already taken `self.swarm`, so
+    /// `NodeCommand::Connect` must use this instead of [`Self::connect_to_peer`]
+    /// (which previously failed there with "Swarm not initialized" and never
+    /// dialed).
+    fn dial_manual_route(&mut self, swarm: &mut Swarm<Behaviour>, address: Multiaddr) -> Result<()> {
         if let Err(error) = self.authorize_manual_route(&address) {
             self.note_transport_failure(crate::network::transport_failure::classify_transport_error(error.as_ref()));
             return Err(error);
@@ -937,11 +952,6 @@ impl P2PNode {
             ));
             return Err(error.into());
         }
-
-        let swarm = self
-            .swarm
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Swarm not initialized"))?;
 
         info!("Dialing peer: {}", address);
         if let Err(error) = swarm.dial(address.clone()) {
@@ -1060,7 +1070,7 @@ impl P2PNode {
                             // Same admission + authority gate as `connect_to_peer`
                             // (HC12-05): Legacy must still reject WSS; HttpsOnly
                             // must sticky-authorize before dial.
-                            if let Err(e) = self.connect_to_peer(addr) {
+                            if let Err(e) = self.dial_manual_route(&mut swarm, addr) {
                                 error!("Failed to dial: {}", e);
                             }
                         }
