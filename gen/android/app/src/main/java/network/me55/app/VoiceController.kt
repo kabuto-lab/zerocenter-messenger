@@ -14,6 +14,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Base64
 import android.util.Log
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebView
@@ -97,8 +98,10 @@ class VoiceController(private val activity: MainActivity) {
         override fun callActive() = this@VoiceController.callActive()
 
         // Without this the screen timeout would cut every longer recording.
+        // The same property of the WebView does not reach the window.
         override fun keepScreenOn(on: Boolean) {
-            webView?.keepScreenOn = on
+            val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            if (on) activity.window.addFlags(flag) else activity.window.clearFlags(flag)
         }
 
         override fun interrupted(reason: String) {
