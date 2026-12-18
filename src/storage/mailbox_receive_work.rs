@@ -70,12 +70,23 @@ impl MessageStore {
         now: i64,
         limit: usize,
     ) -> Result<Vec<FetchTask>> {
+        self.mailbox_due_fetches_of(recipient, now, limit, None)
+    }
+    /// `bulk`: records of a voice size, which are downloaded one at a time, or
+    /// everything else. The size is only a hint: the parser decides.
+    pub fn mailbox_due_fetches_of(
+        &self,
+        recipient: &[u8],
+        now: i64,
+        limit: usize,
+        bulk: Option<bool>,
+    ) -> Result<Vec<FetchTask>> {
         let mut select = self.conn.prepare(
             "SELECT keeper_tag,db_epoch,sequence,record_tag,expires_at,body FROM mailbox_fetch
             WHERE state IN ('pending','deferred') AND expires_at>?1 AND next_attempt<=?1
-            ORDER BY (state='deferred') DESC,next_attempt,sequence LIMIT ?2",
+            AND (?3 IS NULL OR bulk=?3) ORDER BY (state='deferred') DESC,next_attempt,sequence LIMIT ?2",
         )?;
-        let rows = select.query_map(params![now, limit.min(128) as i64], Self::fetch_row)?;
+        let rows = select.query_map(params![now, limit.min(128) as i64, bulk], Self::fetch_row)?;
         let mut tasks = Vec::new();
         for row in rows {
             let (key, body) = self.decode_fetch(row?)?;
@@ -145,6 +156,12 @@ impl MessageStore {
         if terminal {
             tx.execute("UPDATE mailbox_fetch SET state='rejected' WHERE keeper_tag=?1 AND db_epoch=?2 AND record_tag=?3",
             params![self.keeper_index(&key.keeper),&key.epoch[..],key.tag])?;
+            // A refused voice record would otherwise hold its room until expiry.
+            if crate::protocol::voice::TIERS.iter().any(|t| t.wire == body.entry.wire_len as usize) {
+                body.record = None;
+                tx.execute("UPDATE mailbox_fetch SET body=?4 WHERE keeper_tag=?1 AND db_epoch=?2 AND record_tag=?3",
+                    params![self.keeper_index(&key.keeper),&key.epoch[..],key.tag,self.encrypt_at_rest(&encode(&body)?)])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -178,9 +195,12 @@ impl MessageStore {
             .as_ref()
             .ok_or_else(|| anyhow!("no fetched record"))?;
         record.validate(now, None)?;
-        let envelope: crate::protocol::ProtocolMessage = serde_json::from_slice(&record.wire)?;
-        let payload = crate::protocol::EncryptedPayload::from_bytes(&envelope.payload)?;
-        let receipt = self.dm_receipt_tag(&record.sender, &record.recipient, &payload.to_bytes()?);
+        let (envelope, payload) = crate::protocol::voice::open_wire(&record.wire)?;
+        let receipt = self.dm_receipt_tag(
+            &record.sender,
+            &record.recipient,
+            &crate::protocol::voice::receipt_payload(&payload)?,
+        );
         let expiry = envelope
             .timestamp
             .checked_add(envelope.ttl)

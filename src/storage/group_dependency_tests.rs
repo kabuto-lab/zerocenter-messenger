@@ -721,7 +721,9 @@ fn recovery_server_nonce_and_jobs_rollback_together_and_nonmembers_get_no_keys()
 }
 
 fn simulate_v5(store: &MessageStore) {
-    store.conn.execute_batch("ALTER TABLE dm_deliveries RENAME TO discard_v6_deliveries;
+    // A real v5 file has no voice trigger (schema 11) on this table.
+    store.conn.execute_batch("DROP TRIGGER voice_outbox_deleted;
+        ALTER TABLE dm_deliveries RENAME TO discard_v6_deliveries;
         CREATE TABLE dm_deliveries(outbox_id INTEGER PRIMARY KEY,history_id INTEGER UNIQUE,
             state TEXT NOT NULL CHECK(state IN('queued','awaiting_keys','sending','acknowledged','failed','expired')),
             attempts INTEGER NOT NULL DEFAULT 0,expires_at INTEGER NOT NULL,next_attempt_at INTEGER NOT NULL DEFAULT 0,error_code TEXT);

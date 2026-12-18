@@ -229,6 +229,14 @@ impl VoiceInfo {
         })
     }
 
+    /// Bytes that all frames of this recording take, padding included.
+    pub fn stored_len(&self) -> usize {
+        (0..self.total())
+            .filter_map(|index| tier_for(self.part_len(index).ok()?).ok())
+            .map(|tier| tier.frame)
+            .sum()
+    }
+
     /// Build the padded plaintext frame of part `index`. Deterministic: the
     /// same file always yields the same frame.
     pub fn encode_part(&self, file: &[u8], index: u16) -> Result<Vec<u8>> {
@@ -237,6 +245,15 @@ impl VoiceInfo {
         }
         let len = self.part_len(index)?;
         let start = PART_DATA * usize::from(index);
+        self.encode_frame(index, &file[start..start + len])
+    }
+
+    /// The same frame from the audio of this part alone.
+    pub fn encode_frame(&self, index: u16, data: &[u8]) -> Result<Vec<u8>> {
+        let len = self.part_len(index)?;
+        if data.len() != len {
+            return Err(VoiceError::BadPartLength);
+        }
         let tier = tier_for(len)?;
         let mut out = Vec::with_capacity(tier.frame);
         out.extend_from_slice(PART_MAGIC);
@@ -250,7 +267,7 @@ impl VoiceInfo {
         out.extend_from_slice(&self.voice_id);
         out.extend_from_slice(&self.sha256);
         debug_assert_eq!(out.len(), PART_HEADER);
-        out.extend_from_slice(&file[start..start + len]);
+        out.extend_from_slice(data);
         out.resize(tier.frame, 0);
         Ok(out)
     }
@@ -270,11 +287,20 @@ impl VoiceInfo {
         Ok(())
     }
 
+    fn length_label(&self) -> String {
+        let seconds = self.duration_ms.div_ceil(1000);
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+
+    /// Text of the history row, also shown where audio cannot be.
+    pub fn history_text(&self) -> String {
+        format!("Голосовое сообщение ({})", self.length_label())
+    }
+
     /// Plain text for a peer whose client has no voice support. Sent as an
     /// ordinary kind-0 message instead of the recording.
     pub fn stub_text(&self, group_name: Option<&str>) -> String {
-        let seconds = self.duration_ms.div_ceil(1000);
-        let length = format!("{}:{:02}", seconds / 60, seconds % 60);
+        let length = self.length_label();
         let place = group_name.map_or(String::new(), |name| format!(" в группе «{name}»"));
         format!("Голосовое сообщение{place} ({length}). Чтобы его прослушать, обновите ME55.")
     }
@@ -685,6 +711,30 @@ pub fn decode_wire(wire: &[u8]) -> Result<(ProtocolMessage, EncryptedPayload)> {
         signature: parsed.signature,
     };
     Ok((message, payload))
+}
+
+/// Parse any direct wire, text or voice. Kinds 3 and 4 exist only in voice
+/// wire: inside the ordinary JSON envelope they are refused, so one message
+/// cannot have two encodings with two receipts.
+pub fn open_wire(wire: &[u8]) -> anyhow::Result<(ProtocolMessage, EncryptedPayload)> {
+    if is_voice_wire(wire) {
+        return Ok(decode_wire(wire)?);
+    }
+    let message = ProtocolMessage::from_bytes(wire)?;
+    let payload = EncryptedPayload::from_bytes(&message.payload)?;
+    if payload.kind >= KIND_VOICE_DM {
+        return Err(VoiceError::BadEnvelope.into());
+    }
+    Ok((message, payload))
+}
+
+/// Canonical payload bytes: the identity of a message in its receipt.
+pub fn receipt_payload(payload: &EncryptedPayload) -> anyhow::Result<Vec<u8>> {
+    if payload.kind >= KIND_VOICE_DM {
+        Ok(encode_payload(payload)?)
+    } else {
+        Ok(payload.to_bytes()?)
+    }
 }
 
 /// Bounded cursor; a declared length never allocates.
