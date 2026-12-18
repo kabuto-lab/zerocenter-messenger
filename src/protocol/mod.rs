@@ -4,6 +4,7 @@ pub mod mailbox;
 pub(crate) mod message;
 pub mod prekey;
 pub mod session_repair;
+pub mod voice;
 
 pub use group::{
     build_group_ad, GroupControl, GroupControlError, GroupId, GroupMessageEnvelope, GroupRow,
