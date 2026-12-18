@@ -43,6 +43,7 @@ ME55 --webbridge 8787  ──libp2p/relay──►  peers
    cp packaging/ubuntu-touch/www/me55-bridge.js stage/www/
    cp dist/index.html stage/www/index.html
    cp dist/qrcode.js dist/app.js dist/styles.css dist/materials.css dist/messenger.css stage/www/
+   cp dist/voice.js dist/voice.css stage/www/
    cp -r dist/assets stage/www/
    ```
 
@@ -73,8 +74,15 @@ rejected and are not silently replayed. Refresh message state before retrying an
 operation whose response was lost. This protects against unauthorised clients;
 another process already controlling the same user/app sandbox remains trusted.
 
+A voice recording is larger than one request, so the page uploads it in parts:
+`voice_upload_begin`, `voice_upload_part` in order, `voice_upload_finish`. An
+unfinished upload belongs to its connection, is freed on disconnect, on any
+mistake or after two minutes, and at most four (2 MiB together) may be open.
+Retrying the same recording keeps its `client_id`. Whether the Ubuntu Touch WebView
+grants the microphone to a `file://` page has not been checked on a device.
+
 Browser-free checks: `cargo test --lib --features webbridge --locked webbridge::tests`
-and `node tests/webbridge_shim.cjs`. These do not assert Ubuntu Touch device runtime.
+`node tests/webbridge_shim.cjs` and `node tests/ui_voice.cjs`. These do not assert Ubuntu Touch device runtime.
 
 ## Gotchas (learned the hard way)
 

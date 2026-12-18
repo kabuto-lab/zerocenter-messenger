@@ -5,7 +5,7 @@
 // errors, durations) is written with textContent; innerHTML only ever receives
 // constant icons.
 (function () {
-  // The single place for limits. V5 reconciles these with the V0 ADR.
+  // The single place for limits; maxDurationMs and maxBytes equal src/protocol/voice.rs.
   const LIMITS = Object.freeze({
     maxDurationMs: 5 * 60 * 1000,
     minDurationMs: 500,
@@ -16,11 +16,19 @@
     stopTimeoutMs: 3000,
     warnBeforeEndMs: 10 * 1000,
     swipeCancelPx: 96,
+    bridgePauseMs: 40, // webbridge closes a connection above 64 requests a second.
   });
+  // Chromium (WebView2, Android) records only WebM; OGG is for other engines.
   const FORMATS = Object.freeze(['audio/webm;codecs=opus', 'audio/ogg;codecs=opus']);
-  const COMMANDS = Object.freeze({send: 'send_voice_message', load: 'get_voice_blob'});
+  const COMMANDS = Object.freeze({
+    send: 'send_voice_message', load: 'get_voice_blob',
+    begin: 'voice_upload_begin', part: 'voice_upload_part', finish: 'voice_upload_finish',
+  });
+  const META_HEADER = 'me55-voice'; // Metadata of a raw upload, read by src/gui/app.rs.
+  const UNSENT = new Set(['waiting_peer', 'needs_update', 'sending']);
   const PROGRESS_EVENT = 'voice-send-progress';
-  const FINAL_DELIVERY = new Set(['acknowledged', 'failed', 'expired']);
+  const ANDROID_EVENT = 'me55-voice';
+  const DRAFT_ID = 'voiceDraft'; // client_id of the Android draft, so a repeat after a restart is still a repeat.
 
   // Official VKCOM/icons, MIT, commit 750d7af55c69a1299923d6422b0f04c21fe60aaa:
   // voice_outline_28, play_28, pause_24, stop_24, delete_outline_28.
@@ -38,10 +46,30 @@
     limit: 'Достигнут предел длительности. Запись остановлена.',
     size: 'Достигнут предел размера. Запись остановлена.',
     hidden: 'Запись остановлена: приложение ушло в фон.',
+    call: 'Запись остановлена из-за звонка.',
+    focus: 'Запись остановлена: звук заняло другое приложение.',
+    recovered: 'Сохранилась неотправленная запись.',
+    cut: 'Запись оборвалась, сохранилась её часть.',
     track: 'Микрофон отключился. Записанное до этого сохранено.',
     error: 'Запись прервалась. Записанное до этого сохранено.',
     resend: 'Нужна новая отправка этого голосового.',
   });
+
+  // Android answers, see plans/VOICE_MESSAGES/reports/V2.md.
+  const START_REFUSED = Object.freeze({
+    background: 'Запись не началась: приложение ушло в фон. Попробуйте снова.',
+    call: 'Сейчас идёт звонок. Запишите голосовое после него.',
+    audio_focus: 'Звук занят другим приложением. Остановите его и попробуйте снова.',
+  });
+  function androidDenial({reason, canAskAgain}) {
+    if (START_REFUSED[reason]) return {text: START_REFUSED[reason]};
+    if (reason === 'busy') return {text: 'Сначала ответьте на запрос Android о доступе к микрофону.'};
+    if (reason === 'cancelled' || canAskAgain === true) return {text: 'Нет доступа к микрофону. Нажмите на микрофон ещё раз и разрешите доступ.'};
+    return {
+      text: 'Нет доступа к микрофону. ' + (canAskAgain === false ? 'Android больше не спросит: включите «Микрофон» в настройках приложения.' : 'Попробуйте ещё раз или включите «Микрофон» в настройках приложения.'),
+      settings: true,
+    };
+  }
 
   const clock = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
   const spoken = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)} мин ${s % 60} с`; };
@@ -53,8 +81,9 @@
   function newClientId() {
     return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   }
-  async function toBase64(blob) {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+  const bytesOf = async blob => new Uint8Array(await blob.arrayBuffer());
+  const fromBase64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  function toBase64(bytes) {
     let binary = '';
     for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     return btoa(binary);
@@ -64,7 +93,7 @@
     const format = formatFor(result?.mime || fallbackMime);
     if (!format) throw new Error('Формат голосового не поддерживается.');
     let data = result?.bytes ?? result?.bytes_b64 ?? result;
-    if (typeof data === 'string') data = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    if (typeof data === 'string') data = fromBase64(data);
     else if (Array.isArray(data)) data = Uint8Array.from(data);
     const size = data?.byteLength;
     if (!size) throw new Error('Файл голосового пуст.');
@@ -73,11 +102,10 @@
   }
 
   function mount(host) {
-    const {state, invoke, currentChat, chatByKey, sync, toast, icon} = host;
+    const {state, invoke, currentChat, chatByKey, sync, toast, icon, preferences, voiceStatus} = host;
     const $ = (selector, root = document) => root.querySelector(selector);
     const outbox = new Map();   // chat key -> the one unsent recording of that chat
-    const notes = new Map();    // chat key -> explanation shown above the composer
-    const progress = new Map(); // voice id -> {sent, total}
+    const notes = new Map();    // chat key -> {text, settings} shown above the composer
     let session = null;         // the one active recording
     let player = null;          // the one loaded audio file
     let focusedVoice = null;
@@ -116,6 +144,64 @@
     strip.hidden = true;
     document.body.append(announcer, strip);
 
+    // ---- Android: microphone session, interruptions and the recording draft.
+    // `window.ME55Voice` is injected by Kotlin and exists only there; this module
+    // is `window.ME55VoiceUI`.
+    const android = typeof window.ME55Voice?.recordingStarted === 'function' ? window.ME55Voice : null;
+    function native(method, ...args) {
+      try { return android?.[method](...args); } catch { return undefined; } // Recording goes on without the draft.
+    }
+    function nativeJson(method) {
+      try { return JSON.parse(native(method) || 'null'); } catch { return null; }
+    }
+    // One draft exists, in the memory of the Android process. Its calls run
+    // strictly in order: a container with a hole cannot be played.
+    let draftOwner = null, draftTurn = Promise.resolve(), draftChecked = !android;
+    const draftStep = run => { draftTurn = draftTurn.then(run).catch(() => {}); };
+    function beginDraft(current) {
+      if (!android) return;
+      draftOwner = current.clientId;
+      preferences.set(DRAFT_ID, current.clientId);
+      draftStep(() => { current.draftIndex = native('draftBegin', current.chat.key, current.mime) === true ? 0 : -1; });
+    }
+    function appendDraft(current, data) {
+      if (!android) return;
+      const durationMs = recordedMs(current);
+      draftStep(async () => {
+        if (current.draftIndex < 0) return;
+        const stored = native('draftAppend', current.draftIndex, toBase64(await bytesOf(data)), durationMs);
+        current.draftIndex = stored > 0 ? current.draftIndex + 1 : -1;
+      });
+    }
+    function dropDraft(clientId) {
+      if (draftOwner !== clientId) return; // The draft already belongs to a newer recording.
+      draftOwner = null;
+      draftStep(() => native('draftClear'));
+    }
+    // Android may recreate the page at any moment; offer what was recorded before.
+    function recoverDraft() {
+      if (draftChecked || state.booting || state.error) return;
+      draftChecked = true;
+      const info = nativeJson('draftInfo');
+      if (!info) return;
+      const chat = chatByKey(info.chat), mime = formatFor(info.mime), parts = [];
+      let size = 0;
+      while (size < info.bytes) {
+        const part = fromBase64(native('draftRead', size) || '');
+        if (!part.length) break;
+        parts.push(part);
+        size += part.length;
+      }
+      const known = preferences.get(DRAFT_ID, '');
+      const clientId = draftOwner = /^[0-9a-f]{32}$/.test(known) ? known : newClientId();
+      if (!chat || !mime || !size || size !== info.bytes || size > LIMITS.maxBytes || !(info.durationMs >= LIMITS.minDurationMs)) { dropDraft(clientId); return; }
+      outbox.set(chat.key, {
+        chat: snapshot(chat), blob: new Blob(parts, {type: mime}), mime, clientId, state: 'held', error: '', progress: null,
+        durationMs: Math.min(LIMITS.maxDurationMs, Math.round(info.durationMs)), reason: info.complete ? 'recovered' : 'cut',
+      });
+      if (visibleKey() !== chat.key) toast(`Сохранилась неотправленная запись. Она ждёт в разговоре «${chat.name}».`);
+    }
+
     // ---- where things are on screen
     function visibleKey() {
       return $('#composer') && ($('#app').clientWidth > 760 || state.detail) ? state.selected : null;
@@ -123,8 +209,8 @@
     function focusIn(key, selector) {
       if (visibleKey() === key) $(selector)?.focus({preventScroll: true});
     }
-    function setNote(key, text) {
-      if (text) notes.set(key, text); else notes.delete(key);
+    function setNote(key, text, settings = false) {
+      if (text) notes.set(key, {text, settings}); else notes.delete(key);
     }
     const snapshot = chat => ({key: chat.key, id: chat.id, group: !!chat.group, name: chat.name});
 
@@ -148,6 +234,7 @@
       if (error?.name === 'NotReadableError') return 'Микрофон занят другой программой. Закройте её и попробуйте снова.';
       return 'Не удалось включить микрофон. ' + errorText(error);
     }
+    const recordedMs = current => Math.min(LIMITS.maxDurationMs, Math.round(current.elapsed || performance.now() - current.startedAt));
     async function start() {
       const chat = currentChat();
       if (!chat) return;
@@ -157,7 +244,7 @@
       setNote(chat.key, problem);
       if (problem) { refresh(); return; }
       releasePlayer();
-      const current = session = {chat: snapshot(chat), phase: 'requesting', chunks: [], bytes: 0, elapsed: 0};
+      const current = session = {chat: snapshot(chat), clientId: newClientId(), phase: 'requesting', chunks: [], bytes: 0, elapsed: 0};
       buildPanel(current);
       refresh();
       current.panel.focus({preventScroll: true});
@@ -165,12 +252,23 @@
       try {
         stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}, video: false});
       } catch (error) {
-        if (session === current) abandon(current, microphoneProblem(error));
+        if (session !== current) return;
+        const denial = error?.name === 'NotAllowedError' && nativeJson('status')?.lastDenial;
+        if (denial) { const {text, settings} = androidDenial(denial); abandon(current, text, settings); }
+        else abandon(current, microphoneProblem(error));
         return;
       }
-      if (session !== current) { stopTracks(stream); return; } // Cancelled while the system was asking.
+      if (session !== current) { // Cancelled while the system was asking.
+        stopTracks(stream);
+        if (!session) native('recordingStopped');
+        return;
+      }
       current.stream = stream;
-      if (document.hidden) { abandon(current, 'Запись не началась: приложение ушло в фон. Попробуйте снова.'); return; }
+      if (document.hidden) { abandon(current, START_REFUSED.background); return; }
+      if (android) {
+        const answer = nativeJson('recordingStarted');
+        if (!answer?.ok) { abandon(current, START_REFUSED[answer?.reason] || 'Android не разрешил начать запись. Попробуйте снова.'); return; }
+      }
       try {
         current.mime = FORMATS.find(format => MediaRecorder.isTypeSupported(format));
         const recorder = current.recorder = new MediaRecorder(stream, {mimeType: current.mime, audioBitsPerSecond: LIMITS.bitsPerSecond});
@@ -178,12 +276,14 @@
           if (!event.data?.size || session !== current) return;
           current.chunks.push(event.data);
           current.bytes += event.data.size;
+          appendDraft(current, event.data);
           if (current.bytes >= LIMITS.maxBytes - LIMITS.sizeReserveBytes) stop(current, 'size');
         };
         // The recorder also stops by itself when its track ends.
         recorder.onstop = () => { current.elapsed ||= performance.now() - current.startedAt; finish(current, current.reason || 'track'); };
         recorder.onerror = () => stop(current, 'error');
         for (const track of stream.getAudioTracks()) track.addEventListener('ended', () => stop(current, 'track'));
+        beginDraft(current);
         recorder.start(LIMITS.chunkMs);
       } catch (error) {
         abandon(current, 'Не удалось начать запись. ' + errorText(error));
@@ -217,13 +317,15 @@
         try { if (current.recorder.state !== 'inactive') current.recorder.stop(); } catch { /* Already stopped. */ }
       }
       stopTracks(current.stream);
+      native('recordingStopped');
       current.hadFocus = current.panel.contains(document.activeElement);
       current.panel.remove();
       if (session === current) session = null;
     }
-    function abandon(current, note) {
+    function abandon(current, note, settings) {
       shut(current);
-      setNote(current.chat.key, note);
+      dropDraft(current.clientId);
+      setNote(current.chat.key, note, settings);
       if (note && visibleKey() !== current.chat.key) toast(note);
       refresh();
       if (current.hadFocus) focusIn(current.chat.key, '.voice-mic');
@@ -242,9 +344,10 @@
       if (blob.size > LIMITS.maxBytes) { abandon(current, 'Запись больше допустимого размера. Запишите короче.'); return; }
       shut(current);
       const item = {
-        chat: current.chat, blob, mime: current.mime, clientId: newClientId(), state: 'held', error: '', progress: null,
-        durationMs: Math.min(LIMITS.maxDurationMs, Math.round(current.elapsed)), reason,
+        chat: current.chat, blob, mime: current.mime, clientId: current.clientId, state: 'held', error: '', progress: null,
+        durationMs: recordedMs(current), reason,
       };
+      if (android) draftStep(() => { if (current.draftIndex > 0) native('draftFinish', item.durationMs); });
       outbox.set(key, item);
       if (reason === 'send') void send(item);
       else {
@@ -257,16 +360,37 @@
 
     // ---- sending. The same clientId and the same bytes go out on every retry.
     const localId = item => 'local:' + item.clientId;
+    let bridgeTurn = Promise.resolve();
+    // The same call for three carriers. Tauri on a desktop takes raw bytes. On
+    // Android it cannot read a request body, so the bytes travel as base64. The
+    // Ubuntu Touch bridge takes 64 KiB a request, so there the file goes in parts.
+    async function upload(item) {
+      const bytes = await bytesOf(item.blob);
+      const meta = {chat: {kind: item.chat.group ? 'group' : 'direct', id: item.chat.id}, client_id: item.clientId, mime: item.mime, duration_ms: item.durationMs};
+      if (!window.__TAURI_INTERNALS__) {
+        const turn = bridgeTurn.then(() => uploadInParts(meta, bytes)); // One at a time: the request rate is limited.
+        bridgeTurn = turn.catch(() => {});
+        return turn;
+      }
+      if (android || state.status?.platform === 'android') return invoke(COMMANDS.send, {...meta, bytes_b64: toBase64(bytes)});
+      return invoke(COMMANDS.send, bytes, {headers: {[META_HEADER]: JSON.stringify(meta)}});
+    }
+    async function uploadInParts(meta, bytes) {
+      const {client_id} = meta, size = Number((await invoke(COMMANDS.begin, {...meta, size: bytes.length}))?.part_bytes);
+      if (!Number.isSafeInteger(size) || size < 1) throw new Error('Узел не принял голосовое.');
+      for (let index = 0; index * size < bytes.length; index++) {
+        await invoke(COMMANDS.part, {client_id, index, bytes_b64: toBase64(bytes.subarray(index * size, (index + 1) * size))});
+        await new Promise(resolve => setTimeout(resolve, LIMITS.bridgePauseMs));
+      }
+      return invoke(COMMANDS.finish, {client_id});
+    }
     async function send(item) {
       if (item.state === 'sending') return;
       item.state = 'sending';
       item.error = '';
       refresh();
       try {
-        await invoke(COMMANDS.send, {
-          chat: {kind: item.chat.group ? 'group' : 'direct', id: item.chat.id},
-          client_id: item.clientId, bytes_b64: await toBase64(item.blob), mime: item.mime, duration_ms: item.durationMs,
-        });
+        await upload(item);
       } catch (error) {
         if (closed) return;
         item.state = 'failed';
@@ -275,6 +399,7 @@
         refresh();
         return;
       }
+      dropDraft(item.clientId);
       if (closed) return;
       outbox.delete(item.chat.key);
       announcer.textContent = 'Голосовое сохранено и поставлено в очередь';
@@ -284,6 +409,7 @@
     function discard(item) {
       if (item.state === 'sending') return;
       outbox.delete(item.chat.key);
+      dropDraft(item.clientId);
       refresh();
       focusIn(item.chat.key, '.voice-mic');
     }
@@ -291,10 +417,12 @@
       const sent = Number(payload?.sent_parts), total = Number(payload?.total_parts);
       if (!Number.isSafeInteger(sent) || !Number.isSafeInteger(total) || sent < 0 || total < 1 || sent > total) return;
       for (const item of outbox.values()) if (item.clientId === payload.client_id) item.progress = {sent, total};
-      if (typeof payload.voice_id === 'string') {
-        if (sent === total) progress.delete(payload.voice_id); else progress.set(payload.voice_id, {sent, total});
+      for (const {rows} of state.histories.values()) for (const row of rows) {
+        const delivery = row.is_own && row.voice?.voice_id === payload.voice_id && row.voice.delivery;
+        if (delivery && UNSENT.has(delivery.state)) Object.assign(delivery, {state: 'sending', sent_parts: sent, total_parts: total});
       }
       refresh();
+      if (sent === total) void sync(); // What became of it (stored by a keeper, delivered) is known to the node.
     }
     // The text flow puts the original text back into the composer; this is its voice twin.
     async function prepareResend(historyId) {
@@ -445,16 +573,23 @@
       const area = $('.composer-area'), item = outbox.get(key), note = notes.get(key);
       let tray = $('.voice-tray', area);
       if (!item && !note) { tray?.remove(); return; }
-      const signature = JSON.stringify([key, note, item && [item.clientId, item.state, item.error, item.progress]]);
+      const signature = JSON.stringify([key, note?.text, note?.settings, item && [item.clientId, item.state, item.error, item.progress]]);
       if (tray?.dataset.signature === signature) return;
       const focused = tray?.contains(document.activeElement) ? document.activeElement.dataset.voiceAction : null;
       if (!tray) { tray = element('div', 'voice-tray'); area.prepend(tray); }
       tray.dataset.signature = signature;
       const parts = [];
       if (note) {
-        const row = element('div', 'voice-note'), text = element('p', '', note);
+        const row = element('div', 'voice-note'), body = element('div', 'voice-note-body'), text = element('p', '', note.text);
         text.setAttribute('role', 'alert');
-        row.append(text, control('dismiss', 'Скрыть пояснение', icon('close')));
+        body.append(text);
+        if (note.settings) {
+          const open = element('button', 'secondary', 'Открыть настройки');
+          open.type = 'button';
+          open.dataset.voiceAction = 'settings';
+          body.append(open);
+        }
+        row.append(body, control('dismiss', 'Скрыть пояснение', icon('close')));
         parts.push(row);
       }
       if (item) {
@@ -474,8 +609,8 @@
       if (focused) $(`[data-voice-action=${focused}]`, tray)?.focus({preventScroll: true});
     }
 
-    // ---- message bubbles. app.js renders the article and takes its status line
-    // from the same DeliverySnapshot as text; only the bubble content changes here.
+    // ---- message bubbles. app.js renders the article with its status line and
+    // buttons; here the bubble gets a player and the status follows progress events.
     function voiceOf(message) {
       const voice = message?.voice;
       return voice && typeof voice.voice_id === 'string' && voice.voice_id && Number.isFinite(voice.duration_ms) && voice.duration_ms >= 0 ? voice : null;
@@ -494,16 +629,11 @@
           bubble.classList.add('voice-bubble');
           if (voice.ready === false) $('.voice-play', node).disabled = true;
           bubble.replaceChildren(node);
-          const resend = $('[data-action=prepare-resend]', article);
-          if (resend) { delete resend.dataset.action; resend.dataset.voiceAction = 'resend'; resend.textContent = 'Вернуть запись для отправки'; }
+          if (voice.ready === false) $('.message-meta', article).append(element('span', 'voice-progress', 'Голосовое ещё загружается'));
           changed = true;
         }
-        if (FINAL_DELIVERY.has(message.delivery?.state)) progress.delete(voice.voice_id);
-        const sent = message.is_own && progress.get(voice.voice_id);
-        const text = voice.ready === false ? 'Голосовое ещё загружается' : sent ? `Передано частей: ${sent.sent} из ${sent.total}` : '';
-        let label = $('.voice-progress', article);
-        if (!text) label?.remove();
-        else { if (!label) { label = element('span', 'voice-progress'); $('.message-meta', article).append(label); } setText(label, text); }
+        const status = voice.delivery && $('[data-voice-status]', article);
+        if (status) setText(status, voiceStatus(voice, key.startsWith('g:')));
       }
       if (!changed) return;
       if (atBottom) scroller.scrollTop = scroller.scrollHeight;
@@ -515,7 +645,7 @@
 
     function dropMissingChats() {
       if (state.booting || state.error) return;
-      for (const [key, item] of outbox) if (item.state !== 'sending' && !chatByKey(key)) outbox.delete(key);
+      for (const [key, item] of outbox) if (item.state !== 'sending' && !chatByKey(key)) { outbox.delete(key); dropDraft(item.clientId); }
       if (session && !chatByKey(session.chat.key)) {
         const current = session;
         abandon(current, '');
@@ -524,6 +654,7 @@
     }
     function refresh() {
       if (closed) return;
+      recoverDraft();
       dropMissingChats();
       const form = $('#composer'), key = visibleKey(), inComposer = !!session && session.chat.key === key;
       if (form) {
@@ -558,6 +689,7 @@
       'send-held': (el, item) => item && send(item),
       discard: (el, item) => item && discard(item),
       dismiss: () => { setNote(state.selected, ''); refresh(); focusIn(state.selected, '.voice-mic'); },
+      settings: () => { if (native('openSettings') !== true) toast('Не удалось открыть настройки. Откройте их вручную: Настройки Android → Приложения → ME55.'); },
       resend: el => prepareResend(el.dataset.historyId),
       play: el => play(el.closest('.voice-player').dataset.voiceId),
     };
@@ -571,6 +703,12 @@
     document.addEventListener('pointerdown', () => { focusedVoice = null; });
     document.addEventListener('visibilitychange', () => { if (document.hidden && session) stop(session, 'hidden'); });
     window.addEventListener('resize', refresh);
+    // Android cut the microphone: keep what is recorded, never resume by itself.
+    // A refusal (`permission-denied`) is read from status() where getUserMedia fails.
+    window.addEventListener(ANDROID_EVENT, event => {
+      const {type, reason} = event.detail || {};
+      if (type === 'interrupted' && session) stop(session, {call: 'call', audio_focus: 'focus'}[reason] || 'hidden');
+    });
 
     const observer = new MutationObserver(refresh);
     observer.observe($('#app'), {childList: true, subtree: true, attributes: true, attributeFilter: ['class']});
@@ -588,5 +726,5 @@
     refresh();
   }
 
-  window.ME55Voice = Object.freeze({mount, LIMITS, FORMATS});
+  window.ME55VoiceUI = Object.freeze({mount, LIMITS, FORMATS});
 })();

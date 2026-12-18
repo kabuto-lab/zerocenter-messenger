@@ -144,6 +144,36 @@
       "source": "packages/icons/src/svg/28/edit_outline_28.svg",
       "file": "assets/vk/edit_outline_28.svg",
       "sha256": "a98e8e7f535e56dc74d7a01de1fbe0f087be7088e9331b6315e69ae3890cd370"
+    },
+    "microphone": {
+      "source": "packages/icons/src/svg/28/voice_outline_28.svg",
+      "file": "voice.js",
+      "inline": true,
+      "sha256": "3f0f7e6ba389ddd9ef69a9ed1e1d39cc52670c537301940c02a814aa5c47ba37"
+    },
+    "play": {
+      "source": "packages/icons/src/svg/28/play_28.svg",
+      "file": "voice.js",
+      "inline": true,
+      "sha256": "81b77405bf25c57483366bcdaa38d49df7315c6a381271b2bc2795a78be93ef5"
+    },
+    "pause": {
+      "source": "packages/icons/src/svg/24/pause_24.svg",
+      "file": "voice.js",
+      "inline": true,
+      "sha256": "0d8b1c142285aa4bf38a25af95e220f179a8445bfa12cae1cc93128467474ffd"
+    },
+    "stop": {
+      "source": "packages/icons/src/svg/24/stop_24.svg",
+      "file": "voice.js",
+      "inline": true,
+      "sha256": "b3688135b6c43ed473e4868b9254309f2b8b6bad258a5ef7a3d73cb985127e2b"
+    },
+    "delete": {
+      "source": "packages/icons/src/svg/28/delete_outline_28.svg",
+      "file": "voice.js",
+      "inline": true,
+      "sha256": "84905a5a6e137802e13c4cb8b818ff1cf524601bcba53acc16cae57efd52110c"
     }
   },
   "font": {

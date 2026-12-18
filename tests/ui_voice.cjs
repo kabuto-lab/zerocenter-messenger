@@ -170,8 +170,8 @@ async function boot(options = {}) {
     removeAttribute(name) { if (name === 'src') this.src = ''; }
     load() {}
   }
-  const api = async (command, params) => {
-    calls.push({command, params});
+  const api = async (command, params, settings) => {
+    calls.push({command, params, settings});
     if (handlers[command]) return handlers[command](params);
     const defaults = {
       get_runtime_status: {phase: 'running', generation: 1}, ensure_node: {phase: 'running'}, get_peer_id: 'self', get_contacts: contacts, get_groups: groups,
@@ -183,8 +183,10 @@ async function boot(options = {}) {
     return structuredClone(typeof defaults[command] === 'function' ? defaults[command]() : defaults[command]);
   };
   const later = (run, ms, repeat) => { timers.set(++timerId, {run, at: time + (ms || 0), repeat}); return timerId; };
-  const windowTarget = new Target(), storage = new Map();
+  const windowTarget = new Target(), storage = options.storage || new Map();
   const window = {
+    // Tauri defines this object, the Ubuntu Touch bridge does not.
+    ...(options.bridge ? {} : {__TAURI_INTERNALS__: {}}), ...(options.android ? {ME55Voice: options.android} : {}),
     __TAURI__: {core: {invoke: api}, event: {listen: async (name, run) => { events[name] = run; return () => { unlistened++; }; }}},
     history: {pushState() {}}, addEventListener: (n, f) => windowTarget.addEventListener(n, f),
   };
@@ -211,7 +213,9 @@ async function boot(options = {}) {
   const ui = {
     $, document, calls, streams, recorders, audios, urls, events, handlers, messages, contacts, options, context, window: windowTarget, dom,
     run: code => vm.runInContext(code, context), urlPeak: () => urlPeak, unlistened: () => unlistened, timers,
-    sent: () => calls.filter(c => c.command === 'send_voice_message').map(c => c.params),
+    // One shape for both Tauri carriers: raw bytes with a header, or JSON on Android.
+    sent: () => calls.filter(c => c.command === 'send_voice_message').map(({params, settings}) => ArrayBuffer.isView(params)
+      ? {...JSON.parse(settings.headers['me55-voice']), bytes_b64: Buffer.from(params).toString('base64')} : JSON.parse(JSON.stringify(params))),
     async advance(ms) {
       const end = time + ms;
       for (;;) {
@@ -237,10 +241,39 @@ async function boot(options = {}) {
   await ui.open('d:anna');
   return ui;
 }
+// What VoiceDeliveryDto looks like for our own recording.
+const delivery = (state, extra = {}) => ({state, sent_parts: 0, total_parts: 8, delivered_to: 0, recipients: 1, error_code: null, ...extra});
+// The Kotlin side of `window.ME55Voice`: same answers and the same refusals as VoiceDraft.kt.
+function kotlin(settings = {}) {
+  const log = [], self = {
+    log, draft: null, lastDenial: null, start: {ok: true}, ...settings,
+    status() { return JSON.stringify({v: 1, granted: !self.lastDenial, recording: false, lastDenial: self.lastDenial}); },
+    recordingStarted() { log.push('started'); return JSON.stringify(self.start); },
+    recordingStopped() { log.push('stopped'); },
+    openSettings() { log.push('settings'); return self.settingsOpen !== false; },
+    draftBegin(chat, mime) { log.push('begin'); if (!/^[A-Za-z0-9:._-]{1,200}$/.test(chat)) return false; self.draft = {chat, mime, parts: [], durationMs: 0, complete: false}; return true; },
+    draftAppend(index, text, durationMs) {
+      const d = self.draft, bytes = Buffer.from(text, 'base64');
+      if (self.full || !d || d.complete || index !== d.parts.length || !bytes.length || durationMs < d.durationMs) { log.push('refused'); return -1; }
+      d.parts.push(bytes); d.durationMs = durationMs; return Buffer.concat(d.parts).length;
+    },
+    draftFinish(durationMs) { const d = self.draft; if (!d || !d.parts.length || durationMs < d.durationMs) { log.push('refused'); return false; } d.durationMs = durationMs; d.complete = true; return true; },
+    draftInfo() { const d = self.draft; return d?.parts.length ? JSON.stringify({chat: d.chat, mime: d.mime, bytes: Buffer.concat(d.parts).length, chunks: d.parts.length, durationMs: d.durationMs, complete: d.complete}) : 'null'; },
+    draftRead(offset) { return self.draft ? Buffer.concat(self.draft.parts).subarray(offset, offset + 4).toString('base64') : ''; },
+    draftClear() { self.draft = null; },
+  };
+  return self;
+}
+const interrupt = async (ui, reason) => { ui.window.fire('me55-voice', {detail: {v: 1, type: 'interrupted', reason}}); await flush(); };
 const voiceRow = (id, extra = {}, voice = {}) => ({id, is_own: false, sender: 'anna', content: 'Голосовое сообщение', timestamp: now, expires_at: now + 3600, voice: {voice_id: 'v' + id, duration_ms: 42000, mime: 'audio/webm;codecs=opus', ...voice}, ...extra});
 
 // ---------------------------------------------------------------- tests
 const tests = {
+  async 'CSP allows blob: for media only'() {
+    const policy = JSON.parse(fs.readFileSync(path.join(__dirname, '../tauri.conf.json'), 'utf8')).app.security.csp.split(';').map(part => part.trim());
+    assert.ok(policy.includes("media-src 'self' blob:")); assert.ok(policy.includes("script-src 'self'"));
+    assert.equal(policy.filter(part => part.includes('blob:')).length, 1);
+  },
   async 'one line in app.js loads the module; microphone replaces send only while the text is empty'() {
     const ui = await boot(), form = ui.$('#composer');
     assert.equal(files['app.js'].match(/voice\.js/g).length, 1);
@@ -402,22 +435,143 @@ const tests = {
     gate.resolve(null); await until(() => !ui.$('.voice-item'), 'done');
     await ui.record(); await ui.act('stop'); await ui.act('discard'); assert.equal(ui.tray(), ''); assert.equal(ui.sent().length, 1);
   },
-  async 'bubble keeps the DeliverySnapshot status of text and never says read'() {
-    const ui = await boot(), delivery = {state: 'acknowledged', expires_at: now + 3600};
-    ui.messages.anna = [voiceRow(1, {is_own: true, delivery}), voiceRow(2, {is_own: true, voice: undefined, content: 'текст', delivery}), voiceRow(3, {}, {ready: false}), voiceRow(4, {content: 'старая запись'}, {voice_id: null})];
+  async 'bubble shows the voice status of the node and never says read'() {
+    const ui = await boot(), text = {state: 'acknowledged', expires_at: now + 3600};
+    // A DeliverySnapshot beside the voice belongs to one part or a stub and is not shown.
+    ui.messages.anna = [voiceRow(1, {is_own: true, delivery: {state: 'failed', expires_at: now + 3600}}, {delivery: delivery('acknowledged')}), voiceRow(2, {is_own: true, voice: undefined, content: 'текст', delivery: text}), voiceRow(3, {}, {ready: false}), voiceRow(4, {content: 'старая запись'}, {voice_id: null})];
     await ui.open('d:anna');
     const article = id => ui.$(`[data-message-id="${id}"]`);
-    assert.match(article(1).querySelector('.status-label').textContent, /Получено устройством/);
-    assert.equal(article(1).querySelector('.status-label').textContent, article(2).querySelector('.status-label').textContent);
+    assert.equal(article(1).querySelector('.status-label').textContent, 'Доставлено'); assert.equal(article(1).querySelectorAll('.message-meta button').length, 0);
+    assert.match(article(2).querySelector('.status-label').textContent, /Получено устройством/);
     assert.equal(article(1).querySelector('.voice-time').textContent, '0:42'); assert.equal(article(2).querySelector('.bubble').textContent, 'текст');
     assert.match(article(1).querySelector('.voice-play').getAttribute('aria-label'), /0 мин 42 с/);
     assert.ok(article(3).querySelector('.voice-play').disabled); assert.match(article(3).textContent, /ещё загружается/);
     assert.equal(article(4).querySelector('.bubble').textContent, 'старая запись');
     assert.doesNotMatch(ui.$('#message-wrap').textContent, /прочитано/i);
-    ui.messages.anna[0].delivery.state = 'sending'; await ui.run('sync()'); await flush();
-    ui.events['voice-send-progress']({payload: {voice_id: 'v1', sent_parts: 3, total_parts: 8}}); await flush(); assert.match(article(1).textContent, /Передано частей: 3 из 8/);
-    ui.events['voice-send-progress']({payload: {voice_id: 'v1', sent_parts: 9, total_parts: 8}}); await flush(); assert.match(article(1).textContent, /3 из 8/);
-    ui.messages.anna[0].delivery.state = 'acknowledged'; await ui.run('sync()'); await flush(); assert.doesNotMatch(article(1).textContent, /Передано/);
+    const event = async payload => { ui.events['voice-send-progress']({payload}); await flush(); };
+    ui.messages.anna[0].voice.delivery = delivery('waiting_peer'); await ui.run('sync()'); await flush(); assert.match(article(1).textContent, /Ждём собеседника/);
+    await event({client_id: 'x', voice_id: 'v1', sent_parts: 3, total_parts: 8}); assert.match(article(1).textContent, /Передано 3 из 8/);
+    await event({voice_id: 'v1', sent_parts: 9, total_parts: 8}); assert.match(article(1).textContent, /3 из 8/);
+    await event({voice_id: 'v3', sent_parts: 1, total_parts: 8}); assert.doesNotMatch(article(3).textContent, /Передано/);
+    ui.messages.anna[0].voice.delivery = delivery('in_mailbox', {sent_parts: 8}); // The last part makes the page ask the node.
+    await event({voice_id: 'v1', sent_parts: 8, total_parts: 8}); assert.match(article(1).textContent, /В хранилище/);
+    await event({voice_id: 'v1', sent_parts: 2, total_parts: 8}); assert.match(article(1).textContent, /В хранилище/, 'a late event must not move the status back');
+    ui.messages.anna[0].voice.delivery = delivery('acknowledged'); await ui.run('sync()'); await flush(); assert.doesNotMatch(article(1).textContent, /Передано|хранилище/);
+  },
+  async 'group status counts recipients; failed recording is repeated by its key, without its bytes'() {
+    const ui = await boot(), row = state => [voiceRow(1, {is_own: true}, {voice_id: '42', delivery: state})];
+    const status = () => ui.$('[data-message-id="1"] .status-label').textContent;
+    for (const [state, text] of [
+      [delivery('acknowledged', {recipients: 3, delivered_to: 3}), 'Доставлено 3 из 3'], [delivery('in_mailbox', {recipients: 3, delivered_to: 2}), 'Доставлено 2 из 3 · в хранилище'],
+      [delivery('needs_update', {recipients: 3}), 'Нужна новая версия у участников'], [delivery('sending', {recipients: 3, sent_parts: 5, total_parts: 24}), 'Передано 5 из 24'],
+    ]) { ui.messages.team = row(state); await ui.open('g:team'); assert.equal(status(), text); }
+    ui.messages.team = row(delivery('failed', {recipients: 3, delivered_to: 2, error_code: 'retry_exhausted'})); await ui.open('g:team');
+    assert.equal(status(), 'Доставлено 2 из 3 · ошибка отправки');
+    const gate = deferred(); ui.handlers.retry_voice = () => gate.promise;
+    const button = ui.$('[data-message-id="1"] .message-meta button'); button.emit('click'); button.emit('click'); await flush();
+    const retries = ui.calls.filter(c => c.command === 'retry_voice'); assert.equal(retries.length, 1); assert.equal(JSON.stringify(retries[0].params), '{"voice_id":"42"}');
+    ui.messages.team = row(delivery('sending', {recipients: 3, delivered_to: 2, sent_parts: 16, total_parts: 24})); gate.resolve(null); await flush();
+    assert.equal(status(), 'Доставлено 2 из 3 · передано 16 из 24'); assert.equal(ui.sent().length, 0);
+    ui.handlers.retry_voice = () => { throw new Error('<img src=x> нет связи'); }; ui.messages.team = row(delivery('failed')); await ui.open('g:team');
+    await ui.click('[data-message-id="1"] .message-meta button'); assert.match(ui.toast(), /<img src=x> нет связи/);
+  },
+  async 'values inside the voice field are never markup'() {
+    const ui = await boot(), evil = '"><img src=x onerror=1>';
+    ui.messages.anna = [voiceRow(1, {is_own: true, content: evil}, {voice_id: evil, delivery: delivery('failed', {error_code: evil, sent_parts: evil, total_parts: evil})}), voiceRow(2, {}, {duration_ms: evil}), voiceRow(3, {is_own: true}, {delivery: delivery(evil)})];
+    await ui.open('d:anna'); assert.equal(ui.document.querySelectorAll('img').length, 0);
+    ui.handlers.retry_voice = () => null; await ui.click('[data-message-id="1"] .message-meta button');
+    assert.equal(ui.calls.find(c => c.command === 'retry_voice').params.voice_id, evil); assert.equal(ui.document.querySelectorAll('img').length, 0);
+  },
+  async 'desktop sends raw bytes with the metadata beside them'() {
+    const ui = await boot(); await ui.record(); await ui.act('finish'); await until(() => ui.sent().length === 1, 'send');
+    const {params, settings} = ui.calls.find(c => c.command === 'send_voice_message');
+    assert.ok(ArrayBuffer.isView(params)); assert.equal(params.length, 103); assert.equal(JSON.stringify(Object.keys(settings.headers)), '["me55-voice"]');
+    assert.match(settings.headers['me55-voice'], /^[\x20-\x7e]+$/, 'a header cannot carry anything else');
+  },
+  async 'bridge: parts fit one request, go in order, one file at a time; a retry starts over with the same id'() {
+    const ui = await boot({bridge: true}), LIMIT = 64 * 1024, uploads = new Map(), done = []; let active = null, breakAt = 1;
+    ui.handlers.voice_upload_begin = p => { assert.equal(active, null, 'uploads must not interleave'); active = p.client_id; uploads.set(p.client_id, {...p, bytes: []}); return {part_bytes: 45000}; };
+    ui.handlers.voice_upload_part = p => {
+      assert.ok(JSON.stringify({id: 999999, method: 'voice_upload_part', params: p}).length <= LIMIT);
+      const u = uploads.get(p.client_id); assert.equal(p.index, u.bytes.length);
+      if (breakAt === p.index) { breakAt = -1; active = null; throw new Error('bridge disconnected'); }
+      u.bytes.push(Buffer.from(p.bytes_b64, 'base64')); return {received: 0};
+    };
+    ui.handlers.voice_upload_finish = p => { const u = uploads.get(p.client_id); active = null; assert.equal(Buffer.concat(u.bytes).length, u.size); done.push(u); return 5; };
+    const settle = async (check, what) => { for (let i = 0; i < 200 && !check(); i++) await ui.advance(40); assert.ok(check(), what); };
+    await ui.act('start'); ui.recorders[0].chunk(100000, 5); await ui.advance(2000); await ui.act('finish'); await settle(() => /не отправлено/.test(ui.tray()), 'failure');
+    assert.match(ui.tray(), /bridge disconnected/); assert.equal(done.length, 0);
+    await ui.open('g:team'); await ui.act('start'); ui.recorders[1].chunk(50000, 6); await ui.advance(1000); await ui.act('finish');
+    await ui.open('d:anna'); await ui.act('send-held'); await settle(() => done.length === 2, 'both uploads');
+    assert.deepEqual(done.map(u => [u.chat.kind, u.size, u.bytes.length, u.mime]), [['group', 50003, 2, 'audio/webm;codecs=opus'], ['direct', 100003, 3, 'audio/webm;codecs=opus']]);
+    const begins = ui.calls.filter(c => c.command === 'voice_upload_begin').map(c => c.params);
+    assert.equal(begins[0].client_id, begins[2].client_id); assert.equal(begins[0].duration_ms, 2000); assert.equal(ui.sent().length, 0); await flush(); assert.equal(ui.tray(), '');
+  },
+  async 'bridge: requests stay well below the rate limit'() {
+    const ui = await boot({bridge: true}); let parts = 0;
+    ui.handlers.voice_upload_begin = () => ({part_bytes: 45000}); ui.handlers.voice_upload_part = () => { parts++; return {}; }; ui.handlers.voice_upload_finish = () => 5;
+    await ui.act('start'); ui.recorders[0].chunk(900000); await ui.advance(2000); await ui.act('finish'); await flush();
+    for (let i = 0; i < 20; i++) await ui.advance(10); // 200 ms
+    assert.ok(parts >= 4 && parts <= 8, `${parts} parts in 200 ms`);
+  },
+  async 'android: the Kotlin object keeps its name; bytes travel as JSON, the session is reported and the draft cleared'() {
+    const android = kotlin(), ui = await boot({android, platform: 'android'});
+    assert.equal(ui.run('window.ME55Voice'), android); assert.equal(typeof ui.run('window.ME55VoiceUI.mount'), 'function');
+    await ui.record(); assert.equal(android.draft.chat, 'd:anna'); assert.equal(android.draft.mime, 'audio/webm;codecs=opus'); assert.ok(!android.log.includes('stopped'));
+    const gate = deferred(); ui.handlers.send_voice_message = () => gate.promise; await ui.act('finish'); await until(() => ui.sent().length === 1, 'send');
+    assert.ok(android.draft.complete, 'kept until the node has stored the recording'); assert.equal(android.log.at(-1), 'stopped');
+    const call = ui.calls.find(c => c.command === 'send_voice_message'); assert.equal(call.settings, undefined); assert.equal(Buffer.from(call.params.bytes_b64, 'base64').length, 103);
+    assert.deepEqual(Buffer.concat(android.draft.parts), Buffer.from(call.params.bytes_b64, 'base64'));
+    gate.resolve(1); await until(() => !ui.$('.voice-item'), 'done'); await flush(); assert.equal(android.draft, null);
+    for (const end of ['cancel', 'discard']) { await ui.record(); if (end === 'discard') await ui.act('stop'); await flush(); assert.ok(android.draft); await ui.act(end); await flush(); assert.equal(android.draft, null); assert.equal(android.log.at(-1), 'stopped'); }
+    assert.ok(!android.log.includes('refused'));
+  },
+  async 'android: an interruption keeps the recording and says why; it does not resume'() {
+    for (const [reason, text] of [['background', /ушло в фон/], ['call', /из-за звонка/], ['audio_focus', /другое приложение/]]) {
+      const android = kotlin(), ui = await boot({android, platform: 'android'});
+      await ui.record(); await interrupt(ui, reason); assert.ok(ui.idle()); assert.match(ui.tray(), text); assert.equal(ui.sent().length, 0); assert.ok(android.draft.complete);
+      await interrupt(ui, reason); assert.equal(ui.recorders.length, 1);
+      ui.window.fire('me55-voice', {detail: null}); await flush();
+    }
+  },
+  async 'android: refusals explain themselves and open the settings only when that can help'() {
+    for (const [denial, text, settings] of [
+      [{reason: 'denied', canAskAgain: true}, /ещё раз/, false], [{reason: 'denied', canAskAgain: false}, /больше не спросит/, true], [{reason: 'denied', canAskAgain: null}, /Попробуйте ещё раз или включите/, true],
+      [{reason: 'cancelled', canAskAgain: true}, /ещё раз/, false], [{reason: 'busy', canAskAgain: true}, /ответьте на запрос/, false], [{reason: 'call', canAskAgain: true}, /звонок/, false], [{reason: 'background', canAskAgain: true}, /в фон/, false],
+    ]) {
+      const android = kotlin({lastDenial: denial}), ui = await boot({android, platform: 'android', microphone: async () => { throw named('NotAllowedError'); }});
+      await ui.act('start'); assert.match(ui.note(), text); assert.equal(!!ui.$('[data-voice-action=settings]'), settings); assert.ok(ui.idle());
+      if (settings) { await ui.act('settings'); assert.equal(android.log.at(-1), 'settings'); android.settingsOpen = false; await ui.act('settings'); assert.match(ui.toast(), /Не удалось открыть настройки/); }
+    }
+    for (const [reason, text] of [['call', /звонок/], ['audio_focus', /Звук занят/], ['unavailable', /не разрешил/]]) {
+      const android = kotlin({start: {ok: false, reason}}), ui = await boot({android, platform: 'android'});
+      await ui.act('start'); assert.match(ui.note(), text); assert.ok(ui.idle()); assert.equal(ui.recorders.length, 0); assert.equal(android.draft, null);
+    }
+  },
+  async 'android: a recreated page offers the draft; the same recording keeps its id'() {
+    const android = kotlin(), storage = new Map(), options = {android, storage, platform: 'android'};
+    let ui = await boot(options); ui.handlers.send_voice_message = () => new Promise(() => {}); // The page dies before the answer.
+    await ui.record(); await ui.act('finish'); await until(() => ui.sent().length === 1, 'send'); const first = ui.sent()[0]; ui.window.fire('pagehide', {}); await flush();
+    ui = await boot(options); assert.match(ui.tray(), /неотправленная запись/); await ui.act('send-held'); await until(() => ui.sent().length === 1 && !ui.$('.voice-item'), 'second send'); await flush();
+    assert.deepEqual(ui.sent()[0], first, 'the node must see a repeat, not a second message'); assert.equal(android.draft, null);
+    // Cut in the middle of a recording, in a chat that is not on screen.
+    await ui.open('d:boris'); await ui.record(); await ui.advance(1000); ui.window.fire('pagehide', {}); await flush(); assert.equal(android.draft.complete, false);
+    android.draft.durationMs = 3000; ui = await boot(options); assert.equal(ui.tray(), ''); await ui.open('d:boris'); assert.match(ui.tray(), /сохранилась её часть/);
+    await ui.act('discard'); await flush(); assert.equal(android.draft, null);
+    // Reading stops before the declared end: a file with a missing tail is not offered.
+    android.draft = {chat: 'd:anna', mime: 'audio/webm;codecs=opus', parts: [Buffer.from('abcdefgh')], durationMs: 5000, complete: true};
+    const read = android.draftRead; android.draftRead = offset => offset ? '' : read(offset); ui = await boot(options); await flush(); android.draftRead = read;
+    assert.equal(ui.tray(), ''); assert.equal(android.draft, null);
+    // Nothing to offer: unknown chat, too short.
+    for (const draft of [{chat: 'd:gone', durationMs: 5000}, {chat: 'd:anna', durationMs: 100}]) {
+      android.draft = {mime: 'audio/webm;codecs=opus', parts: [Buffer.from('abc')], complete: true, ...draft}; ui = await boot(options); await flush(); assert.equal(ui.tray(), ''); assert.equal(android.draft, null);
+    }
+  },
+  async 'android: a full or foreign draft does not disturb the recording'() {
+    const android = kotlin({full: true}), ui = await boot({android, platform: 'android'});
+    await ui.record(); ui.recorders[0].chunk(); await flush(); assert.equal(android.log.filter(x => x === 'refused').length, 1, 'no more chunks after a refusal');
+    await ui.act('stop'); android.full = false; await ui.open('d:boris'); await ui.record(); await flush(); assert.equal(android.draft.chat, 'd:boris');
+    await ui.open('d:anna'); await ui.act('discard'); await flush(); assert.equal(android.draft.chat, 'd:boris', 'the draft belongs to the newer recording');
   },
   async 'playback: play, pause, progress, re-render, end; one file at a time, every URL released'() {
     const ui = await boot(); ui.messages.anna = [voiceRow(1), voiceRow(2)]; await ui.open('d:anna');
@@ -456,7 +610,7 @@ const tests = {
     await ui.act('discard'); assert.equal(ui.urls.size, 0);
   },
   async 'a message that needs a new send returns the recording, not its placeholder text'() {
-    const ui = await boot(); ui.messages.anna = [voiceRow(5, {is_own: true, delivery: {state: 'failed', expires_at: now + 3600, error_code: 'expired_prekey'}})]; await ui.open('d:anna');
+    const ui = await boot(); ui.messages.anna = [voiceRow(5, {is_own: true}, {delivery: delivery('failed', {error_code: 'expired_prekey'})})]; await ui.open('d:anna');
     ui.handlers.get_voice_blob = () => ({bytes: [4, 5]}); await ui.type('мой текст'); await ui.act('resend');
     assert.equal(ui.$('#message-input').value, 'мой текст'); assert.equal(ui.sent().length, 0); assert.match(ui.tray(), /Нужна новая отправка/);
     await ui.act('send-held'); await until(() => ui.sent().length === 1, 'send'); assert.equal(ui.sent()[0].bytes_b64, btoa('\x04\x05')); assert.equal(ui.sent()[0].duration_ms, 42000);
