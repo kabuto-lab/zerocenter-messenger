@@ -22,9 +22,9 @@ const state = {
 const app=$('#app');
 let toastTimer,returnFocus,syncing=null,syncAgain=false;
 const unlisteners=[];
-function invoke(command,params={}) {
+function invoke(command,params={},options) {
   const api=window.__TAURI__?.core;
-  return api?.invoke ? api.invoke(command,params) : Promise.reject(new Error('Для переписки запустите приложение ME55. В браузере узел не подключён.'));
+  return api?.invoke ? api.invoke(command,params,options) : Promise.reject(new Error('Для переписки запустите приложение ME55. В браузере узел не подключён.'));
 }
 function keyFor(group,id){return(group?'g:':'d:')+id;}
 function allChats(){return[...state.contacts,...state.groups];}
@@ -101,9 +101,44 @@ function renderInbox(){
   renderRows();
 }
 const resendRequiredCodes=new Set(['protocol_upgrade_requires_resend','session_replaced_requires_resend','expired_prekey','unknown_prekey_generation','pq_policy_requires_resend']);
+// One line for our own recording, direct or group. The node sums up all recipients
+// in voice.delivery; there is no "read" or "listened" state.
+function voiceStatus(voice,group){
+  const delivery=voice.delivery,count=value=>Number.isSafeInteger(value)&&value>0?value:0;
+  const total=count(delivery.total_parts),sent=Math.min(total,count(delivery.sent_parts));
+  const recipients=count(delivery.recipients),delivered=Math.min(recipients,count(delivery.delivered_to));
+  const partly=recipients>1?`Доставлено ${delivered} из ${recipients}`:'';
+  const label={
+    waiting_peer:group?'Ждём участников':'Ждём собеседника',
+    needs_update:group?'Нужна новая версия у участников':'Нужна новая версия у собеседника',
+    sending:total?`Передано ${sent} из ${total}`:'Отправляется',
+    in_mailbox:'В хранилище',acknowledged:partly||'Доставлено',
+    failed:resendRequiredCodes.has(delivery.error_code)?'Нужна новая отправка':'Ошибка отправки',expired:'Срок отправки истёк',
+  }[delivery.state]||'Сохранено на устройстве';
+  return delivery.state!=='acknowledged'&&partly&&delivered?`${partly} · ${label[0].toLocaleLowerCase()}${label.slice(1)}`:label;
+}
+function voiceDelivery(message,group){
+  const {delivery,voice_id}=message.voice,failed=delivery.state==='failed'&&message.expires_at>Date.now()/1000;
+  const title=delivery.state==='acknowledged'?'Запись сохранена на устройстве получателя. Это не отметка о прослушивании.':`Состояние отправки. Отсутствие подтверждения не доказывает, что голосовое не получено.${delivery.error_code?` Код: ${delivery.error_code}`:''}`;
+  const retry=!failed?'':resendRequiredCodes.has(delivery.error_code)
+    ?`<button class="secondary" data-voice-action="resend" data-history-id="${esc(message.id)}">Вернуть запись для отправки</button>`
+    :`<button class="secondary" data-action="retry-voice" data-voice-key="${esc(voice_id)}">Повторить отправку</button>`;
+  return`<span class="status-label" title="${esc(title)}">${icon(delivery.state==='acknowledged'?'check':'clock')}<span data-voice-status="">${esc(voiceStatus(message.voice,group))}</span></span>${retry}`;
+}
+// The node still holds the recording: only its key goes back, the bytes stay the same.
+async function retryVoice(voiceId){
+  const chat=currentChat();if(!chat)return;
+  const message=state.histories.get(chat.key)?.rows.find(m=>m.is_own&&m.voice?.voice_id===voiceId);
+  if(message?.voice.delivery?.state!=='failed')return;
+  const operation=`retry:voice:${voiceId}`;if(state.pending.has(operation))return;
+  state.pending.add(operation);
+  try{await invoke('retry_voice',{voice_id:voiceId});await loadThread(chat.key);}
+  finally{state.pending.delete(operation);}
+}
 function messageDelivery(message,group=false){
+  if(message.voice?.delivery)return voiceDelivery(message,group);
   const saved=`<span class="status-label" title="Сохранено на вашем устройстве. Получение и прочтение здесь не подтверждаются.">${icon('clock')}Сохранено на устройстве</span>`;
-  if(group||!message.delivery)return saved;
+  if(group||message.voice||!message.delivery)return saved;
   const delivery=message.delivery;
   const labels={queued:'В очереди',awaiting_keys:'Ожидает ключей',sending:'Ожидает подтверждения',waiting_dependency:'Ожидает данных сеанса',acknowledged:'Получено устройством',failed:'Получение не подтверждено',expired:'Срок отправки истёк'};
   const label=labels[delivery.state];if(!label)return saved;
@@ -625,6 +660,7 @@ async function submitForm(form,submitter){
 }
 async function action(name,element=null){
   if(name==='retry-message'||name==='prepare-resend'){await retryMessage(element?.dataset.historyId,name==='prepare-resend');return;}
+  if(name==='retry-voice'){await retryVoice(element?.dataset.voiceKey);return;}
   if(name==='transport-settings'){await openTransportSettings();return;}
   if(name==='retry-transport'){await retryTransport();return;}
   if(name==='back'){saveDraft();state.viewGeneration++;state.detail=false;app.classList.remove('detail');return;}
@@ -651,7 +687,7 @@ async function action(name,element=null){
   if(name==='apply-theme'){if(!state.pendingTheme){toast('Сначала выберите файл темы.');return;}applyCustomTheme(state.pendingTheme);closeSheet();toast('Оформление применено');$('[data-action="import-theme"]')?.focus();return;}
   if(name==='edit-profile'){showSheet('Имя на этом устройстве',`<form id="profile-form"><label class="field">Имя<input name="name" maxlength="60" autofocus placeholder="Как вас видеть здесь" value="${esc(profileIdentity().stored)}"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Сохранить</button></form>`);return;}
   if(name==='search-conversation'){showSheet('Поиск в переписке',`<form id="conversation-search-form"><label class="field">Текст сообщения<input name="query" autofocus value="${esc(state.searchConversation)}"></label><p class="explanation">Поиск среди загруженных сообщений. Очистите поле, чтобы показать всё.</p><button class="primary wide" type="submit">Найти</button></form>`);return;}
-  if(name==='delivery-info'){showSheet('Статусы сообщений',`<p>«В очереди» и «Ожидает подтверждения» описывают работу отправителя. «Получено устройством» означает, что устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.</p><p>Если подтверждения нет, сообщение всё равно могло быть получено. При ошибке можно повторить попытку; когда нужна новая отправка, верните исходный текст в поле ввода и отправьте его сами.</p><p class="explanation">Для групп и старых записей без данных очереди показывается только «Сохранено на устройстве».</p>`);return;}
+  if(name==='delivery-info'){showSheet('Статусы сообщений',`<p>«В очереди» и «Ожидает подтверждения» описывают работу отправителя. «Получено устройством» означает, что устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.</p><p>Если подтверждения нет, сообщение всё равно могло быть получено. При ошибке можно повторить попытку; когда нужна новая отправка, верните исходный текст в поле ввода и отправьте его сами.</p><p>У голосовых статус есть и в группах. «Ждём собеседника»: ещё не известно, поддерживает ли его версия ME55 голосовые. «Передано 3 из 11»: часть записи уже ушла. «В хранилище»: запись целиком у хранителя, но устройство собеседника её ещё не подтвердило. «Доставлено»: она сохранена на его устройстве. О прослушивании ME55 не сообщает.</p><p class="explanation">Для текста в группах и старых записей без данных очереди показывается только «Сохранено на устройстве».</p>`);return;}
   if(name==='connection'){showSheet('Подключение',`<div class="detail-row"><span>Состояние</span><strong>${esc(connectionText())}</strong></div>${transportDetails()}<div class="detail-row"><span>Активных соединений</span><strong>${state.status?.connected_peers??'—'}</strong></div><p class="explanation">Соединение с сетью не означает, что собеседник сейчас онлайн или получил сообщение.</p>${state.status?.platform==='android'?'<p class="explanation">Android может ограничивать работу в фоне. Откройте приложение, чтобы проверить связь и новые сообщения.</p>':''}<button class="secondary wide" data-action="refresh">Обновить состояние</button><button class="secondary wide" data-action="transport-settings">Способ соединения</button>`);return;}
   if(name==='confirm-delete'){showSheet('Удалить контакт?',`<p>Контакт и локальная история этого разговора будут удалены с устройства.</p><p>Удаление не отменяет отправку: сообщения, оставшиеся в очереди или у хранителя, ещё могут быть доставлены собеседнику.</p><div class="form-footer"><button class="secondary" data-action="close-sheet">Отмена</button><button class="primary destructive" data-action="delete-contact">Удалить</button></div>`);return;}
   if(name==='delete-contact'){const c=currentChat();await invoke('delete_contact',{peerId:c.id});state.histories.delete(c.key);state.drafts.delete(c.key);state.selected=null;state.detail=false;state.viewGeneration++;closeSheet();await sync();renderAll();return;}
@@ -693,4 +729,4 @@ async function init(){
 }
 const poll=setInterval(()=>{if(!document.hidden&&!$('#sheet').open)void sync();},10000);
 void init();
-document.head?.append(Object.assign(document.createElement('script'),{src:'voice.js',onload:()=>window.ME55Voice?.mount({state,invoke,currentChat,chatByKey,sync,toast,icon})}));
+document.head?.append(Object.assign(document.createElement('script'),{src:'voice.js',onload:()=>window.ME55VoiceUI?.mount({state,invoke,currentChat,chatByKey,sync,toast,icon,preferences,voiceStatus})}));

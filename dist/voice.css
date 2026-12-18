@@ -37,6 +37,8 @@ body.theme-custom[data-world] .voice-button{border-radius:var(--theme-control-ra
 .voice-tray{max-width:740px;margin:0 auto 10px;display:flex;flex-direction:column;gap:8px}
 .voice-note,.voice-item{border-radius:14px;padding:8px 8px 8px 14px;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .voice-note{display:flex;align-items:center;gap:8px;background:var(--warn-bg);color:var(--warn)}
+.voice-note-body{flex:1;min-width:0}
+.voice-note .secondary{margin-top:8px}
 .voice-note p,.voice-item p{margin:0;flex:1;min-width:0}
 .voice-note .voice-button{color:inherit}
 .voice-item{background:color-mix(in srgb,var(--ink) 6%,transparent);color:var(--muted)}

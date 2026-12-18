@@ -110,6 +110,9 @@ where
             cmd::add_group_member,
             cmd::remove_group_member,
             cmd::leave_group,
+            cmd::send_voice_message,
+            cmd::get_voice_blob,
+            cmd::retry_voice,
         ])
         .setup(move |app| {
             // Ensure the main window is visible on startup. Tauri 2.x
@@ -224,6 +227,11 @@ mod cmd {
     //! awaits the reply.
 
     use super::*;
+    use super::super::voice_ipc::{base64_decode, check_size, parse_voice_id, VoiceMeta};
+    use crate::core::voice_api::VoiceSend;
+    use crate::protocol::voice::MAX_VOICE_BYTES;
+    use tauri::http::HeaderMap;
+    use tauri::ipc::InvokeBody;
 
     /// Convert any error type into the `String` Tauri expects in
     /// command error returns. We don't propagate structured errors to
@@ -573,5 +581,126 @@ mod cmd {
     ) -> Result<(), String> {
         let gid = parse_gid(&group_id)?;
         round_trip(&state, |reply| NodeCommand::GroupLeaveStored(gid, reply)).await?
+    }
+
+    // ───────────────────── Voice messages ─────────────────────
+
+    /// Metadata of a raw upload, as JSON; the body is then the recording itself.
+    const VOICE_HEADER: &str = "me55-voice";
+
+    /// Two spellings of one call. Desktop: raw bytes in the body, metadata in
+    /// [`VOICE_HEADER`]. Android, where Tauri cannot read a request body: one
+    /// JSON object with the same metadata and `bytes_b64`. If WebView2 blocks
+    /// the custom protocol, Tauri repeats a raw call with the body as an array.
+    pub(super) fn voice_from_request(
+        body: &InvokeBody,
+        headers: &HeaderMap,
+    ) -> Result<VoiceSend, String> {
+        let from_header = || {
+            let header = headers.get(VOICE_HEADER).map_or(&b""[..], |value| value.as_bytes());
+            // Unparsable metadata is the same mistake as missing metadata.
+            VoiceMeta::parse(&serde_json::from_slice(header).unwrap_or_default())
+        };
+        match body {
+            InvokeBody::Raw(bytes) => {
+                let meta = from_header()?;
+                check_size(bytes.len())?;
+                meta.with_bytes(bytes.clone())
+            }
+            InvokeBody::Json(serde_json::Value::Array(items)) => {
+                let meta = from_header()?;
+                check_size(items.len())?;
+                let bytes = items.iter().map(|item| item.as_u64().and_then(|byte| u8::try_from(byte).ok()));
+                meta.with_bytes(bytes.collect::<Option<_>>().ok_or("Неверные данные голосового сообщения.")?)
+            }
+            InvokeBody::Json(params) => {
+                let meta = VoiceMeta::parse(params)?;
+                let text = params.get("bytes_b64").and_then(serde_json::Value::as_str).unwrap_or("");
+                meta.with_bytes(base64_decode(text, MAX_VOICE_BYTES)?)
+            }
+        }
+    }
+
+    /// Success means the recording and its queue are stored on this device.
+    #[tauri::command]
+    pub async fn send_voice_message(
+        state: tauri::State<'_, AppState>,
+        request: tauri::ipc::Request<'_>,
+    ) -> Result<i64, String> {
+        let voice = voice_from_request(request.body(), request.headers())?;
+        round_trip(&state, |reply| NodeCommand::SendVoiceStored(voice, reply)).await?
+    }
+
+    /// The bare bytes of the recording; its type is `VoiceDto.mime`.
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn get_voice_blob(
+        state: tauri::State<'_, AppState>,
+        voice_id: String,
+    ) -> Result<tauri::ipc::Response, String> {
+        let id = parse_voice_id(&voice_id)?;
+        let blob = round_trip(&state, |reply| NodeCommand::QueryVoiceBlob(id, reply)).await??;
+        Ok(tauri::ipc::Response::new(blob.bytes))
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn retry_voice(
+        state: tauri::State<'_, AppState>,
+        voice_id: String,
+    ) -> Result<(), String> {
+        let id = parse_voice_id(&voice_id)?;
+        round_trip(&state, |reply| NodeCommand::RetryVoice(id, reply)).await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd::voice_from_request;
+    use crate::core::voice_api::{VoiceChat, VoiceSend};
+    use crate::protocol::voice::{VoiceCodec, MAX_VOICE_BYTES};
+    use serde_json::{json, Value};
+    use tauri::http::HeaderMap;
+    use tauri::ipc::InvokeBody;
+
+    fn meta() -> Value {
+        json!({"chat": {"kind": "group", "id": "02".repeat(32)}, "client_id": "0b".repeat(16),
+            "mime": "audio/webm;codecs=opus", "duration_ms": 1500})
+    }
+    fn headers(meta: &str) -> HeaderMap {
+        HeaderMap::from_iter([("me55-voice".parse().unwrap(), meta.parse().unwrap())])
+    }
+    fn check(voice: Result<VoiceSend, String>) {
+        let voice = voice.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(voice.chat, VoiceChat::Group([2; 32]));
+        assert_eq!((voice.client_id, voice.codec, voice.duration_ms), ([11; 16], VoiceCodec::OpusWebm, 1500));
+        assert_eq!(voice.bytes, [0, 255, 7]);
+    }
+
+    #[test]
+    fn raw_body_array_fallback_and_android_json_are_the_same_call() {
+        let headers = headers(&meta().to_string());
+        check(voice_from_request(&InvokeBody::Raw(vec![0, 255, 7]), &headers));
+        check(voice_from_request(&InvokeBody::Json(json!([0, 255, 7])), &headers));
+        let mut params = meta();
+        params["bytes_b64"] = json!("AP8H");
+        check(voice_from_request(&InvokeBody::Json(params), &HeaderMap::new()));
+    }
+
+    #[test]
+    fn bad_requests_are_rejected_at_the_boundary() {
+        let good = headers(&meta().to_string());
+        let rejected = |body: InvokeBody, headers: &HeaderMap| assert!(voice_from_request(&body, headers).is_err());
+        rejected(InvokeBody::Raw(vec![1]), &HeaderMap::new());
+        rejected(InvokeBody::Raw(vec![1]), &headers("not json"));
+        rejected(InvokeBody::Raw(vec![]), &good);
+        rejected(InvokeBody::Raw(vec![0; MAX_VOICE_BYTES + 1]), &good);
+        rejected(InvokeBody::Json(json!([1, 256])), &good);
+        rejected(InvokeBody::Json(json!([1, -1])), &good);
+        rejected(InvokeBody::Json(json!([1, "2"])), &good);
+        rejected(InvokeBody::Json(json!([])), &good);
+        rejected(InvokeBody::Json(meta()), &good);
+        let mut params = meta();
+        params["bytes_b64"] = json!("A".repeat(MAX_VOICE_BYTES * 4 / 3 + 8));
+        rejected(InvokeBody::Json(params), &good);
+        assert!(voice_from_request(&InvokeBody::Raw(vec![0; MAX_VOICE_BYTES]), &good).is_ok());
     }
 }

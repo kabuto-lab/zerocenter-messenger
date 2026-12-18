@@ -296,3 +296,267 @@ async fn authenticated_flood_is_closed_before_all_commands_are_processed() {
     .unwrap();
     assert!(replies < 1000, "request rate cap was not applied");
 }
+
+// ───────────────────── Voice messages ─────────────────────
+
+use crate::core::voice_api::{VoiceBlob, VoiceChat, VoiceDeliveryDto, VoiceDeliveryState, VoiceDto, VoiceSend};
+use crate::protocol::voice::{VoiceCodec, MAX_VOICE_BYTES};
+use voice::{MAX_UPLOADS, MAX_UPLOAD_TOTAL, PART_BYTES, UPLOAD_TTL};
+
+type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+/// A new session; the bridge frees the single client slot asynchronously.
+async fn session(bridge: &Bridge) -> Client {
+    for _ in 0..200 {
+        let mut ws = connect(bridge).await;
+        authenticate(&mut ws, &[41; 32]).await;
+        if matches!(ws.next().await, Some(Ok(Message::Text(_)))) {
+            return ws;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("bridge did not accept a new session");
+}
+
+async fn ask(ws: &mut Client, method: &str, params: Value) -> Result<Value, String> {
+    let frame = json!({"id": 1, "method": method, "params": params}).to_string();
+    assert!(frame.len() <= MAX_REQUEST_BYTES, "{method} needs {} bytes", frame.len());
+    ws.send(Message::Text(frame)).await.unwrap();
+    answer(ws).await
+}
+
+async fn answer(ws: &mut Client) -> Result<Value, String> {
+    let frame = tokio::time::timeout(Duration::from_secs(4), ws.next()).await.unwrap().unwrap().unwrap();
+    let reply: Value = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+    if reply["ok"] == json!(true) { Ok(reply["result"].clone()) } else { Err(reply["error"].as_str().unwrap().into()) }
+}
+
+fn recording(size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+fn begin(id: u8, size: usize) -> Value {
+    json!({"chat": {"kind": "group", "id": hex::encode([7; 32])}, "client_id": hex::encode([id; 16]),
+        "mime": "audio/webm;codecs=opus", "duration_ms": 300_000, "size": size})
+}
+
+fn part(id: u8, index: usize, bytes: &[u8]) -> Value {
+    json!({"client_id": hex::encode([id; 16]), "index": index, "bytes_b64": voice_ipc::base64_encode(bytes)})
+}
+
+fn handle(id: u8) -> Value {
+    json!({"client_id": hex::encode([id; 16])})
+}
+
+async fn upload(ws: &mut Client, id: u8, bytes: &[u8]) {
+    let started = ask(ws, "voice_upload_begin", begin(id, bytes.len())).await.unwrap();
+    assert_eq!(started, json!({"part_bytes": PART_BYTES}));
+    let mut received = 0;
+    for (index, chunk) in bytes.chunks(PART_BYTES).enumerate() {
+        received += chunk.len();
+        assert_eq!(ask(ws, "voice_upload_part", part(id, index, chunk)).await.unwrap(), json!({"received": received}));
+    }
+}
+
+async fn next_voice(bridge: &mut Bridge) -> (VoiceSend, oneshot::Sender<Result<i64, String>>) {
+    match tokio::time::timeout(Duration::from_secs(4), bridge.commands.recv()).await.unwrap().unwrap() {
+        NodeCommand::SendVoiceStored(voice, reply) => (voice, reply),
+        _ => panic!("wrong command"),
+    }
+}
+
+#[tokio::test]
+async fn largest_recording_arrives_intact_in_64_kib_requests_and_can_be_repeated() {
+    let mut bridge = bridge().await;
+    let mut ws = session(&bridge).await;
+    let bytes = recording(MAX_VOICE_BYTES);
+    // The node refuses once; the page repeats the same id and the same bytes.
+    for outcome in [Err("synthetic storage failure".to_string()), Ok(77)] {
+        upload(&mut ws, 5, &bytes).await;
+        assert!(bridge.commands.try_recv().is_err(), "parts alone must not reach the node");
+        let frame = json!({"id": 1, "method": "voice_upload_finish", "params": handle(5)});
+        ws.send(Message::Text(frame.to_string())).await.unwrap();
+        let (voice, reply) = next_voice(&mut bridge).await;
+        assert!(voice.bytes == bytes && voice.chat == VoiceChat::Group([7; 32]));
+        assert_eq!((voice.client_id, voice.codec, voice.duration_ms), ([5; 16], VoiceCodec::OpusWebm, 300_000));
+        assert!(tokio::time::timeout(Duration::from_millis(50), ws.next()).await.is_err(), "acknowledged before commit");
+        reply.send(outcome.clone()).unwrap();
+        assert_eq!(answer(&mut ws).await, outcome.map(|id| json!(id)));
+        assert!(ask(&mut ws, "voice_upload_finish", handle(5)).await.is_err(), "finished upload must be gone");
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_client_cannot_upload() {
+    let mut bridge = bridge().await;
+    for method in ["voice_upload_begin", "voice_upload_part", "voice_upload_finish", "get_voice_blob", "retry_voice"] {
+        let mut ws = connect(&bridge).await;
+        let frame = json!({"id": 1, "method": method, "params": begin(1, 10)});
+        ws.send(Message::Text(frame.to_string())).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+        assert!(!matches!(response, Some(Ok(Message::Text(_)))), "{method}");
+        assert!(bridge.commands.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn upload_belongs_to_its_connection_and_dies_with_it() {
+    let mut bridge = bridge().await;
+    let bytes = recording(PART_BYTES + 10);
+    let mut first = session(&bridge).await;
+    ask(&mut first, "voice_upload_begin", begin(6, bytes.len())).await.unwrap();
+    ask(&mut first, "voice_upload_part", part(6, 0, &bytes[..PART_BYTES])).await.unwrap();
+    drop(first);
+    // The next client knows the id and still finds nothing.
+    let mut second = session(&bridge).await;
+    assert!(ask(&mut second, "voice_upload_part", part(6, 1, &bytes[PART_BYTES..])).await.is_err());
+    assert!(ask(&mut second, "voice_upload_finish", handle(6)).await.is_err());
+    assert!(bridge.commands.try_recv().is_err());
+    // Starting over with the same id works.
+    upload(&mut second, 6, &bytes).await;
+    second.send(Message::Text(json!({"id": 1, "method": "voice_upload_finish", "params": handle(6)}).to_string())).await.unwrap();
+    let (voice, reply) = next_voice(&mut bridge).await;
+    assert!(voice.bytes == bytes);
+    reply.send(Ok(1)).unwrap();
+    assert_eq!(answer(&mut second).await, Ok(json!(1)));
+}
+
+#[tokio::test]
+async fn oversized_voice_part_closes_the_connection_before_dispatch() {
+    let mut bridge = bridge().await;
+    let mut ws = session(&bridge).await;
+    ask(&mut ws, "voice_upload_begin", begin(3, MAX_VOICE_BYTES)).await.unwrap();
+    let frame = json!({"id": 1, "method": "voice_upload_part", "params": part(3, 0, &recording(MAX_REQUEST_BYTES * 3 / 4))});
+    let _ = ws.send(Message::Text(frame.to_string())).await;
+    let response = tokio::time::timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+    assert!(!matches!(response, Some(Ok(Message::Text(_)))));
+    assert!(bridge.commands.try_recv().is_err());
+}
+
+#[test]
+fn wrong_order_repeats_and_wrong_sizes_drop_the_upload() {
+    let now = tokio::time::Instant::now();
+    let bytes = recording(2 * PART_BYTES + 5);
+    let parts: Vec<&[u8]> = bytes.chunks(PART_BYTES).collect();
+    let no_index = json!({"client_id": hex::encode([1; 16]), "bytes_b64": voice_ipc::base64_encode(parts[1])});
+    let bad_text = json!({"client_id": hex::encode([1; 16]), "index": 1, "bytes_b64": "*".repeat(PART_BYTES / 3 * 4)});
+    // Each of these comes after a correct part 0.
+    for (name, wrong) in [
+        ("skipped", part(1, 2, parts[2])),
+        ("repeated", part(1, 0, parts[0])),
+        ("short", part(1, 1, &parts[1][..PART_BYTES - 3])),
+        ("long", part(1, 1, &recording(PART_BYTES + 3))),
+        ("empty", part(1, 1, &[])),
+        ("no index", no_index),
+        ("not base64", bad_text),
+    ] {
+        let mut uploads = Uploads::default();
+        uploads.begin(&begin(1, bytes.len()), now).unwrap();
+        uploads.part(&part(1, 0, parts[0]), now).unwrap();
+        assert!(uploads.part(&wrong, now).is_err(), "{name}");
+        assert_eq!(uploads.buffered(), 0, "{name}");
+        assert!(uploads.part(&part(1, 1, parts[1]), now).is_err(), "{name}: upload must be gone");
+        assert!(uploads.finish(&handle(1), now).is_err(), "{name}");
+    }
+    let mut uploads = Uploads::default();
+    uploads.begin(&begin(1, bytes.len()), now).unwrap();
+    for (index, chunk) in parts.iter().enumerate() {
+        uploads.part(&part(1, index, chunk), now).unwrap();
+    }
+    assert!(uploads.part(&part(1, 3, &[1]), now).is_err(), "nothing fits after the last part");
+    uploads.begin(&begin(1, bytes.len()), now).unwrap();
+    uploads.part(&part(1, 0, parts[0]), now).unwrap();
+    assert!(uploads.finish(&handle(1), now).is_err(), "unfinished recording");
+    assert_eq!(uploads.buffered(), 0);
+}
+
+#[test]
+fn unfinished_uploads_are_limited_in_number_size_and_time() {
+    let now = tokio::time::Instant::now();
+    for size in [0, MAX_VOICE_BYTES + 1] {
+        assert!(Uploads::default().begin(&begin(1, size), now).is_err(), "{size}");
+    }
+    let mut no_size = begin(1, 1);
+    no_size["size"] = json!("10");
+    assert!(Uploads::default().begin(&no_size, now).is_err());
+
+    let mut uploads = Uploads::default();
+    for id in 0..MAX_UPLOADS as u8 {
+        uploads.begin(&begin(id, 10), now).unwrap();
+    }
+    assert!(uploads.begin(&begin(99, 10), now).is_err(), "number");
+    uploads.begin(&begin(0, 10), now).expect("restarting the same recording takes no extra place");
+
+    let mut uploads = Uploads::default();
+    for id in 0..(MAX_UPLOAD_TOTAL / MAX_VOICE_BYTES) as u8 {
+        uploads.begin(&begin(id, MAX_VOICE_BYTES), now).unwrap();
+    }
+    assert!(uploads.begin(&begin(99, 1), now).is_err(), "total size");
+    assert_eq!(uploads.buffered(), 0, "a declared size must not allocate");
+
+    assert_eq!(uploads.next_deadline(), Some(now + UPLOAD_TTL));
+    uploads.part(&part(0, 0, &recording(PART_BYTES)), now).unwrap();
+    let late = now + UPLOAD_TTL;
+    assert!(uploads.part(&part(0, 1, &recording(PART_BYTES)), late).is_err(), "expired");
+    assert_eq!((uploads.buffered(), uploads.next_deadline()), (0, None));
+    uploads.begin(&begin(99, 1), late).expect("expired uploads free their place");
+}
+
+#[tokio::test]
+async fn voice_blob_and_retry_use_the_local_key_and_pass_errors_on() {
+    for method in ["get_voice_blob", "retry_voice"] {
+        for bad in [json!({}), json!({"voice_id": 42}), json!({"voice_id": "0"}), json!({"voice_id": "-4"}), json!({"voice_id": "4x"})] {
+            let (commands, mut receiver) = mpsc::channel(1);
+            assert!(handle_method(&commands, method, &bad).await.is_err(), "{method} {bad}");
+            assert!(receiver.try_recv().is_err());
+        }
+        for fails in [false, true] {
+            let (commands, mut receiver) = mpsc::channel(1);
+            let request = tokio::spawn(async move { handle_method(&commands, method, &json!({"voice_id": "42"})).await });
+            match receiver.recv().await.unwrap() {
+                NodeCommand::QueryVoiceBlob(42, reply) if method == "get_voice_blob" => {
+                    let blob = VoiceBlob { codec: VoiceCodec::OpusOgg, bytes: vec![0, 255, 7] };
+                    let _ = reply.send(if fails { Err("synthetic".into()) } else { Ok(blob) });
+                }
+                NodeCommand::RetryVoice(42, reply) if method == "retry_voice" => {
+                    let _ = reply.send(if fails { Err("synthetic".into()) } else { Ok(()) });
+                }
+                _ => panic!("wrong command for {method}"),
+            }
+            let expected = if method == "retry_voice" { Value::Null } else { json!({"mime": "audio/ogg;codecs=opus", "bytes_b64": "AP8H"}) };
+            assert_eq!(request.await.unwrap(), if fails { Err("synthetic".into()) } else { Ok(expected) });
+        }
+    }
+}
+
+/// Field and state names are read by `dist/app.js` and `dist/voice.js`.
+#[tokio::test]
+async fn history_rows_carry_the_voice_field_the_page_reads() {
+    let (commands, mut receiver) = mpsc::channel(1);
+    let request = tokio::spawn(async move {
+        handle_method(&commands, "get_group_message_page", &json!({"groupId": hex::encode([1; 32])})).await
+    });
+    let NodeCommand::QueryGroupMessagePage(_, _, reply) = receiver.recv().await.unwrap() else { panic!("wrong command") };
+    let delivery = VoiceDeliveryDto {
+        state: VoiceDeliveryState::NeedsUpdate, sent_parts: 3, total_parts: 11, delivered_to: 1, recipients: 2, error_code: None,
+    };
+    let voice = VoiceDto {
+        voice_id: "42".into(), duration_ms: 7300, mime: VoiceCodec::OpusWebm.mime(), ready: true, delivery: Some(delivery),
+    };
+    let row = crate::core::GroupMessageDto {
+        id: 9, expires_at: 2, sender: "self".into(), content: "Голосовое сообщение (0:07)".into(), timestamp: 1, is_own: true, voice: Some(voice),
+    };
+    reply.send(Ok(vec![row])).map_err(|_| "receiver gone").unwrap();
+    assert_eq!(request.await.unwrap().unwrap()[0]["voice"], json!({
+        "voice_id": "42", "duration_ms": 7300, "mime": "audio/webm;codecs=opus", "ready": true,
+        "delivery": {"state": "needs_update", "sent_parts": 3, "total_parts": 11, "delivered_to": 1, "recipients": 2, "error_code": null}
+    }));
+    let names = [
+        (VoiceDeliveryState::WaitingPeer, "waiting_peer"), (VoiceDeliveryState::Sending, "sending"),
+        (VoiceDeliveryState::InMailbox, "in_mailbox"), (VoiceDeliveryState::Acknowledged, "acknowledged"),
+        (VoiceDeliveryState::Failed, "failed"), (VoiceDeliveryState::Expired, "expired"),
+    ];
+    for (state, name) in names {
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(name));
+    }
+}
