@@ -645,7 +645,10 @@
 
     function dropMissingChats() {
       if (state.booting || state.error) return;
-      for (const [key, item] of outbox) if (item.state !== 'sending' && !chatByKey(key)) { outbox.delete(key); dropDraft(item.clientId); }
+      for (const [key, item] of outbox) if (item.state !== 'sending' && !chatByKey(key)) {
+        outbox.delete(key); dropDraft(item.clientId);
+        toast(`Разговора «${item.chat.name}» больше нет. Неотправленная запись удалена.`);
+      }
       if (session && !chatByKey(session.chat.key)) {
         const current = session;
         abandon(current, '');

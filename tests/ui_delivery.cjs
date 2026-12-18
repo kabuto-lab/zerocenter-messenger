@@ -51,6 +51,9 @@ const {harness}=require('./ui_transport.cjs');
   // Refused by one member while others are still being served: the state decides.
   html=voice({state:'sending',error_code:'membership_changed',recipients:3})(true);
   assert.match(html,/Передано 3 из 11/);assert.doesNotMatch(html,/<button/);
+  // The share of voice in the mailbox is used up: the recording waits by itself.
+  html=voice({state:'sending',error_code:'mailbox_full'})(false);
+  assert.equal(/data-voice-status="">([^<]*)</.exec(html)[1],'Ждём места в хранилище');assert.doesNotMatch(html,/<button/);
   assert.match(voice(null)(false),/Сохранено на устройстве/);
   h.context.voiceMessage.expires_at=now-1;h.context.voiceMessage.voice.delivery={state:'failed'};
   assert.doesNotMatch(h.run('messageDelivery(voiceMessage)'),/<button/);

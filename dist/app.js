@@ -112,7 +112,7 @@ function voiceStatus(voice,group){
   const label={
     waiting_peer:group?'Ждём участников':'Ждём собеседника',
     needs_update:group?'Нужна новая версия у участников':'Нужна новая версия у собеседника',
-    sending:total?`Передано ${sent} из ${total}`:'Отправляется',
+    sending:delivery.error_code==='mailbox_full'?'Ждём места в хранилище':total?`Передано ${sent} из ${total}`:'Отправляется',
     in_mailbox:'В хранилище',acknowledged:partly||'Доставлено',
     failed:leftGroup(delivery,group)?'Получателя или вас больше нет в группе':resendRequiredCodes.has(delivery.error_code)?'Нужна новая отправка':'Ошибка отправки',expired:'Срок отправки истёк',
   }[delivery.state]||'Сохранено на устройстве';

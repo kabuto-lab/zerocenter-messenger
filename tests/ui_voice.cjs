@@ -619,6 +619,13 @@ const tests = {
     const ui = await boot(); await ui.record(); ui.contacts.shift(); await ui.run('sync()'); await flush();
     assert.ok(ui.idle()); assert.match(ui.toast(), /больше нет/); assert.equal(ui.sent().length, 0);
   },
+  async 'deleting the contact of an unsent recording says that it is gone'() {
+    const ui = await boot(); ui.handlers.send_voice_message = () => { throw new Error('нет связи'); };
+    await ui.record(); await ui.act('finish'); await until(() => /не отправлено/.test(ui.tray()), 'failure');
+    const name = ui.contacts[0].name || ui.contacts[0].alias; ui.contacts.shift(); await ui.run('sync()'); await flush();
+    assert.match(ui.toast(), /больше нет\. Неотправленная запись удалена/); if (name) assert.ok(ui.toast().includes(name));
+    assert.equal(ui.sent().length, 1);
+  },
   async 'closing the page releases microphone, audio and listeners; the observer settles'() {
     const ui = await boot(); ui.messages.anna = [voiceRow(1)]; await ui.open('d:anna');
     const before = ui.dom.observerRuns(); await flush(); await flush(); assert.equal(ui.dom.observerRuns(), before, 'refresh must not feed itself');
