@@ -9,3 +9,6 @@
 -keepclassmembers class network.me55.app.ThemeShareBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+-keepclassmembers class network.me55.app.VoiceBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
