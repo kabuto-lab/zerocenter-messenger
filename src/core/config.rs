@@ -106,6 +106,11 @@ pub struct Config {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub https_lab_ports: bool,
 
+    /// Lab-only: behave like a client from before voice messages. Never
+    /// deserialized; set only in-process by tests.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub voice_lab_disabled: bool,
+
     /// Lab-only extra TLS trust anchors (DER certificates). Empty → WebPKI roots.
     /// Never deserialized from Config JSON (HC12-02).
     #[serde(default, skip_serializing, skip_deserializing)]
@@ -147,6 +152,7 @@ impl Default for Config {
             enforce_min_version: false,
             transport_policy: TransportPolicy::Legacy,
             https_lab_ports: false,
+            voice_lab_disabled: false,
             https_lab_trust_ders: Vec::new(),
             https_lab_server_cert_key: None,
             https_ingress_listen: None,
@@ -315,9 +321,11 @@ mod hc12_lab_config_tests {
         })
         .expect("serialize baseline");
         injected["https_lab_ports"] = serde_json::json!(true);
+        injected["voice_lab_disabled"] = serde_json::json!(true);
         injected["https_lab_trust_ders"] = serde_json::json!([[1, 2, 3, 4]]);
         injected["https_lab_server_cert_key"] = serde_json::json!([[9], [8]]);
         let config: Config = serde_json::from_value(injected).expect("config parse");
+        assert!(!config.voice_lab_disabled);
         assert!(
             !config.https_lab_ports,
             "https_lab_ports must not deserialize from JSON"

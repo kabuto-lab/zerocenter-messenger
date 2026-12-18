@@ -86,6 +86,8 @@ mod seed_recovery;
 pub use seed_recovery::ServerListSource;
 #[path = "session_repair.rs"]
 mod session_repair;
+#[path = "voice.rs"]
+mod voice;
 #[cfg(test)]
 #[path = "session_repair_tests.rs"]
 mod session_repair_tests;
@@ -113,6 +115,7 @@ pub struct P2PNode {
     https_authority: crate::network::https_transport::HttpsAuthority,
     inflight_mailbox: HashMap<request_response::OutboundRequestId,mailbox_v2::PendingRpc>,
     mailbox_next_list:HashMap<PeerId,i64>,
+    voice: voice::VoiceRuntime,
     /// Connected peers cache: PeerId -> Multiaddr
     connected_peers: HashMap<PeerId, Multiaddr>,
     connections: HashMap<libp2p::swarm::ConnectionId, (PeerId, Multiaddr, bool)>,
@@ -180,8 +183,6 @@ pub struct P2PNode {
     /// Declared last so storage, sessions and network handles drop first.
     _profile_lock: ProfileLock,
 }
-
-const VOICE_UNAVAILABLE: &str = "Голосовые сообщения пока недоступны";
 
 /// Events the node pushes to a connected GUI frontend. Currently only
 /// inbound-DM notifications; structured as an enum so adding future
@@ -477,6 +478,7 @@ impl P2PNode {
             https_authority,
             inflight_mailbox: HashMap::new(),
             mailbox_next_list:HashMap::new(),
+            voice: voice::VoiceRuntime::new(),
             connected_peers: HashMap::new(),
             connections: HashMap::new(),
             relay_recovery,
@@ -662,6 +664,10 @@ impl P2PNode {
             relay_only,
             https_ingress.clone(),
         )?;
+
+        if self.config.voice_lab_disabled {
+            swarm.behaviour_mut().voice = None.into();
+        }
 
         // Listen: Legacy raw public; HttpsOnly lab WSS or skip (dial-only).
         if use_wss {
@@ -1141,7 +1147,11 @@ impl P2PNode {
         prekey_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         prekey_tick.tick().await;
         loop {
+            let voice_wake = tokio::time::Instant::from_std(self.voice.wake());
             tokio::select! {
+                // Voice has its own timer: parts leave one by one, with
+                // random pauses, and never on the 5 s tick of the text queue.
+                _ = tokio::time::sleep_until(voice_wake) => self.run_voice(&mut swarm),
                 // Handle CLI commands
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -1175,15 +1185,14 @@ impl P2PNode {
                                 .and_then(|s| s.delivery_for_history(history_id).map_err(|e| e.to_string()));
                             let _ = reply.send(result);
                         }
-                        // Voice interface stub: replaced by the core stream (V4).
-                        Some(NodeCommand::SendVoiceStored(_, reply)) => {
-                            let _ = reply.send(Err(VOICE_UNAVAILABLE.into()));
+                        Some(NodeCommand::SendVoiceStored(voice, reply)) => {
+                            let _ = reply.send(self.send_voice_stored(&mut swarm, voice).map_err(|e| e.to_string()));
                         }
-                        Some(NodeCommand::QueryVoiceBlob(_, reply)) => {
-                            let _ = reply.send(Err(VOICE_UNAVAILABLE.into()));
+                        Some(NodeCommand::QueryVoiceBlob(id, reply)) => {
+                            let _ = reply.send(self.query_voice_blob(id).map_err(|e| e.to_string()));
                         }
-                        Some(NodeCommand::RetryVoice(_, reply)) => {
-                            let _ = reply.send(Err(VOICE_UNAVAILABLE.into()));
+                        Some(NodeCommand::RetryVoice(id, reply)) => {
+                            let _ = reply.send(self.retry_voice(id).map_err(|e| e.to_string()));
                         }
                         Some(NodeCommand::RetryDm(history_id, reply)) => {
                             let result = self.message_store.as_ref()
@@ -1222,7 +1231,7 @@ impl P2PNode {
                                     .into_iter().map(|m| Ok(MessageDto {
                                         id: m.id,
                                         delivery: store.delivery_for_history(m.id)?,
-                                        voice: None,
+                                        voice: store.voice_for_history(false, m.id)?,
                                         expires_at: m.timestamp.saturating_add(m.ttl),
                                         is_own: m.sender == own,
                                         sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
@@ -1297,7 +1306,8 @@ impl P2PNode {
                                             let me = self.identity.peer_id().to_bytes();
                                             let latest_message = s.get_conversation(&me, &pid_bytes, 1).ok()
                                                 .and_then(|rows| rows.into_iter().next()).map(|m| MessageDto {
-                                                    id: m.id, is_own: m.sender == me, delivery: None, voice: None,
+                                                    id: m.id, is_own: m.sender == me, delivery: None,
+                                                    voice: s.voice_for_history(false, m.id).unwrap_or(None),
                                                     expires_at: m.timestamp.saturating_add(m.ttl),
                                                     sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
                                                     content: String::from_utf8_lossy(&m.ciphertext).into_owned(), timestamp: m.timestamp,
@@ -1328,7 +1338,7 @@ impl P2PNode {
                                         MessageDto {
                                             id: m.id,
                                             delivery: None,
-                                            voice: None,
+                                            voice: s.voice_for_history(false, m.id).unwrap_or(None),
                                             expires_at: m.timestamp.saturating_add(m.ttl),
                                             sender,
                                             content: String::from_utf8_lossy(&m.ciphertext)
@@ -1798,6 +1808,9 @@ impl P2PNode {
                             .iter()
                             .any(|p| p.as_ref() == "/ME55/kad/1.0.0"),
                     );
+                    let voice = info.protocols.iter()
+                        .any(|p| p.as_ref() == crate::protocol::voice::VOICE_PROTOCOL);
+                    self.note_voice_support(swarm, peer_id, voice);
                     // Audit F7: full identify payload includes the
                     // peer's listening addresses, agent string, and
                     // protocol set. None is plaintext-secret but all
@@ -1831,7 +1844,13 @@ impl P2PNode {
                     request_response::Message::Request {
                         request, channel, ..
                     } => {
-                        let committed = self.process_incoming_dm(swarm, peer, &request.0);
+                        self.voice.charge(&peer, request.0.len());
+                        let committed = if self.voice_enabled() && crate::protocol::voice::is_voice_wire(&request.0) {
+                            // Voice has a stream of its own, with its own limits.
+                            DirectMessageResponse::Rejected { reason: crate::network::RejectionReason::InvalidContent }
+                        } else {
+                            self.process_incoming_dm(swarm, peer, &request.0)
+                        };
                         let _ = swarm
                             .behaviour_mut()
                             .request_response
@@ -1884,6 +1903,9 @@ impl P2PNode {
             // feed our retry coordinator rather than remaining log-only.
             crate::network::BehaviourEvent::Mailbox(event) => {
                 self.handle_mailbox_event(swarm, event);
+            }
+            crate::network::BehaviourEvent::Voice(event) => {
+                self.handle_voice_event(swarm, event);
             }
             crate::network::BehaviourEvent::RelayClient(ev) => {
                 if let libp2p::relay::client::Event::ReservationReqAccepted {
@@ -2383,6 +2405,7 @@ impl P2PNode {
                     Some(Ok(false)) => continue,
                     _ => return,
                 }
+                self.voice.charge(&peer, wire.len());
                 let request = swarm
                     .behaviour_mut()
                     .request_response
@@ -2737,7 +2760,15 @@ impl P2PNode {
         payload.n = ratchet_msg.header.n;
         payload.ct = ratchet_msg.ciphertext;
 
-        let payload_bytes = match payload.to_bytes() {
+        // Audio would grow by a half in the JSON envelope, so kinds 3 and 4
+        // have a binary one, padded to a few fixed sizes.
+        let voice = kind >= crate::protocol::voice::KIND_VOICE_DM;
+        let encoded = if voice {
+            crate::protocol::voice::encode_payload(&payload).map_err(Into::into)
+        } else {
+            payload.to_bytes().map_err(anyhow::Error::from)
+        };
+        let payload_bytes = match encoded {
             Ok(b) => b,
             Err(e) => {
                 error!("Failed to serialize EncryptedPayload: {}", e);
@@ -2765,7 +2796,12 @@ impl P2PNode {
         };
 
         let ttl = proto_msg.ttl;
-        let wire_bytes = match proto_msg.to_bytes() {
+        let encoded = if voice {
+            crate::protocol::voice::encode_wire(&proto_msg).map_err(Into::into)
+        } else {
+            proto_msg.to_bytes().map_err(anyhow::Error::from)
+        };
+        let wire_bytes = match encoded {
             Ok(b) => b,
             Err(e) => {
                 error!("Failed to serialize ProtocolMessage: {}", e);
@@ -2860,8 +2896,7 @@ impl P2PNode {
         let outcome = self.process_incoming_dm_inner(swarm, transport_peer, request_bytes);
         if outcome.is_durable() {
             let remember = (|| -> Result<()> {
-                let envelope = ProtocolMessage::from_bytes(request_bytes)?;
-                let payload = EncryptedPayload::from_bytes(&envelope.payload)?;
+                let (envelope, payload) = self.open_incoming(request_bytes)?;
                 if let Some(reference) = &payload.x3dh_identity {
                     let sender = self.verify_envelope_sender(&envelope)?;
                     self.check_payload_metadata(&envelope, &payload)?;
@@ -2885,11 +2920,28 @@ impl P2PNode {
         request_bytes: &[u8],
     ) -> DirectMessageResponse {
         // Step 1: parse the outer envelope.
-        let proto_msg = match ProtocolMessage::from_bytes(request_bytes) {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("Failed to parse DM from {}: {}", transport_peer, e);
-                return DirectMessageResponse::rejected();
+        let voice = self.voice_enabled() && crate::protocol::voice::is_voice_wire(request_bytes);
+        let mut voice_payload = None;
+        let proto_msg = if voice {
+            match crate::protocol::voice::decode_wire(request_bytes) {
+                Ok((message, payload)) => {
+                    voice_payload = Some(payload);
+                    message
+                }
+                Err(e) => {
+                    warn!("Malformed voice part from {}: {}", transport_peer, e);
+                    return DirectMessageResponse::Rejected {
+                        reason: crate::network::RejectionReason::InvalidContent,
+                    };
+                }
+            }
+        } else {
+            match ProtocolMessage::from_bytes(request_bytes) {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!("Failed to parse DM from {}: {}", transport_peer, e);
+                    return DirectMessageResponse::rejected();
+                }
             }
         };
 
@@ -2943,13 +2995,23 @@ impl P2PNode {
         }
 
         // Step 4: parse the encrypted payload.
-        let payload = match EncryptedPayload::from_bytes(&proto_msg.payload) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("Malformed EncryptedPayload from {}: {}", verified_sender, e);
-                return DirectMessageResponse::rejected();
-            }
+        let payload = match voice_payload {
+            Some(payload) => payload,
+            None => match EncryptedPayload::from_bytes(&proto_msg.payload) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("Malformed EncryptedPayload from {}: {}", verified_sender, e);
+                    return DirectMessageResponse::rejected();
+                }
+            },
         };
+        if !voice && self.voice_enabled() && payload.kind >= crate::protocol::voice::KIND_VOICE_DM {
+            // The voice kinds exist only in the voice envelope, whose size and
+            // structure are checked before anything is decrypted.
+            return DirectMessageResponse::Rejected {
+                reason: crate::network::RejectionReason::InvalidContent,
+            };
+        }
 
         let expires_at = proto_msg.timestamp.saturating_add(proto_msg.ttl);
         match self.has_committed_dm(verified_sender, &payload) {
@@ -2960,7 +3022,7 @@ impl P2PNode {
             }
             Ok(false) => {}
         }
-        if let Some(store) = &self.message_store {
+        if let Some(store) = self.message_store.as_ref().filter(|_| !voice) {
             match store.buffered_response(
                 &verified_sender.to_bytes(),
                 &self.peer_id().to_bytes(),
@@ -3070,6 +3132,10 @@ impl P2PNode {
         // initiator's X3DH ephemeral (in the payload) AND the initiator's
         // long-term X25519 prekey (cached or fetched).
         let Some(eph_bytes) = payload.x3dh_eph else {
+            if voice {
+                // It stays with its sender or keeper, the buffer is for texts.
+                return DirectMessageResponse::rejected();
+            }
             // Independent request streams can overtake the first X3DH packet
             // or arrive while its initiator-prekey fetch is in flight.
             self.queue_pending_recv(
@@ -3097,6 +3163,8 @@ impl P2PNode {
                 self.process_pending(swarm, verified_sender, initiator_x25519);
             }
             accepted
+        } else if voice {
+            DirectMessageResponse::rejected()
         } else {
             // Queue and fetch. Caller treats this as a non-ACK case.
             if !self.queue_pending_recv(
@@ -3279,7 +3347,12 @@ impl P2PNode {
                 }
             }
             if !decrypted_ok.is_durable() {
-                return DirectMessageResponse::rejected();
+                // A refused recording must look refused, not worth a retry.
+                return if payload.kind >= crate::protocol::voice::KIND_VOICE_DM {
+                    decrypted_ok
+                } else {
+                    DirectMessageResponse::rejected()
+                };
             }
         }
 
@@ -3499,7 +3572,7 @@ impl P2PNode {
     }
 
     fn has_committed_dm(&self, peer: PeerId, payload: &EncryptedPayload) -> Result<bool> {
-        if payload.kind > 2 {
+        if payload.kind > crate::protocol::voice::KIND_VOICE_GROUP {
             return Ok(false);
         }
         let store = self
@@ -3509,7 +3582,7 @@ impl P2PNode {
         store.has_dm_receipt(
             &peer.to_bytes(),
             &self.identity.peer_id().to_bytes(),
-            &payload.to_bytes()?,
+            &crate::protocol::voice::receipt_payload(payload)?,
         )
     }
 
@@ -3524,7 +3597,8 @@ impl P2PNode {
         expires_at: i64,
         mut branch: Option<crate::crypto::ratchet::ReceiveOnlyChain>,
     ) -> DirectMessageResponse {
-        if expires_at <= unix_seconds_now() || payload.kind > 2 {
+        let last_kind = if self.voice_enabled() { crate::protocol::voice::KIND_VOICE_GROUP } else { 2 };
+        if expires_at <= unix_seconds_now() || payload.kind > last_kind {
             return DirectMessageResponse::rejected();
         }
         match self.has_committed_dm(peer, payload) {
@@ -3614,6 +3688,9 @@ impl P2PNode {
                 Ok(branch) => Some(branch),
                 Err(_) => return DirectMessageResponse::rejected(),
             };
+        }
+        if payload.kind >= crate::protocol::voice::KIND_VOICE_DM {
+            return self.commit_voice_part(swarm, peer, payload, &plaintext, candidate, branch, keep, otpk_id, expires_at);
         }
         let mut group_event = None;
         let mut deferred = false;
@@ -4254,12 +4331,12 @@ impl P2PNode {
     fn query_group_page(&self, group_id: &crate::protocol::GroupId, limit: usize, before: Option<(i64,i64)>) -> Result<Vec<GroupMessageDto>> {
         let store = self.message_store.as_ref().ok_or_else(|| anyhow::anyhow!("message store unavailable"))?;
         let me = self.identity.peer_id().to_bytes();
-        Ok(store.group_messages_before(group_id, limit, before)?.into_iter().map(|m| GroupMessageDto {
+        store.group_messages_before(group_id, limit, before)?.into_iter().map(|m| Ok(GroupMessageDto {
             id: m.id, expires_at: m.timestamp.saturating_add(m.ttl), is_own: m.sender == me,
             sender: PeerId::from_bytes(&m.sender).map(|p| p.to_base58()).unwrap_or_default(),
             content: String::from_utf8_lossy(&m.plaintext).into_owned(), timestamp: m.timestamp,
-            voice: None,
-        }).collect())
+            voice: store.voice_for_history(true, m.id)?,
+        })).collect()
     }
 
     /// Founder-side member add. Bumps the local epoch, builds a

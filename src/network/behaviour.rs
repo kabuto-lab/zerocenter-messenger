@@ -179,6 +179,9 @@ pub struct Behaviour {
     pub group_recovery: request_response::Behaviour<super::group_recovery::RecoveryCodec>,
     pub session_repair: request_response::Behaviour<super::session_repair::RepairCodec>,
     pub mailbox: request_response::Behaviour<super::mailbox_codec::MailboxCodec>,
+    /// Voice parts. Advertising it is the proof that this client accepts voice.
+    /// Off only in tests, see `Config::voice_lab_disabled`.
+    pub voice: Toggle<super::voice::VoiceBehaviour>,
 
     /// Circuit-relay v2 client. Lets this peer dial others through a
     /// relay node when both ends are behind NAT. Constructed externally
@@ -319,8 +322,9 @@ impl Behaviour {
                 StreamProtocol::new("/ME55/mailbox/1.0.0"),
                 request_response::ProtocolSupport::Full,
             )],
+            // A 120 KiB voice record needs more than 15 s on a slow uplink.
             request_response::Config::default()
-                .with_request_timeout(Duration::from_secs(15))
+                .with_request_timeout(Duration::from_secs(60))
                 .with_max_concurrent_streams(16),
         );
 
@@ -366,6 +370,7 @@ impl Behaviour {
             group_recovery,
             session_repair,
             mailbox,
+            voice: Some(super::voice::behaviour()).into(),
             relay_client,
             relay_server,
             dcutr,

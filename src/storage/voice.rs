@@ -90,7 +90,6 @@ pub struct VoicePartRow {
 pub struct VoiceStored {
     pub job_id: i64,
     pub part: VoicePartRow,
-    pub stored_at: i64,
 }
 
 pub struct VoiceProgress {
@@ -437,8 +436,7 @@ impl MessageStore {
         );
         let peer = recipients.first().map_or(&[][..], Vec::as_slice);
         let history = self.voice_insert_history(&tx, &chat, me, peer, &info, expires_at)?;
-        let id =
-            self.voice_insert_file(&tx, &chat, me, &info, false, Some(history), expires_at)?;
+        let id = self.voice_insert_file(&tx, &chat, me, &info, false, Some(history), expires_at)?;
         for index in 0..info.total() {
             let frame = info.encode_part(&send.bytes, index)?;
             tx.execute(
@@ -454,7 +452,11 @@ impl MessageStore {
             )?;
             tx.execute(
                 "INSERT INTO voice_targets(file_id,peer_tag,state,body) VALUES(?1,?2,'active',?3)",
-                params![id, outbox_peer_tag(&self.dek, peer), self.encrypt_at_rest(peer)],
+                params![
+                    id,
+                    outbox_peer_tag(&self.dek, peer),
+                    self.encrypt_at_rest(peer)
+                ],
             )?;
             if self.voice_capability(peer)? == Some(false) {
                 self.voice_queue_stubs_in(&tx, peer)?;
@@ -598,6 +600,11 @@ impl MessageStore {
         )?)
     }
 
+    /// Text or voice waits for this peer.
+    pub fn needs_connection(&self, peer: &[u8]) -> Result<bool> {
+        Ok(self.has_pending_outbox_for(peer)? || self.voice_wants_connection(peer)?)
+    }
+
     /// Text that is not encrypted yet goes first: voice must neither take the
     /// session opening from it nor delay it.
     pub fn voice_text_waiting(&self, peer: &[u8]) -> Result<bool> {
@@ -685,10 +692,7 @@ impl MessageStore {
         )?;
         ensure!(expires_at > now, "voice message expired");
         let (kind, content) = match &t.group {
-            None => (
-                KIND_VOICE_DM,
-                self.voice_frame(t.file_id, &t.info, index)?,
-            ),
+            None => (KIND_VOICE_DM, self.voice_frame(t.file_id, &t.info, index)?),
             Some(group) => (
                 KIND_VOICE_GROUP,
                 self.voice_group_body_in(&tx, t, group, index, me, keypair, expires_at)?,
@@ -946,33 +950,78 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Parts in a keeper whose recipient has not confirmed them, oldest first.
-    /// `next_poll`: only the first part of every recording and recipient, and
-    /// only when its acknowledgement may be asked for again.
-    pub fn voice_stored_parts(&self, next_poll: bool, now: i64) -> Result<Vec<VoiceStored>> {
-        let rows = self
+    /// The oldest unconfirmed part that some keeper holds and this one does not.
+    /// A keeper that has given its receipt never gets the same record again.
+    pub fn voice_missing_replica(&self, keeper: &[u8], now: i64) -> Result<Option<VoiceStored>> {
+        Ok(self
             .conn
-            .prepare(
-                "SELECT j.id,v.outbox_id,v.file_id,v.idx,v.stored_at FROM voice_outbox v
+            .query_row(
+                "SELECT j.id,v.outbox_id,v.file_id,v.idx FROM voice_outbox v
                  JOIN mailbox_jobs j ON j.source_kind=0 AND j.source_id=v.outbox_id
                  WHERE v.stored_at IS NOT NULL AND j.state='queued' AND j.expires_at>?1
-                 AND (?2=0 OR (j.next_attempt<=?1 AND v.idx=(SELECT min(n.idx) FROM voice_outbox n
-                    WHERE n.file_id=v.file_id AND n.peer_tag=v.peer_tag AND n.stored_at IS NOT NULL)))
-                 ORDER BY CASE WHEN ?2 THEN j.next_attempt ELSE v.stored_at END,v.outbox_id LIMIT 256",
-            )?
-            .query_map(params![now, next_poll], |r| {
-                Ok(VoiceStored {
-                    job_id: r.get(0)?,
-                    part: VoicePartRow {
-                        outbox_id: r.get(1)?,
-                        file_id: r.get(2)?,
-                        index: r.get(3)?,
-                    },
-                    stored_at: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+                 AND NOT EXISTS(SELECT 1 FROM mailbox_replicas r WHERE r.job_id=j.id AND r.keeper_tag=?2)
+                 ORDER BY v.stored_at,v.outbox_id LIMIT 1",
+                params![now, self.repair_index(b"mailbox-v2-keeper", keeper)],
+                Self::voice_stored_row,
+            )
+            .optional()?)
+    }
+    /// The next part whose confirmation may be asked for. Only the first one of
+    /// every recording and recipient: the others follow once it has arrived.
+    pub fn voice_next_poll(&self, now: i64) -> Result<Option<VoiceStored>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT j.id,v.outbox_id,v.file_id,v.idx FROM voice_outbox v
+                 JOIN mailbox_jobs j ON j.source_kind=0 AND j.source_id=v.outbox_id
+                 WHERE v.stored_at IS NOT NULL AND j.state='queued' AND j.expires_at>?1 AND j.next_attempt<=?1
+                 AND v.idx=(SELECT min(n.idx) FROM voice_outbox n WHERE n.file_id=v.file_id
+                    AND n.peer_tag=v.peer_tag AND n.stored_at IS NOT NULL)
+                 ORDER BY j.next_attempt,v.outbox_id LIMIT 1",
+                [now],
+                Self::voice_stored_row,
+            )
+            .optional()?)
+    }
+    fn voice_stored_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VoiceStored> {
+        Ok(VoiceStored {
+            job_id: r.get(0)?,
+            part: VoicePartRow {
+                outbox_id: r.get(1)?,
+                file_id: r.get(2)?,
+                index: r.get(3)?,
+            },
+        })
+    }
+
+    /// The recipient refused a part: for good, or until it is encrypted again.
+    pub fn voice_rejected(
+        &self,
+        part: &VoicePartRow,
+        peer: &[u8],
+        reason: crate::network::RejectionReason,
+    ) -> Result<()> {
+        self.delivery_rejected(part.outbox_id, reason)?;
+        let code = self
+            .delivery_for_outbox(part.outbox_id)?
+            .and_then(|row| row.error_code);
+        match code {
+            Some(code) if !REENCRYPT_CODES.contains(&format!("'{code}'")) => {
+                self.voice_fail(part.file_id, peer, &code)
+            }
+            // `voice_reset_stale` encrypts it again.
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether support for voice of this peer is worth remembering.
+    pub fn voice_concerns(&self, peer: &[u8]) -> Result<bool> {
+        let contact: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contacts WHERE peer_id=?1)",
+            [peer],
+            |r| r.get(0),
+        )?;
+        Ok(contact || self.voice_wants_connection(peer)?)
     }
 
     /// A session opening sent as a voice part and not confirmed yet: until it
@@ -1189,7 +1238,11 @@ impl MessageStore {
 
     /// `voice` field of a direct (`group` = false) or group history row.
     pub fn voice_for_history(&self, group: bool, history_id: i64) -> Result<Option<VoiceDto>> {
-        let column = if group { "group_history_id" } else { "history_id" };
+        let column = if group {
+            "group_history_id"
+        } else {
+            "history_id"
+        };
         let row: Option<(i64, bool, String, i64)> = self
             .conn
             .query_row(
@@ -1271,7 +1324,11 @@ impl MessageStore {
                 // The same group body may come again in another pair envelope
                 // (lost ACK, then session repair). Its chain key is spent, so
                 // it is recognised before decryption.
-                let key = [&(input.sender.len() as u32).to_be_bytes()[..], input.sender, input.content];
+                let key = [
+                    &(input.sender.len() as u32).to_be_bytes()[..],
+                    input.sender,
+                    input.content,
+                ];
                 let tag = self.repair_index(b"voice-group-part", &key.concat());
                 repeated = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM voice_chunks WHERE source_tag=?1)",
@@ -1535,10 +1592,7 @@ impl MessageStore {
                      WHERE file_id=?1 AND peer_tag=?2",
                     params![hello.file_id, outbox_peer_tag(&self.dek, peer), hello.index],
                 )?;
-                tx.execute(
-                    "DELETE FROM voice_chunks WHERE file_id=?1",
-                    [hello.file_id],
-                )?;
+                tx.execute("DELETE FROM voice_chunks WHERE file_id=?1", [hello.file_id])?;
             }
         }
         tx.execute(

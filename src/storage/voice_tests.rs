@@ -146,9 +146,7 @@ fn a_profile_with_only_voice_refuses_a_wrong_key() {
     let store = open(&dir);
     let file = recording(1000, 1);
     let parts = info(1, &recording(PART_DATA + 1, 1));
-    let frame = parts
-        .encode_part(&recording(PART_DATA + 1, 1), 0)
-        .unwrap();
+    let frame = parts.encode_part(&recording(PART_DATA + 1, 1), 0).unwrap();
     drop(file);
     assert_eq!(receive(&store, b"bob", b"p", &frame), PART);
     store
@@ -183,9 +181,7 @@ fn queueing_is_idempotent_by_chat_client_id_and_bytes() {
     let elsewhere = send(VoiceChat::Direct(PeerId::random()), 1, &file);
     assert!(store.voice_queue(b"me", &elsewhere, week()).unwrap().1);
 
-    let row = &store
-        .get_conversation(b"me", &bob.to_bytes(), 10)
-        .unwrap()[0];
+    let row = &store.get_conversation(b"me", &bob.to_bytes(), 10).unwrap()[0];
     assert_eq!(row.id, history);
     assert_eq!(
         String::from_utf8(row.ciphertext.clone()).unwrap(),
@@ -240,9 +236,7 @@ fn parts_assemble_in_any_order_across_a_restart_and_only_once() {
         VoiceCommit::Duplicate
     );
     assert_eq!(receive(&store, b"bob", b"w0-again", &frame(0)), PART);
-    assert!(store
-        .has_dm_receipt(b"bob", b"me", b"w0-again")
-        .unwrap());
+    assert!(store.has_dm_receipt(b"bob", b"me", b"w0-again").unwrap());
     assert_eq!(count(&store, "messages"), 0, "shown before it is complete");
     assert!(store.voice_blob(own_file(&store)).is_err());
     assert_eq!(receive(&store, b"bob", b"w1", &frame(1)), READY);
@@ -336,7 +330,12 @@ fn conflicting_parts_of_one_voice_id_never_replace_the_first_ones() {
     // Another sender may use the same voice_id for its own recording.
     let theirs = info(1, &other);
     assert_eq!(
-        receive(&store, b"eve", b"e0", &theirs.encode_part(&other, 0).unwrap()),
+        receive(
+            &store,
+            b"eve",
+            b"e0",
+            &theirs.encode_part(&other, 0).unwrap()
+        ),
         PART
     );
     assert_eq!(
@@ -364,13 +363,12 @@ fn a_flood_of_unfinished_recordings_is_bounded_and_does_not_block_others() {
             receive(&store, &[sender], &[sender, 99], &first(99)),
             VoiceCommit::Busy
         );
-        assert!(!store.has_dm_receipt(&[sender], b"me", &[sender, 99]).unwrap());
+        assert!(!store
+            .has_dm_receipt(&[sender], b"me", &[sender, 99])
+            .unwrap());
     }
     let before = count(&store, "voice_files");
-    assert_eq!(
-        receive(&store, b"new", b"n0", &first(1)),
-        VoiceCommit::Busy
-    );
+    assert_eq!(receive(&store, b"new", b"n0", &first(1)), VoiceCommit::Busy);
     assert_eq!(count(&store, "voice_files"), before);
     assert_eq!(store.load_session(b"new").unwrap(), None);
     // Complete recordings and unfinished ones still make progress.
@@ -383,7 +381,10 @@ fn a_flood_of_unfinished_recordings_is_bounded_and_does_not_block_others() {
     // Abandoned recordings free their places when they expire.
     store
         .conn
-        .execute("UPDATE voice_files SET expires_at=1 WHERE state='partial'", [])
+        .execute(
+            "UPDATE voice_files SET expires_at=1 WHERE state='partial'",
+            [],
+        )
         .unwrap();
     assert_eq!(receive(&store, &[1], b"after", &first(50)), PART);
     store.cleanup_expired().unwrap();
@@ -401,9 +402,19 @@ fn refused_recordings_do_not_accumulate() {
             sha256: [id; 32],
             ..info(id, &file)
         };
-        receive(&store, b"eve", &[id, 0], &voice.encode_part(&file, 0).unwrap());
+        receive(
+            &store,
+            b"eve",
+            &[id, 0],
+            &voice.encode_part(&file, 0).unwrap(),
+        );
         assert_eq!(
-            receive(&store, b"eve", &[id, 1], &voice.encode_part(&file, 1).unwrap()),
+            receive(
+                &store,
+                b"eve",
+                &[id, 1],
+                &voice.encode_part(&file, 1).unwrap()
+            ),
             VoiceCommit::Invalid
         );
     }
@@ -534,7 +545,14 @@ fn delivery_goes_part_by_part_and_survives_a_restart() {
         drop(store);
         store = open(&dir);
         let target = due(&store).remove(0);
-        assert_eq!(store.voice_part_row(&target, index).unwrap().unwrap().outbox_id, id);
+        assert_eq!(
+            store
+                .voice_part_row(&target, index)
+                .unwrap()
+                .unwrap()
+                .outbox_id,
+            id
+        );
         assert_eq!(store.voice_part_digest(&target, index).unwrap(), digest);
         assert!(digest.is_some());
         let (wire, prepared) = store.voice_outbox_content(id).unwrap();
@@ -575,8 +593,43 @@ fn keeper_failure_retry_and_expiry_have_their_own_states() {
         .unwrap();
     let target = due(&store).remove(0);
     let id = prepare(&store, &target, 0);
+    let now = chrono_time();
+    let (wire, _) = store.voice_outbox_content(id).unwrap();
+    let job = store
+        .conn
+        .query_row("SELECT count(*) FROM mailbox_jobs", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!((job, wire.as_slice()), (0, &b"wire 0"[..]));
     store.voice_mark_stored(id, 100).unwrap();
     assert_eq!(state(&store), VoiceDeliveryState::InMailbox);
+    // One keeper has confirmed the record: only the other one may still get it,
+    // and the text machinery, which repeats its uploads, never touches it.
+    store
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO mailbox_jobs(id,source_kind,source_id,wire_tag,body,state,attempts,next_attempt,expires_at)
+             VALUES(7,0,{id},X'00',X'00','queued',0,0,{});",
+            week()
+        ))
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO mailbox_replicas(job_id,keeper_tag,body) VALUES(7,?1,X'00')",
+            [store.repair_index(b"mailbox-v2-keeper", b"first")],
+        )
+        .unwrap();
+    assert!(store
+        .voice_missing_replica(b"first", now)
+        .unwrap()
+        .is_none());
+    let missing = store.voice_missing_replica(b"second", now).unwrap();
+    assert_eq!(missing.unwrap().job_id, 7);
+    assert_eq!(store.voice_next_poll(now).unwrap().unwrap().job_id, 7);
+    let key = Keypair::generate_ed25519();
+    assert!(store.mailbox_jobs_due(&key, now, 16).unwrap().is_empty());
     assert!(due(&store).is_empty());
     let stale = store.voice_due_targets(chrono_time(), 100).unwrap();
     assert_eq!(stale[0].stale, 1);
@@ -648,7 +701,11 @@ fn an_old_client_gets_exactly_one_stub_per_recording() {
         .voice_queue(b"me", &send(VoiceChat::Direct(bob), 2, &file), week())
         .unwrap();
     assert_eq!(store.outbox_get_for(&bob.to_bytes()).unwrap().len(), 1);
-    assert_eq!(count(&store, "messages"), 2, "the stub is not in our history");
+    assert_eq!(
+        count(&store, "messages"),
+        2,
+        "the stub is not in our history"
+    );
     // After an update both recordings go out.
     store.voice_set_capability(&bob.to_bytes(), true).unwrap();
     assert_eq!(due(&store).len(), 2);
@@ -680,9 +737,16 @@ fn deleting_a_contact_removes_its_recordings_atomically() {
     assert!(store.delete_contact(&peer).is_err());
     assert_eq!(count(&store, "voice_files"), 4);
     assert_eq!(count(&store, "voice_chunks"), 5);
-    store.conn.execute_batch("DROP TRIGGER fail_delete").unwrap();
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_delete")
+        .unwrap();
     store.delete_contact(&peer).unwrap();
-    assert_eq!(count(&store, "voice_files"), 1, "another contact's voice stays");
+    assert_eq!(
+        count(&store, "voice_files"),
+        1,
+        "another contact's voice stays"
+    );
     assert_eq!(count(&store, "voice_chunks"), 1);
     for table in ["voice_targets", "voice_outbox", "outbox", "dm_deliveries"] {
         assert_eq!(count(&store, table), 0, "{table}");
@@ -847,7 +911,10 @@ fn group_parts_are_encrypted_once_for_all_members_and_assemble() {
         .unwrap()
         .peer;
     let first = crew.body(&bob, 0);
-    assert!(crew.body(&third, 0) == first, "one ciphertext for everybody");
+    assert!(
+        crew.body(&third, 0) == first,
+        "one ciphertext for everybody"
+    );
     assert_eq!(crew.chain_index().1, 2);
     // Without the key the part waits at the sender, outside the text buffer.
     assert!(!crew.a.voice_group_ready(&crew.group, &bob, true).unwrap());
@@ -879,10 +946,7 @@ fn group_parts_are_encrypted_once_for_all_members_and_assemble() {
             [crew.alice.peer_id().to_bytes()],
         )
         .unwrap();
-    assert_eq!(
-        crew.receive(b"g2", &second),
-        VoiceCommit::NotAuthorized
-    );
+    assert_eq!(crew.receive(b"g2", &second), VoiceCommit::NotAuthorized);
 }
 
 #[test]
@@ -893,7 +957,11 @@ fn a_changed_group_key_re_encrypts_the_unsent_parts_only() {
     crew.queue(1, &file);
     let old = crew.body(&bob, 0);
     crew.deliver_text();
-    let row = crew.a.voice_part_row(&crew.target(&bob), 0).unwrap().unwrap();
+    let row = crew
+        .a
+        .voice_part_row(&crew.target(&bob), 0)
+        .unwrap()
+        .unwrap();
     assert!(matches!(
         crew.receive(b"g0", &old),
         VoiceCommit::Stored { ready: false, .. }
@@ -901,14 +969,14 @@ fn a_changed_group_key_re_encrypts_the_unsent_parts_only() {
     crew.a.acknowledge_outbox_dm(row.outbox_id).unwrap();
     let before = crew.body(&bob, 1);
     for store in [&crew.a, &crew.b] {
-        store
-            .conn
-            .execute("UPDATE groups SET epoch=1", [])
-            .unwrap();
+        store.conn.execute("UPDATE groups SET epoch=1", []).unwrap();
     }
     assert!(crew.a.voice_reset_stale().unwrap() > 0);
     assert_eq!(crew.a.voice_reset_stale().unwrap(), 0);
-    assert!(crew.target(&bob).done(0), "a confirmed part is not sent again");
+    assert!(
+        crew.target(&bob).done(0),
+        "a confirmed part is not sent again"
+    );
     let after = crew.body(&bob, 1);
     assert!(before != after);
     crew.deliver_text();
@@ -946,10 +1014,16 @@ fn the_sender_chain_is_rotated_before_an_old_client_would_lose_texts() {
         .unwrap();
     crew.text(b"new key");
     assert_eq!(crew.chain_index(), (gen + 1, 1));
-    assert_eq!(crew.a.voice_chain_used(&crew.a.conn, &crew.group).unwrap(), 0);
+    assert_eq!(
+        crew.a.voice_chain_used(&crew.a.conn, &crew.group).unwrap(),
+        0
+    );
     // The hard limit does not wait for anybody.
     crew.queue(2, &file);
-    let third = due(&crew.a).into_iter().find(|t| t.info.voice_id == [2; 16]).unwrap();
+    let third = due(&crew.a)
+        .into_iter()
+        .find(|t| t.info.voice_id == [2; 16])
+        .unwrap();
     let me = crew.alice.peer_id().to_bytes();
     crew.a.voice_reset_stale().unwrap();
     crew.a

@@ -7,7 +7,7 @@ use crate::protocol::mailbox::{
 use crate::storage::FetchKey;
 
 impl P2PNode {
-    fn mailbox_capacity(&self, peer: PeerId) -> bool {
+    pub(super) fn mailbox_capacity(&self, peer: PeerId) -> bool {
         self.inflight_mailbox.len() < 16
             && self
                 .inflight_mailbox
@@ -16,7 +16,7 @@ impl P2PNode {
                 .count()
                 < 4
     }
-    fn send_mailbox_receive(
+    pub(super) fn send_mailbox_receive(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
@@ -84,7 +84,7 @@ impl P2PNode {
         let tasks = match self
             .message_store
             .as_ref()
-            .map(|s| s.mailbox_due_fetches(&own, now, 16))
+            .map(|s| s.mailbox_due_fetches_of(&own, now, 16, Some(false)))
         {
             Some(Ok(tasks)) => tasks,
             Some(Err(e)) => {
@@ -197,7 +197,7 @@ impl P2PNode {
                     }
                 }
             }
-            MailboxWork::Fetch(key) => {
+            MailboxWork::Fetch(key) | MailboxWork::VoiceFetch(key) => {
                 if let ResponseBody::Record { record } = response.body {
                     if matches!(
                         self.message_store.as_ref().map(|s| s.mailbox_save_fetched(
@@ -218,10 +218,10 @@ impl P2PNode {
                     }
                 }
             }
-            MailboxWork::Sender(_) => {}
+            MailboxWork::Sender(_) | MailboxWork::Voice(_) => {}
         }
     }
-    fn apply_mailbox_record(
+    pub(super) fn apply_mailbox_record(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         key: &FetchKey,
@@ -234,13 +234,12 @@ impl P2PNode {
                 record.recipient == self.peer_id().to_bytes(),
                 "wrong offline recipient"
             );
-            let message = ProtocolMessage::from_bytes(&record.wire)?;
+            let (message, payload) = self.open_incoming(&record.wire)?;
             let sender = self.verify_envelope_sender(&message)?;
             anyhow::ensure!(
                 sender.to_bytes() == record.sender,
                 "offline publisher differs from actual sender"
             );
-            let payload = EncryptedPayload::from_bytes(&message.payload)?;
             self.check_payload_metadata(&message, &payload)?;
             Ok(sender)
         })();
@@ -269,6 +268,14 @@ impl P2PNode {
             }
             DirectMessageResponse::Deferred { .. } => {
                 let _ = store.mailbox_fetch_error(key, "waiting_group_state", false);
+            }
+            DirectMessageResponse::Rejected {
+                reason:
+                    crate::network::RejectionReason::InvalidContent
+                    | crate::network::RejectionReason::NotAuthorized,
+            } if self.voice_enabled() && crate::protocol::voice::is_voice_wire(&record.wire) => {
+                // The same bytes get the same answer for the rest of the week.
+                let _ = store.mailbox_fetch_error(key, "receiver_refused", true);
             }
             DirectMessageResponse::Rejected { .. } => {
                 let _ = store.mailbox_fetch_error(key, "receiver_not_applied", false);
