@@ -36,6 +36,22 @@ pub const MAX_PENDING_TOTAL: usize = 16;
 /// Stored recordings, complete and partial, per profile.
 pub const MAX_STORED_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Shares of these limits, so that nobody takes them from the others. A
+/// *stranger* is a sender we have never written to, see `voice_knows`.
+/// Received recordings leave this much for our own ones.
+pub const OWN_STORED_RESERVE: u64 = 64 * 1024 * 1024;
+pub const MAX_STORED_PER_SENDER: u64 = 96 * 1024 * 1024;
+pub const MAX_STORED_PER_STRANGER: u64 = 8 * 1024 * 1024;
+pub const MAX_STORED_STRANGERS: u64 = 64 * 1024 * 1024;
+pub const MAX_PENDING_STRANGERS: usize = 8;
+
+/// What our voice may take of a keeper, for one recipient and in all. Its
+/// quotas are 2 and 4 MiB; the rest stays free for our texts.
+pub const MAX_KEEPER_PER_RECIPIENT: u64 = 3 * 512 * 1024;
+pub const MAX_KEEPER_IN_ALL: u64 = 3 * 1024 * 1024;
+/// Signatures, receipt and encryption of one stored record.
+pub const KEEPER_RECORD_OVERHEAD: u64 = 2048;
+
 const PART_MAGIC: &[u8; 4] = b"MEVP";
 const PART_HEADER: usize = 70;
 const GROUP_MAGIC: &[u8; 4] = b"MEVG";

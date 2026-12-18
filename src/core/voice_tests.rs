@@ -1,4 +1,4 @@
-use super::super::pending_delivery_tests::{cache_prekey, established_pair, node};
+use super::super::pending_delivery_tests::{cache_otpk, cache_prekey, established_pair, node};
 use super::*;
 use crate::network::DirectMessageResponse as Answer;
 use crate::protocol::voice::{VoiceCodec, VoiceInfo, PART_DATA, TIERS};
@@ -57,7 +57,9 @@ fn part_and_wire(
     index: u16,
 ) -> (LivePart, Vec<u8>) {
     let mut swarm = node.swarm.take().unwrap();
-    let made = node.voice_wire(&mut swarm, peer, target, index).unwrap();
+    let made = node
+        .voice_wire(&mut swarm, peer, target, index, true)
+        .unwrap();
     node.swarm = Some(swarm);
     let (part, wire) = made.expect("no prepared part");
     (LivePart { peer, part }, wire)
@@ -526,4 +528,698 @@ async fn the_lab_client_without_voice_behaves_like_an_old_one() {
     let mut swarm = b.swarm.take().unwrap();
     let file = voice(VoiceChat::Direct(ap), 2, &recording(100));
     assert!(b.send_voice_stored(&mut swarm, file).is_err());
+}
+
+// ------------------------------------------- findings of the review of V6
+
+/// A real keeper store on disk. Every question opens it anew, so the rate limit
+/// of the server does not slow the tests down; its quotas stay in force.
+struct Keeper {
+    dir: tempfile::TempDir,
+    identity: Identity,
+}
+impl Keeper {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            identity: Identity::generate(),
+        }
+    }
+    fn peer(&self) -> PeerId {
+        self.identity.peer_id()
+    }
+    fn trusted_by(&self, node: &mut P2PNode) {
+        node.mailbox_routes
+            .push(format!("/ip4/127.0.0.1/tcp/4001/p2p/{}", self.peer()));
+    }
+    fn answer(
+        &self,
+        request: &MailboxRequest,
+        from: PeerId,
+    ) -> crate::protocol::mailbox::MailboxResponse {
+        let now = unix_seconds_now();
+        crate::storage::KeeperStore::open(self.dir.path(), [0; 32], self.peer())
+            .unwrap()
+            .handle(request, from, self.identity.keypair(), now)
+            .unwrap()
+    }
+    fn ask(&self, node: &P2PNode, body: RequestBody) -> ResponseBody {
+        let key = node.identity.keypair();
+        let request =
+            MailboxRequest::new(self.peer().to_bytes(), body, key, unix_seconds_now()).unwrap();
+        self.answer(&request, node.peer_id()).body
+    }
+    fn put(&self, node: &P2PNode, wire: Vec<u8>) -> ResponseBody {
+        let now = unix_seconds_now();
+        let key = node.identity.keypair();
+        let record = crate::protocol::mailbox::MailboxRecord::new(wire, key, now).unwrap();
+        self.ask(node, RequestBody::Put { record })
+    }
+    /// The list of records reaches the recipient.
+    fn list(&self, node: &P2PNode) {
+        for _ in 0..4 {
+            self.list_page(node);
+        }
+    }
+    fn list_page(&self, node: &P2PNode) {
+        let now = unix_seconds_now();
+        let cursor = store(node)
+            .mailbox_cursor(&self.peer().to_bytes(), &node.peer_id().to_bytes())
+            .unwrap();
+        let body = RequestBody::List {
+            recipient: node.peer_id().to_bytes(),
+            after: cursor.after,
+            upper: cursor.upper,
+            limit: 128,
+        };
+        let key = node.identity.keypair();
+        let request = MailboxRequest::new(self.peer().to_bytes(), body, key, now).unwrap();
+        let page = self.answer(&request, node.peer_id());
+        store(node)
+            .mailbox_commit_page(&request, &page, now)
+            .unwrap();
+    }
+    /// Run `rounds` download rounds and answer their requests.
+    fn download(&self, node: &mut P2PNode, rounds: usize) {
+        let mut swarm = node.swarm.take().unwrap();
+        for _ in 0..rounds {
+            node.voice.fetch_next = Instant::now();
+            node.voice.allowance.clear(); // As if a minute had passed.
+            node.voice_fetch_round(&mut swarm, Instant::now()).unwrap();
+            node.maintain_mailbox_receiver(&mut swarm); // Receipts.
+            for (_, rpc) in std::mem::take(&mut node.inflight_mailbox) {
+                let answer = self.answer(&rpc.request, node.peer_id());
+                if matches!(rpc.work, MailboxWork::VoiceFetch(_) | MailboxWork::Ack(_)) {
+                    let peer = self.peer();
+                    node.accept_mailbox_receive_response(
+                        &mut swarm,
+                        peer,
+                        rpc.work,
+                        &rpc.request,
+                        answer,
+                    );
+                }
+            }
+        }
+        node.swarm = Some(swarm);
+    }
+}
+
+fn history(node: &P2PNode, peer: PeerId) -> Vec<Vec<u8>> {
+    let rows = store(node)
+        .get_conversation(&node.peer_id().to_bytes(), &peer.to_bytes(), 99)
+        .unwrap();
+    rows.into_iter().map(|row| row.ciphertext).collect()
+}
+fn recordings(node: &P2PNode, peer: PeerId) -> usize {
+    let rows = store(node)
+        .get_conversation(&node.peer_id().to_bytes(), &peer.to_bytes(), 99)
+        .unwrap();
+    rows.iter()
+        .filter(|row| {
+            store(node)
+                .voice_for_history(false, row.id)
+                .unwrap()
+                .is_some()
+        })
+        .count()
+}
+fn cache_classical_prekey(node: &P2PNode, identity: &Identity) {
+    let mut bundle = PrekeyResponse {
+        prekey: None,
+        x25519_public: *identity.x25519_public().as_bytes(),
+        signature: identity.x25519_signature().to_bytes(),
+        otpk: None,
+        pq_prekey: None,
+        suites: crate::core::identity::SUITE_CLASSICAL,
+        capability_sig: None,
+    };
+    identity.attest_prekey_bundle(&mut bundle).unwrap();
+    node.verify_and_store_prekey(identity.peer_id(), &bundle)
+        .unwrap();
+}
+
+/// Finding 1, scenario A: records nobody can open, then an honest one.
+#[tokio::test]
+async fn a_hostile_sender_cannot_stop_the_download_of_voice_from_others() {
+    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    let keeper = Keeper::new();
+    keeper.trusted_by(&mut b);
+    // Several identities, each with more than the window of one round: they
+    // must not take the common room either.
+    for _ in 0..5 {
+        let (_ed, mut eve) = node().await;
+        cache_prekey(&eve, &b.identity);
+        // The opening of the session is never sent.
+        let _ = eve.try_encrypt_offline(bp, "lost").unwrap();
+        let until = unix_seconds_now() + 6 * 24 * 3600;
+        for _ in 0..16 {
+            let big = vec![7; TIERS[2].frame];
+            let (wire, _) = eve
+                .ratchet_encrypt_and_wrap_bytes_expiring(bp, &big, None, wire::KIND_VOICE_DM, until)
+                .unwrap();
+            let stored = keeper.put(&eve, wire);
+            assert!(matches!(stored, ResponseBody::Stored { .. }));
+        }
+    }
+    for (id, rounds) in [(1, 45), (2, 10)] {
+        let target = queue(&a, bp, id, &recording(PART_DATA + 50));
+        for index in 0..2 {
+            let (_, wire) = part_and_wire(&mut a, bp, &target, index);
+            assert!(matches!(keeper.put(&a, wire), ResponseBody::Stored { .. }));
+        }
+        keeper.list(&b);
+        keeper.download(&mut b, rounds);
+        let got = recordings(&b, ap);
+        assert_eq!(got, usize::from(id), "the honest recording is stuck");
+        // Now the common room is full of records refused many times.
+        store(&b).voice_refuse_often_for_test();
+    }
+}
+
+/// Finding 1, scenario B: parts of a replaced session must not hold the room
+/// that the same recording, encrypted again, needs.
+#[tokio::test]
+async fn parts_of_a_replaced_session_do_not_hold_the_room_for_downloads() {
+    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    let keeper = Keeper::new();
+    keeper.trusted_by(&mut b);
+    let old = queue(&a, bp, 1, &recording(10 * PART_DATA));
+    for index in 0..10 {
+        let (_, wire) = part_and_wire(&mut a, bp, &old, index);
+        assert!(matches!(keeper.put(&a, wire), ResponseBody::Stored { .. }));
+    }
+    keeper.list(&b);
+    // Both sides have agreed on a new session.
+    for (node, peer) in [(&a, bp), (&b, ap)] {
+        store(node).set_repair_tag_for_test(&peer.to_bytes(), [9; 32]);
+    }
+    keeper.download(&mut b, 20);
+    let new = queue(&a, bp, 2, &recording(PART_DATA + 50));
+    for index in 0..2 {
+        let (_, wire) = part_and_wire(&mut a, bp, &new, index);
+        assert!(matches!(keeper.put(&a, wire), ResponseBody::Stored { .. }));
+    }
+    keeper.list(&b);
+    keeper.download(&mut b, 40);
+    assert_eq!(recordings(&b, ap), 1, "the new recording is stuck");
+}
+
+/// Fill every place for unfinished recordings of strangers.
+fn fill_pending(node: &P2PNode) {
+    let file = recording(PART_DATA + 500);
+    for sender in 0..8 {
+        let sender = [sender; 32];
+        for id in 0..4 {
+            let info = VoiceInfo::for_file([id; 16], VoiceCodec::OpusWebm, 1, &file).unwrap();
+            let commit = store(node).commit_received_voice(
+                VoiceReceived {
+                    sender: &sender,
+                    recipient: &node.peer_id().to_bytes(),
+                    payload: &[sender[0], id],
+                    content: &info.encode_part(&file, 0).unwrap(),
+                    kind: wire::KIND_VOICE_DM,
+                    state: None,
+                    otpk_id: None,
+                    expires_at: unix_seconds_now() + 600,
+                },
+                node.identity.keypair(),
+            );
+            commit.unwrap();
+        }
+    }
+}
+
+/// Finding 2: the recipient has no room for the recording that opens the
+/// session. The session opens all the same, in both directions.
+#[tokio::test]
+async fn a_recipient_without_room_for_the_recording_still_opens_the_session() {
+    for with_otpk in [false, true] {
+        let (_ad, mut a) = node().await;
+        let (_bd, mut b) = node().await;
+        cache_prekey(&a, &b.identity);
+        if with_otpk {
+            let otpk = b.pop_one_otpk_bundle().unwrap();
+            let remote = b.identity.clone();
+            cache_otpk(&mut a, &remote, otpk);
+        }
+        let (ap, bp) = (a.peer_id(), b.peer_id());
+        fill_pending(&b);
+        let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+        let (_, first) = part_and_wire(&mut a, bp, &target, 0);
+        let (_, second) = part_and_wire(&mut a, bp, &target, 1);
+        let text = a.try_encrypt_offline(bp, "after voice").unwrap();
+        for _ in 0..2 {
+            assert_eq!(receive(&mut b, ap, &first), Answer::rejected());
+        }
+        b.sessions.clear(); // A restart in between.
+        assert!(receive(&mut b, ap, &text).is_applied(), "otpk {with_otpk}");
+        assert_eq!(history(&b, ap), [b"after voice".to_vec()]);
+        let reply = b.try_encrypt_offline(ap, "reply").unwrap();
+        assert!(receive(&mut a, bp, &reply).is_applied());
+        // Room again: the same bytes complete the recording.
+        store(&b).drop_unfinished_voice_for_test();
+        assert!(receive(&mut b, ap, &first).is_applied());
+        assert!(receive(&mut b, ap, &second).is_applied());
+        assert_eq!(recordings(&b, ap), 1);
+    }
+}
+
+/// Finding 2: while the opening is on its way over a slow link, the next texts
+/// neither go out nor spend their attempts.
+#[tokio::test]
+async fn texts_wait_for_an_unanswered_session_opening_without_spending_attempts() {
+    let (_ad, mut a) = node().await;
+    let (_bd, b) = node().await;
+    cache_prekey(&a, &b.identity);
+    let bp = b.peer_id();
+    let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+    let (hello, _) = part_and_wire(&mut a, bp, &target, 0);
+    let mut swarm = a.swarm.take().unwrap();
+    let id = a
+        .try_send_or_queue(&mut swarm, bp, "after voice".into())
+        .unwrap();
+    for _ in 0..10 {
+        a.drain_outbox_for(&mut swarm, bp);
+    }
+    let row = |a: &P2PNode| store(a).outbox_get_for(&bp.to_bytes()).unwrap().remove(0);
+    assert_eq!((row(&a).0, row(&a).2), (id, false), "encrypted too early");
+    let state = store(&a).delivery_for_outbox(id).unwrap().unwrap();
+    assert_eq!(state.attempts, 0);
+    // The answer, whatever it is, ends the wait.
+    a.live_answer(&hello, Answer::rejected()).unwrap();
+    a.drain_outbox_for(&mut swarm, bp);
+    assert!(row(&a).2, "the text is prepared");
+}
+
+/// Finding 2: the recipient went back to a version without voice before the
+/// opening reached it. The next text opens a session of its own.
+#[tokio::test]
+async fn a_downgraded_recipient_gets_a_new_session_opening_with_the_text() {
+    let (_ad, mut a) = node().await;
+    let (_bd, mut b) = node().await;
+    cache_prekey(&a, &b.identity);
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    b.config.voice_lab_disabled = true;
+    let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+    part_and_wire(&mut a, bp, &target, 0);
+    let mut swarm = a.swarm.take().unwrap();
+    a.note_voice_support(&mut swarm, bp, false);
+    a.try_send_or_queue(&mut swarm, bp, "text".into()).unwrap();
+    a.drain_outbox_for(&mut swarm, bp);
+    let rows = store(&a).outbox_get_for(&bp.to_bytes()).unwrap();
+    assert_eq!(rows.len(), 2, "the stub and the text");
+    for (_, wire, prepared) in rows {
+        assert!(prepared);
+        assert!(receive(&mut b, ap, &wire).is_applied());
+    }
+    assert_eq!(history(&b, ap).len(), 2);
+    let reply = b.try_encrypt_offline(ap, "reply").unwrap();
+    a.swarm = Some(swarm);
+    assert!(receive(&mut a, bp, &reply).is_applied());
+}
+
+/// Finding 7: voice prepared before hybrid keys became mandatory stays here.
+#[tokio::test]
+async fn prepared_classical_voice_does_not_bypass_the_pq_policy() {
+    let (_ad, mut a) = node().await;
+    let (_bd, b) = node().await;
+    a.config.pq_mandatory = false;
+    cache_classical_prekey(&a, &b.identity);
+    let bp = b.peer_id();
+    let keeper = Keeper::new();
+    keeper.trusted_by(&mut a);
+    let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+    let (hello, wire) = part_and_wire(&mut a, bp, &target, 0);
+    let now = unix_seconds_now();
+    let job = store(&a)
+        .voice_mailbox_job(hello.part.outbox_id, &wire, a.identity.keypair(), now)
+        .unwrap();
+    drop(job);
+    store(&a)
+        .voice_mark_stored(hello.part.outbox_id, now)
+        .unwrap();
+    a.config.pq_mandatory = true;
+    let mut swarm = a.swarm.take().unwrap();
+    a.resend_opening(&mut swarm, bp, &hello.part, Instant::now())
+        .unwrap();
+    assert!(a.voice.live.is_empty(), "repeated to the recipient");
+    let keepers = a.trusted_mailbox_peers().unwrap();
+    let sent = a.replicate_voice(&mut swarm, &keepers, Instant::now());
+    assert!(
+        !sent.unwrap() && a.inflight_mailbox.is_empty(),
+        "copied to a keeper"
+    );
+}
+
+impl Keeper {
+    /// Run `rounds` rounds of the sender without its pauses.
+    fn upload(&self, node: &mut P2PNode, rounds: usize) {
+        let mut swarm = node.swarm.take().unwrap();
+        for _ in 0..rounds {
+            let now = Instant::now();
+            node.voice.keeper_next = now;
+            node.voice.allowance.clear();
+            node.voice.lanes.clear();
+            node.voice_round(&mut swarm, now).unwrap();
+            for (_, rpc) in std::mem::take(&mut node.inflight_mailbox) {
+                let body = Some(self.answer(&rpc.request, node.peer_id()).body);
+                match rpc.work {
+                    MailboxWork::Voice(rpc) => {
+                        node.voice_keeper_answer(&mut swarm, self.peer(), rpc, body)
+                    }
+                    MailboxWork::VoiceRoom(job) => node.voice_room_answer(self.peer(), job, body),
+                    _ => {}
+                }
+            }
+        }
+        node.swarm = Some(swarm);
+    }
+}
+
+/// Finding 5: long recordings for people who are away leave room in the keeper
+/// for texts, to them and to others. Real quotas of a real keeper store.
+#[tokio::test]
+async fn voice_for_absent_people_leaves_room_for_texts() {
+    let (_ad, mut a) = node().await;
+    let keeper = Keeper::new();
+    keeper.trusted_by(&mut a);
+    let people: Vec<_> = (0..5).map(|_| Identity::generate()).collect();
+    let mut targets = Vec::new();
+    for person in &people {
+        cache_prekey(&a, person);
+    }
+    for (i, person) in people[..4].iter().enumerate() {
+        for id in 0..2 {
+            let id = (i * 2 + id) as u8;
+            targets.push(queue(
+                &a,
+                person.peer_id(),
+                id,
+                &recording(wire::MAX_VOICE_BYTES),
+            ));
+        }
+    }
+    keeper.upload(&mut a, 50);
+    let sent: Vec<_> = targets.iter().map(|t| delivery(&a, t).sent_parts).collect();
+    assert!(sent.iter().sum::<u32>() >= 20, "voice is stored: {sent:?}");
+    assert!(
+        sent.iter().sum::<u32>() < 12 * 8,
+        "and has to wait: {sent:?}"
+    );
+    assert!(sent[0] == 12, "one whole recording fits: {sent:?}");
+    let waiting = targets.iter().map(|t| delivery(&a, t)).filter(|d| {
+        d.state == VoiceDeliveryState::Sending && d.error_code.as_deref() == Some("mailbox_full")
+    });
+    assert!(waiting.count() >= 1, "the reason is shown");
+    for person in &people {
+        let text = a.try_encrypt_offline(person.peer_id(), "text").unwrap();
+        let stored = keeper.put(&a, text);
+        assert!(
+            matches!(stored, ResponseBody::Stored { .. }),
+            "no room for a text"
+        );
+    }
+}
+
+/// Finding 6: parts encrypted anew wait for the room that their old copies
+/// hold, and go on as soon as the recipient has fetched those.
+#[tokio::test]
+async fn parts_encrypted_anew_get_the_room_of_their_old_copies() {
+    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    let keeper = Keeper::new();
+    keeper.trusted_by(&mut a);
+    keeper.trusted_by(&mut b);
+    let target = queue(&a, bp, 1, &recording(wire::MAX_VOICE_BYTES));
+    keeper.upload(&mut a, 12);
+    assert_eq!(delivery(&a, &target).state, VoiceDeliveryState::InMailbox);
+    for index in 0..12 {
+        let row = store(&a).voice_part_row(&target, index).unwrap().unwrap();
+        store(&a).voice_reset_part(row.outbox_id).unwrap();
+    }
+    keeper.upload(&mut a, 5);
+    let state = delivery(&a, &target);
+    assert!(state.sent_parts < 12);
+    assert_eq!(state.error_code.as_deref(), Some("mailbox_full"));
+    keeper.list(&b);
+    keeper.download(&mut b, 30);
+    assert_eq!(recordings(&b, ap), 1);
+    store(&a).voice_ask_again_for_test(); // As if the pauses had passed.
+    keeper.upload(&mut a, 40);
+    let state = delivery(&a, &target);
+    assert_eq!((state.sent_parts, state.error_code), (12, None));
+}
+
+/// Finding 9: a silent keeper holds the slot of a text request as short as
+/// before, only a voice record gets more time.
+#[tokio::test]
+async fn a_silent_keeper_frees_the_slots_of_texts_after_fifteen_seconds() {
+    let (_ad, mut a) = node().await;
+    let keeper = Keeper::new();
+    keeper.trusted_by(&mut a);
+    let (peer, address) = a.trusted_mailbox_peers().unwrap().remove(0);
+    let mut swarm = a.swarm.take().unwrap();
+    for work in [MailboxWork::Sender(1), MailboxWork::VoiceRoom(2)] {
+        let locator = DropLocator {
+            sender: a.peer_id().to_bytes(),
+            recipient: peer.to_bytes(),
+            drop_id: [1; 32],
+        };
+        let body = RequestBody::GetAck { locator };
+        a.voice_rpc(&mut swarm, &(peer, address.clone()), body, work)
+            .unwrap();
+    }
+    let (hello, _) = {
+        a.swarm = Some(swarm);
+        let other = Identity::generate();
+        cache_prekey(&a, &other);
+        let target = queue(&a, other.peer_id(), 1, &recording(100));
+        let made = part_and_wire(&mut a, other.peer_id(), &target, 0);
+        swarm = a.swarm.take().unwrap();
+        made
+    };
+    let rpc = VoiceRpc {
+        peer: hello.peer,
+        part: hello.part,
+        job_id: 3,
+        op: KeeperOp::Store,
+        wire_len: 0,
+    };
+    let locator = DropLocator {
+        sender: a.peer_id().to_bytes(),
+        recipient: peer.to_bytes(),
+        drop_id: [2; 32],
+    };
+    let body = RequestBody::GetAck { locator };
+    a.voice_rpc(&mut swarm, &(peer, address), body, MailboxWork::Voice(rpc))
+        .unwrap();
+    a.expire_mailbox_requests();
+    assert_eq!(a.inflight_mailbox.len(), 3);
+    for rpc in a.inflight_mailbox.values_mut() {
+        rpc.sent -= Duration::from_secs(16);
+    }
+    a.expire_mailbox_requests();
+    let left: Vec<_> = a.inflight_mailbox.values().collect();
+    assert!(left.len() == 1 && matches!(left[0].work, MailboxWork::Voice(_)));
+}
+
+/// Finding 10: voice in both directions as fast as its budget allows, texts in
+/// between, against the rate limit of a real keeper store.
+#[tokio::test]
+async fn voice_requests_never_use_up_the_rate_that_texts_need() {
+    let (_ad, mut a) = node().await;
+    let keeper = Keeper::new();
+    let start = unix_seconds_now();
+    let mut server =
+        crate::storage::KeeperStore::open(keeper.dir.path(), [0; 32], keeper.peer()).unwrap();
+    let begin = Instant::now();
+    let (mut voice, mut text) = (0, 0);
+    for tenth in 0..1200u64 {
+        let at = begin + Duration::from_millis(100 * tenth);
+        // Two texts every five seconds do not ask for permission.
+        let texts = if tenth % 50 == 0 { 2 } else { 0 };
+        let parts = usize::from(a.voice.keeper_spares(&keeper.peer(), at));
+        for _ in 0..texts + parts {
+            a.voice.keeper_asked_at(keeper.peer(), at);
+            let now = start + (tenth / 10) as i64;
+            let body = RequestBody::GetAck {
+                locator: DropLocator {
+                    sender: a.peer_id().to_bytes(),
+                    recipient: keeper.peer().to_bytes(),
+                    drop_id: [0; 32],
+                },
+            };
+            let key = a.identity.keypair();
+            let request = MailboxRequest::new(keeper.peer().to_bytes(), body, key, now).unwrap();
+            let answer = server
+                .handle(&request, a.peer_id(), keeper.identity.keypair(), now)
+                .unwrap();
+            assert!(
+                matches!(answer.body, ResponseBody::NotFound),
+                "{tenth}: refused"
+            );
+        }
+        voice += parts;
+        text += texts;
+    }
+    assert!(voice > 60 && text == 48, "{voice} {text}");
+}
+
+/// Finding 2: an outdated key in the opening. The same recording goes out again
+/// in another session instead of repeating bytes nobody can open.
+#[tokio::test]
+async fn an_opening_with_an_outdated_key_starts_another_session() {
+    for (reason, failed) in [
+        (RejectionReason::UnknownPrekeyGeneration, false),
+        (RejectionReason::PqRequired, true),
+    ] {
+        let (_ad, mut a) = node().await;
+        let (_bd, mut b) = node().await;
+        cache_prekey(&a, &b.identity);
+        let (ap, bp) = (a.peer_id(), b.peer_id());
+        let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+        let (hello, old) = part_and_wire(&mut a, bp, &target, 0);
+        a.live_answer(&hello, rejected(reason)).unwrap();
+        assert!(!a.sessions.contains_key(&bp));
+        assert_eq!(
+            delivery(&a, &target).state == VoiceDeliveryState::Failed,
+            failed
+        );
+        // Nothing is encrypted for the old key, whatever is sent next.
+        assert_eq!(a.cached_prekey(&bp).is_none(), !failed);
+        let mut swarm = a.swarm.take().unwrap();
+        let text = a.try_send_or_queue(&mut swarm, bp, "text".into()).unwrap();
+        a.drain_outbox_for(&mut swarm, bp);
+        a.swarm = Some(swarm);
+        let rows = store(&a).outbox_get_for(&bp.to_bytes()).unwrap();
+        assert!(rows.iter().all(|row| row.0 != text || row.2 == failed));
+        assert!(failed || !a.sessions.contains_key(&bp));
+        if failed {
+            let wire = rows.iter().find(|row| row.0 == text).unwrap().1.clone();
+            assert!(receive(&mut b, ap, &wire).is_applied());
+            a.retry_voice(target.file_id).unwrap();
+        }
+        cache_prekey(&a, &b.identity);
+        for index in 0..2 {
+            let (_, wire) = part_and_wire(&mut a, bp, &target, index);
+            assert!(wire != old);
+            assert!(receive(&mut b, ap, &wire).is_applied());
+        }
+        assert_eq!(recordings(&b, ap), 1);
+    }
+}
+
+/// Finding 2: a recording that fails for good, or whose group changes, does not
+/// take the session opening with it.
+#[tokio::test]
+async fn a_failed_recording_leaves_its_session_opening_in_the_queue() {
+    let (_ad, mut a) = node().await;
+    let (_bd, mut b) = node().await;
+    cache_prekey(&a, &b.identity);
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+    let (hello, wire) = part_and_wire(&mut a, bp, &target, 0);
+    store(&a)
+        .voice_fail(target.file_id, &bp.to_bytes(), "prepare_failed")
+        .unwrap();
+    assert_eq!(delivery(&a, &target).state, VoiceDeliveryState::Failed);
+    let (opening, stored) = a.unanswered_opening(bp).unwrap().expect("opening lost");
+    assert!(opening.outbox_id == hello.part.outbox_id && !stored);
+    assert!(opening.file_id != target.file_id);
+    assert!(store(&a).voice_outbox_content(opening.outbox_id).unwrap().0 == wire);
+    assert!(receive(&mut b, ap, &wire).is_applied());
+    a.live_answer(
+        &LivePart {
+            peer: bp,
+            part: opening,
+        },
+        Answer::Applied,
+    )
+    .unwrap();
+    assert!(a.unanswered_opening(bp).unwrap().is_none());
+    let text = a.try_encrypt_offline(bp, "text").unwrap();
+    assert!(receive(&mut b, ap, &text).is_applied());
+}
+
+/// The recipient has the session although the answer to its opening says
+/// otherwise or is lost: the session stays, and texts do not wait.
+#[tokio::test]
+async fn a_session_the_recipient_has_is_never_dropped() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Sign {
+        Refusal,
+        Text,
+        Reply,
+    }
+    for sign in [Sign::Refusal, Sign::Text, Sign::Reply] {
+        let (_ad, mut a) = node().await;
+        let (_bd, mut b) = node().await;
+        cache_prekey(&a, &b.identity);
+        let (ap, bp) = (a.peer_id(), b.peer_id());
+        let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+        let (hello, wire) = part_and_wire(&mut a, bp, &target, 0);
+        if sign == Sign::Refusal {
+            fill_pending(&b);
+        }
+        let answer = receive(&mut b, ap, &wire);
+        assert_eq!(answer.is_applied(), sign != Sign::Refusal);
+        assert!(a.texts_wait_for_opening(bp, true));
+        match sign {
+            Sign::Refusal => a.live_answer(&hello, answer).unwrap(),
+            Sign::Text => {
+                // The keeper had the opening, so the text was not held back.
+                let mut swarm = a.swarm.take().unwrap();
+                store(&a)
+                    .voice_mark_stored(hello.part.outbox_id, 1)
+                    .unwrap();
+                let id = a.try_send_or_queue(&mut swarm, bp, "text".into()).unwrap();
+                a.drain_outbox_for(&mut swarm, bp);
+                a.swarm = Some(swarm);
+                store(&a).acknowledge_outbox_dm(id).unwrap();
+            }
+            Sign::Reply => {
+                let reply = b.try_encrypt_offline(ap, "reply").unwrap();
+                assert!(receive(&mut a, bp, &reply).is_applied());
+            }
+        }
+        assert!(!a.texts_wait_for_opening(bp, true));
+        a.sessions.clear(); // Also after a restart.
+        a.restore_session_if_persisted(&bp);
+        let mut swarm = a.swarm.take().unwrap();
+        a.note_voice_support(&mut swarm, bp, false);
+        a.swarm = Some(swarm);
+        assert!(a.sessions.contains_key(&bp));
+        let text = a.try_encrypt_offline(bp, "later").unwrap();
+        assert!(receive(&mut b, ap, &text).is_applied());
+    }
+}
+
+/// The PQ policy forbids a prepared classical opening. Its session goes with it
+/// only if the recipient cannot have it.
+#[tokio::test]
+async fn a_forbidden_opening_takes_its_session_along_unless_it_was_sent() {
+    for sent in [false, true] {
+        let (_ad, mut a) = node().await;
+        let (_bd, mut b) = node().await;
+        a.config.pq_mandatory = false;
+        cache_classical_prekey(&a, &b.identity);
+        let (ap, bp) = (a.peer_id(), b.peer_id());
+        let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+        let (hello, wire) = part_and_wire(&mut a, bp, &target, 0);
+        let id = hello.part.outbox_id;
+        if sent {
+            assert!(a.voice_suite_allowed(bp, id, &wire).unwrap());
+        }
+        a.config.pq_mandatory = true;
+        assert!(!a.voice_suite_allowed(bp, id, &wire).unwrap());
+        assert_eq!(a.sessions.contains_key(&bp), sent);
+        if !sent {
+            cache_prekey(&a, &b.identity);
+            let text = a.try_encrypt_offline(bp, "text").unwrap();
+            assert!(receive(&mut b, ap, &text).is_applied());
+        }
+    }
 }

@@ -204,6 +204,18 @@ impl MessageStore {
         Ok(())
     }
 
+    /// The recipient cannot open this yet, for a reason that is not its fault:
+    /// the same bytes go again, and the attempt does not count.
+    pub fn delivery_postpone(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE dm_deliveries SET state='queued',attempts=MAX(0,attempts-1),
+             next_attempt_at=?2+30,error_code='recipient_rejected'
+             WHERE outbox_id=?1 AND state='sending'",
+            params![id, chrono_time()],
+        )?;
+        Ok(())
+    }
+
     pub fn delivery_prekey_result(&self, peer: &[u8], success: bool) -> Result<()> {
         let mut stmt = self.conn.prepare(
             "SELECT d.outbox_id FROM dm_deliveries d JOIN outbox o ON o.id = d.outbox_id

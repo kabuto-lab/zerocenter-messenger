@@ -406,6 +406,81 @@ async fn an_offline_contact_gets_the_recording_from_a_keeper() {
     assert_eq!(left, 0);
 }
 
+/// The first message ever is a recording, and a text follows at once. The text
+/// must not go ahead of the part that opens the session, nor fail because of it.
+#[tokio::test]
+async fn a_text_right_after_a_first_contact_by_voice_arrives() {
+    let alice = Node::new().await;
+    let bob = Node::new().await;
+    alice.connect(&bob).await;
+    let file = recording(3 * 89_146);
+    let chat = VoiceChat::Direct(bob.peer());
+    alice.send_voice(chat, 1, &file).await;
+    alice.send_text(bob.peer(), "right after").await;
+    let from = VoiceChat::Direct(alice.peer());
+    bob.received(from, 40, &file).await;
+    let texts = |rows: Vec<MessageDto>| rows.iter().filter(|m| m.voice.is_none()).count();
+    assert_eq!(texts(bob.messages(alice.peer()).await), 1);
+    let done = alice
+        .until(chat, 20, |d| d.state == State::Acknowledged)
+        .await;
+    assert_eq!(done.delivered_to, 1);
+    bob.send_text(alice.peer(), "answer").await;
+    timeout(Duration::from_secs(10), async {
+        while alice.messages(bob.peer()).await.len() < 3 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no answer");
+    let refused = "SELECT count(*) FROM dm_deliveries WHERE state!='acknowledged' OR attempts>1";
+    assert_eq!(count(&alice, refused), 0);
+}
+
+/// The same while the other side is away: both wait in a keeper.
+#[tokio::test]
+async fn a_first_contact_by_voice_and_a_text_wait_in_a_keeper() {
+    let keeper = Node::start(true, vec![], false).await;
+    let keepers = vec![keeper.address().to_string()];
+    let mut alice = Node::start(false, keepers.clone(), false).await;
+    let mut bob = Node::start(false, keepers, false).await;
+    alice.connect(&bob).await;
+    let fetch = NodeCommand::FetchPrekey(bob.peer());
+    alice.tx.send(fetch).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while count(&alice, "SELECT count(*) FROM prekey_bundle_cache") == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no keys");
+    sleep(Duration::from_millis(500)).await; // What Bob supports.
+    bob.stop().await;
+    let file = recording(2 * 89_146);
+    let chat = VoiceChat::Direct(bob.peer());
+    alice.send_voice(chat, 1, &file).await;
+    alice.send_text(bob.peer(), "right after").await;
+    alice.until(chat, 60, |d| d.state == State::InMailbox).await;
+    timeout(Duration::from_secs(40), async {
+        while count(&keeper, "SELECT count(*) FROM keeper_records") < 3 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the text was not stored");
+    alice.stop().await;
+    bob.restart().await;
+    bob.received(VoiceChat::Direct(alice.peer()), 60, &file)
+        .await;
+    timeout(Duration::from_secs(40), async {
+        while bob.messages(alice.peer()).await.len() < 2 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the text did not arrive");
+}
+
 fn count(node: &Node, query: &str) -> i64 {
     let file = if node.keeper && query.contains("keeper_records") {
         "keeper.db"

@@ -24,12 +24,23 @@ use libp2p::identity::Keypair;
 /// receiver refuses a gap above 1000 (`megolm::MAX_SKIP`).
 const ROTATE_AFTER: i64 = 500;
 const ROTATE_ALWAYS: i64 = 900;
+/// Our record in a keeper: mailbox job, recipient, drop id.
+type KeeperCopy = (i64, Vec<u8>, [u8; 32]);
+/// Recordings of one recipient considered in one round. Those that cannot move
+/// now do not stop the next ones, but a long queue is not read as a whole.
+const MAX_PLANNED_PER_RECIPIENT: i64 = 16;
+/// Shown for a recording that waits for free space in the mailbox.
+const MAILBOX_FULL: &str = "mailbox_full";
 /// Refused recordings remembered per sender, so a repeated part gets the same
 /// answer instead of starting a new assembly.
 const MAX_REJECTED_PER_SENDER: i64 = 32;
 /// Downloaded but not yet accepted voice records. The rest of the mailbox
 /// fetch quota stays free for text.
-const MAX_HELD_FETCH_BYTES: i64 = 4 * 1024 * 1024;
+pub(super) const MAX_HELD_FETCH_BYTES: i64 = 4 * 1024 * 1024;
+/// A downloaded record refused this often gives its room to others, if they
+/// wait for it, and is downloaded again after the pause.
+pub(super) const REFUSALS_BEFORE_PUT_BACK: i64 = 4;
+pub(super) const PUT_BACK_SECS: i64 = 900;
 
 /// Errors after which a part is encrypted again instead of failing: the
 /// receiver keeps the first copy of every part, so this cannot duplicate it.
@@ -207,6 +218,7 @@ impl MessageStore {
                 size INTEGER NOT NULL CHECK(size>=0),
                 expires_at INTEGER NOT NULL,
                 group_epoch INTEGER, group_gen INTEGER,
+                stranger INTEGER NOT NULL DEFAULT 0 CHECK(stranger IN (0,1)),
                 body BLOB NOT NULL);
              CREATE INDEX IF NOT EXISTS voice_files_chat ON voice_files(chat_tag);
              CREATE INDEX IF NOT EXISTS voice_files_sender ON voice_files(sender_tag,state);
@@ -222,6 +234,7 @@ impl MessageStore {
                 state TEXT NOT NULL CHECK(state IN ('active','acknowledged','failed')),
                 acked INTEGER NOT NULL DEFAULT 0,
                 stub_sent INTEGER NOT NULL DEFAULT 0 CHECK(stub_sent IN (0,1)),
+                stub_outbox INTEGER,
                 error_code TEXT, body BLOB NOT NULL,
                 PRIMARY KEY(file_id,peer_tag));
              CREATE INDEX IF NOT EXISTS voice_targets_peer ON voice_targets(peer_tag,state);
@@ -229,12 +242,19 @@ impl MessageStore {
                 outbox_id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
                 file_id INTEGER NOT NULL REFERENCES voice_files(id) ON DELETE CASCADE,
                 peer_tag BLOB NOT NULL, idx INTEGER NOT NULL, stored_at INTEGER,
+                answered INTEGER NOT NULL DEFAULT 0 CHECK(answered IN (0,1)),
+                sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN (0,1)),
                 UNIQUE(file_id,peer_tag,idx));
              CREATE TABLE IF NOT EXISTS voice_caps (
                 peer_tag BLOB PRIMARY KEY, supported INTEGER NOT NULL CHECK(supported IN (0,1)),
                 checked_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS voice_chain_use (
                 group_id BLOB PRIMARY KEY, gen INTEGER NOT NULL, used INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS voice_keeper_use (
+                job_id INTEGER NOT NULL, keeper_tag BLOB NOT NULL, peer_tag BLOB NOT NULL,
+                bytes INTEGER NOT NULL CHECK(bytes>=0), expires_at INTEGER NOT NULL,
+                next_ask INTEGER NOT NULL DEFAULT 0, asked INTEGER NOT NULL DEFAULT 0,
+                body BLOB NOT NULL, PRIMARY KEY(job_id,keeper_tag));
              DROP TRIGGER IF EXISTS voice_history_deleted;
              DROP TRIGGER IF EXISTS voice_group_history_deleted;
              DROP TRIGGER IF EXISTS voice_outbox_deleted;
@@ -310,12 +330,82 @@ impl MessageStore {
         Ok(file)
     }
 
-    /// Stored audio of the profile plus `extra`, checked against its limit.
+    /// Whether our own recording of this size may be stored.
     fn voice_fits(&self, tx: &Connection, extra: u64) -> Result<bool> {
         let used: i64 = tx.query_row("SELECT coalesce(sum(size),0) FROM voice_files", [], |r| {
             r.get(0)
         })?;
         Ok(used as u64 + extra <= wire::MAX_STORED_BYTES)
+    }
+
+    /// Whether we have ever shown interest in this sender: gave it a name, wrote
+    /// to it, or wrote in a group with it. Being written to, or added to a group
+    /// by a stranger, is not enough.
+    fn voice_knows(&self, tx: &Connection, me: &[u8], sender: &[u8]) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contacts WHERE peer_id=?1 AND length(alias)>0)
+                OR EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND sender=?2)
+                OR EXISTS(SELECT 1 FROM group_members m JOIN groups g ON g.group_id=m.group_id
+                    WHERE m.peer_id=?1 AND (g.founder_pid=?2
+                        OR EXISTS(SELECT 1 FROM group_messages t WHERE t.group_id=m.group_id AND t.sender=?2)))",
+            params![sender, me],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether a new recording of this sender may be started: its share of the
+    /// places for unfinished ones and of the storage.
+    fn voice_admits(
+        &self,
+        tx: &Connection,
+        me: &[u8],
+        sender: &[u8],
+        info: &VoiceInfo,
+        now: i64,
+    ) -> Result<bool> {
+        let tag = self.voice_sender_tag(sender);
+        let known = self.voice_knows(tx, me, sender)?;
+        let (mut pending, mut pending_own, mut pending_strangers) = (0, 0, 0);
+        let groups = tx
+            .prepare(
+                "SELECT sender_tag,stranger,count(*) FROM voice_files
+                 WHERE state='partial' AND expires_at>?1 GROUP BY sender_tag,stranger",
+            )?
+            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(Vec<u8>, bool, usize)>>>()?;
+        for (owner, stranger, count) in groups {
+            pending += count;
+            pending_own += if owner == tag { count } else { 0 };
+            pending_strangers += if stranger { count } else { 0 };
+        }
+        // A one-part recording is complete at once and never pending.
+        if info.total() > 1
+            && (pending >= wire::MAX_PENDING_TOTAL
+                || pending_own >= wire::MAX_PENDING_PER_SENDER
+                || (!known && pending_strangers >= wire::MAX_PENDING_STRANGERS))
+        {
+            return Ok(false);
+        }
+        // The whole recording is reserved with its first part, so an accepted
+        // one can always be finished.
+        let size = info.stored_len() as u64;
+        let (received, own, strangers): (i64, i64, i64) = tx.query_row(
+            "SELECT coalesce(sum(size),0),
+                coalesce(sum(CASE WHEN sender_tag=?1 THEN size ELSE 0 END),0),
+                coalesce(sum(CASE WHEN stranger=1 THEN size ELSE 0 END),0)
+             FROM voice_files WHERE incoming=1",
+            [&tag],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let share = if known {
+            wire::MAX_STORED_PER_SENDER
+        } else {
+            wire::MAX_STORED_PER_STRANGER
+        };
+        Ok(own as u64 + size <= share
+            && received as u64 + size <= wire::MAX_STORED_BYTES - wire::OWN_STORED_RESERVE
+            && (known || strangers as u64 + size <= wire::MAX_STORED_STRANGERS)
+            && self.voice_fits(tx, size)?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -512,13 +602,31 @@ impl MessageStore {
         let now = chrono_time();
         let files = tx
             .prepare(
-                "SELECT f.id,f.expires_at FROM voice_targets t JOIN voice_files f ON f.id=t.file_id
-                 WHERE t.peer_tag=?1 AND t.state='active' AND t.stub_sent=0 AND f.expires_at>?2
+                "SELECT f.id,f.expires_at,t.stub_outbox FROM voice_targets t JOIN voice_files f ON f.id=t.file_id
+                 WHERE t.peer_tag=?1 AND t.state='active' AND f.expires_at>?2 AND (t.stub_sent=0
+                    OR EXISTS(SELECT 1 FROM dm_deliveries d WHERE d.outbox_id=t.stub_outbox AND d.state='failed'))
                  ORDER BY f.id",
             )?
-            .query_map(params![tag, now], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
-        for &(id, expires_at) in &files {
+            .query_map(params![tag, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, i64, Option<i64>)>>>()?;
+        for &(id, expires_at, failed) in &files {
+            // A stub has no history row, so nobody else could send it again.
+            // Its prepared bytes may carry the only session opening.
+            if let Some(failed) = failed {
+                let again = tx.execute(
+                    &format!(
+                        "UPDATE dm_deliveries SET state='queued',attempts=0,next_attempt_at=0,error_code=NULL
+                         WHERE outbox_id=?1 AND state='failed' AND expires_at>?2
+                         AND coalesce(error_code,'') NOT IN ({REENCRYPT_CODES})"
+                    ),
+                    params![failed, now],
+                )?;
+                if again == 1 {
+                    continue;
+                }
+                tx.execute("DELETE FROM dm_deliveries WHERE outbox_id=?1", [failed])?;
+                tx.execute("DELETE FROM outbox WHERE id=?1", [failed])?;
+            }
             let body = self.voice_body(id)?;
             let group = match &body.chat {
                 Chat::Direct(_) => None,
@@ -529,13 +637,14 @@ impl MessageStore {
                 "INSERT INTO outbox(peer_id,ciphertext,created_at,ttl,is_wire_bytes) VALUES(?1,?2,?3,?4,0)",
                 params![tag, self.encrypt_at_rest(text.as_bytes()), now, expires_at - now],
             )?;
+            let outbox_id = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO dm_deliveries(outbox_id,state,expires_at) VALUES(?1,'queued',?2)",
-                params![tx.last_insert_rowid(), expires_at],
+                params![outbox_id, expires_at],
             )?;
             tx.execute(
-                "UPDATE voice_targets SET stub_sent=1 WHERE file_id=?1 AND peer_tag=?2",
-                params![id, tag],
+                "UPDATE voice_targets SET stub_sent=1,stub_outbox=?3 WHERE file_id=?1 AND peer_tag=?2",
+                params![id, tag, outbox_id],
             )?;
         }
         Ok(files.len())
@@ -547,16 +656,20 @@ impl MessageStore {
         let rows = self
             .conn
             .prepare(
-                "SELECT t.file_id,t.acked,t.body,f.total,coalesce((
+                "WITH waiting AS (SELECT t.file_id,t.acked,t.body,f.total,coalesce((
                     SELECT sum(1<<o.idx) FROM voice_outbox o WHERE o.file_id=t.file_id
-                    AND o.peer_tag=t.peer_tag AND o.stored_at IS NOT NULL),0),coalesce((
+                    AND o.peer_tag=t.peer_tag AND o.stored_at IS NOT NULL),0) AS stored,coalesce((
                     SELECT sum(1<<o.idx) FROM voice_outbox o WHERE o.file_id=t.file_id
-                    AND o.peer_tag=t.peer_tag AND o.stored_at<=?2),0)
+                    AND o.peer_tag=t.peer_tag AND o.stored_at<=?2),0) AS stale,t.peer_tag
                  FROM voice_targets t JOIN voice_files f ON f.id=t.file_id
                  JOIN voice_caps c ON c.peer_tag=t.peer_tag AND c.supported=1
-                 WHERE t.state='active' AND f.expires_at>?1 ORDER BY t.file_id",
+                 WHERE t.state='active' AND f.expires_at>?1),
+                 turns AS (SELECT *,row_number() OVER (PARTITION BY peer_tag
+                    ORDER BY (acked|stored)=(1<<total)-1,file_id) AS turn
+                 FROM waiting WHERE (acked|stored)<>(1<<total)-1 OR stale<>0)
+                 SELECT file_id,acked,body,total,stored,stale FROM turns WHERE turn<=?3 ORDER BY file_id",
             )?
-            .query_map([now, stale_before], |r| {
+            .query_map([now, stale_before, MAX_PLANNED_PER_RECIPIENT], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, u16>(1)?,
@@ -568,19 +681,26 @@ impl MessageStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut targets = Vec::new();
-        for (file_id, acked, peer, total, stored, stale) in rows {
-            if (acked | stored) == full_mask(total) && stale == 0 {
-                continue;
-            }
-            let body = self.voice_body(file_id)?;
+        // One description serves all recipients of a group recording.
+        let mut last: Option<(i64, Option<GroupId>, VoiceInfo)> = None;
+        for (file_id, acked, peer, _, stored, stale) in rows {
+            let (group, info) = match last {
+                Some((id, group, info)) if id == file_id => (group, info),
+                _ => {
+                    let body = self.voice_body(file_id)?;
+                    let group = match body.chat {
+                        Chat::Direct(_) => None,
+                        Chat::Group(group) => Some(group),
+                    };
+                    last = Some((file_id, group, body.info));
+                    (group, body.info)
+                }
+            };
             targets.push(VoiceTarget {
                 file_id,
                 peer: self.decrypt_at_rest(&peer)?,
-                group: match body.chat {
-                    Chat::Direct(_) => None,
-                    Chat::Group(group) => Some(group),
-                },
-                info: body.info,
+                group,
+                info,
                 acked,
                 stored,
                 stale,
@@ -841,11 +961,12 @@ impl MessageStore {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         for id in stale {
+            self.voice_detach_opening_in(&tx, id, None)?;
             tx.execute("DELETE FROM voice_outbox WHERE file_id=?1", [id])?;
             Self::voice_drop_group_bodies(&tx, id)?;
             reset += 1;
         }
-        // A detached session opening (see `voice_delete_chat_in`) is of no use
+        // A detached session opening (see `voice_detach_opening_in`) is of no use
         // once its prepared wire is gone.
         tx.execute(
             "DELETE FROM voice_files WHERE incoming=0 AND history_id IS NULL AND group_history_id IS NULL
@@ -935,6 +1056,139 @@ impl MessageStore {
         self.mailbox_signed_job(job, keypair, now)
     }
 
+    /// Whether the recipient of this session opening has answered it in any way.
+    pub fn voice_opening_answered(&self, outbox_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM voice_outbox WHERE outbox_id=?1 AND answered=1)",
+            [outbox_id],
+            |r| r.get(0),
+        )?)
+    }
+    /// Whether this session opening may have left this device.
+    pub fn voice_opening_sent(&self, outbox_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM voice_outbox
+             WHERE outbox_id=?1 AND (sent=1 OR stored_at IS NOT NULL))",
+            [outbox_id],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn voice_note_opening_sent(&self, outbox_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE voice_outbox SET sent=1 WHERE outbox_id=?1 AND sent=0",
+            [outbox_id],
+        )?;
+        Ok(())
+    }
+    pub fn voice_note_opening_answer(&self, outbox_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE voice_outbox SET answered=1 WHERE outbox_id=?1",
+            [outbox_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn voice_part_stored(&self, outbox_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM voice_outbox WHERE outbox_id=?1 AND stored_at IS NOT NULL)",
+            [outbox_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// A keeper has confirmed this copy: it takes room there until its
+    /// recipient fetches it, even if we encrypt the part anew meanwhile.
+    pub fn voice_copy_stored(
+        &self,
+        job_id: i64,
+        keeper: &[u8],
+        receipt: &crate::protocol::mailbox::StoreReceipt,
+        wire_len: usize,
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&(&receipt.recipient, receipt.drop_id))?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO voice_keeper_use(job_id,keeper_tag,peer_tag,bytes,expires_at,body)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                job_id,
+                self.repair_index(b"mailbox-v2-keeper", keeper),
+                outbox_peer_tag(&self.dek, &receipt.recipient),
+                (wire_len as u64 + wire::KEEPER_RECORD_OVERHEAD) as i64,
+                receipt.expires_at,
+                self.encrypt_at_rest(&body)
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn voice_copy_gone(&self, keeper: &[u8], job_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM voice_keeper_use WHERE job_id=?1 AND keeper_tag=?2",
+            params![job_id, self.repair_index(b"mailbox-v2-keeper", keeper)],
+        )?;
+        Ok(())
+    }
+    /// Whether a voice record of this size fits our share of a keeper.
+    pub fn voice_keeper_room(
+        &self,
+        keeper: &[u8],
+        recipient: &[u8],
+        wire_len: usize,
+        now: i64,
+    ) -> Result<bool> {
+        let (all, pair): (i64, i64) = self.conn.query_row(
+            "SELECT coalesce(sum(bytes),0),coalesce(sum(CASE WHEN peer_tag=?2 THEN bytes ELSE 0 END),0)
+             FROM voice_keeper_use WHERE keeper_tag=?1 AND expires_at>?3",
+            params![
+                self.repair_index(b"mailbox-v2-keeper", keeper),
+                outbox_peer_tag(&self.dek, recipient),
+                now
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let new = wire_len as u64 + wire::KEEPER_RECORD_OVERHEAD;
+        Ok(all as u64 + new <= wire::MAX_KEEPER_IN_ALL
+            && pair as u64 + new <= wire::MAX_KEEPER_PER_RECIPIENT)
+    }
+    /// A copy that belongs to no waiting part any more: job, recipient, drop id.
+    /// Also moves the next question about it further away.
+    pub fn voice_forgotten_copy(&self, keeper: &[u8], now: i64) -> Result<Option<KeeperCopy>> {
+        let tag = self.repair_index(b"mailbox-v2-keeper", keeper);
+        let row: Option<(i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT job_id,body FROM voice_keeper_use u WHERE keeper_tag=?1 AND expires_at>?2
+                 AND next_ask<=?2 AND NOT EXISTS(SELECT 1 FROM mailbox_jobs j WHERE j.id=u.job_id)
+                 ORDER BY next_ask,job_id LIMIT 1",
+                params![tag, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((job_id, blob)) = row else {
+            return Ok(None);
+        };
+        self.conn.execute(
+            "UPDATE voice_keeper_use SET next_ask=?3+min(900,30*(1<<min(asked,5))),asked=asked+1
+             WHERE job_id=?1 AND keeper_tag=?2",
+            params![job_id, tag, now],
+        )?;
+        let (recipient, drop_id) = serde_json::from_slice(&self.decrypt_at_rest(&blob)?)?;
+        Ok(Some((job_id, recipient, drop_id)))
+    }
+    /// Show, or stop showing, that a recording waits for space in the mailbox.
+    pub fn voice_note_room(&self, file_id: i64, peer: &[u8], room: bool) -> Result<()> {
+        let (from, to) = if room {
+            (Some(MAILBOX_FULL), None)
+        } else {
+            (None, Some(MAILBOX_FULL))
+        };
+        self.conn.execute(
+            "UPDATE voice_targets SET error_code=?4
+             WHERE file_id=?1 AND peer_tag=?2 AND state='active' AND error_code IS ?3",
+            params![file_id, outbox_peer_tag(&self.dek, peer), from, to],
+        )?;
+        Ok(())
+    }
+
     pub fn voice_mark_stored(&self, outbox_id: i64, now: i64) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -950,7 +1204,8 @@ impl MessageStore {
         Ok(())
     }
 
-    /// The oldest unconfirmed part that some keeper holds and this one does not.
+    /// The oldest unconfirmed part that some keeper holds and this one does not,
+    /// if it fits our share of this one.
     /// A keeper that has given its receipt never gets the same record again.
     pub fn voice_missing_replica(&self, keeper: &[u8], now: i64) -> Result<Option<VoiceStored>> {
         Ok(self
@@ -958,10 +1213,21 @@ impl MessageStore {
             .query_row(
                 "SELECT j.id,v.outbox_id,v.file_id,v.idx FROM voice_outbox v
                  JOIN mailbox_jobs j ON j.source_kind=0 AND j.source_id=v.outbox_id
+                 JOIN outbox o ON o.id=v.outbox_id
                  WHERE v.stored_at IS NOT NULL AND j.state='queued' AND j.expires_at>?1
                  AND NOT EXISTS(SELECT 1 FROM mailbox_replicas r WHERE r.job_id=j.id AND r.keeper_tag=?2)
+                 AND length(o.ciphertext)+?3+coalesce((SELECT sum(bytes) FROM voice_keeper_use u
+                    WHERE u.keeper_tag=?2 AND u.expires_at>?1 AND u.peer_tag=v.peer_tag),0)<=?4
+                 AND length(o.ciphertext)+?3+coalesce((SELECT sum(bytes) FROM voice_keeper_use u
+                    WHERE u.keeper_tag=?2 AND u.expires_at>?1),0)<=?5
                  ORDER BY v.stored_at,v.outbox_id LIMIT 1",
-                params![now, self.repair_index(b"mailbox-v2-keeper", keeper)],
+                params![
+                    now,
+                    self.repair_index(b"mailbox-v2-keeper", keeper),
+                    wire::KEEPER_RECORD_OVERHEAD as i64,
+                    wire::MAX_KEEPER_PER_RECIPIENT as i64,
+                    wire::MAX_KEEPER_IN_ALL as i64
+                ],
                 Self::voice_stored_row,
             )
             .optional()?)
@@ -1041,9 +1307,157 @@ impl MessageStore {
         }
     }
 
+    /// Recipients of such session openings.
+    pub fn voice_openings(&self) -> Result<Vec<(Vec<u8>, VoicePartRow)>> {
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT t.body,v.outbox_id,v.file_id,v.idx FROM group_bootstrap_lane l
+                 JOIN voice_outbox v ON v.outbox_id=l.outbox_id
+                 JOIN voice_targets t ON t.file_id=v.file_id AND t.peer_tag=v.peer_tag WHERE l.ready=0",
+            )?
+            .query_map([], |r| {
+                let part = VoicePartRow {
+                    outbox_id: r.get(1)?,
+                    file_id: r.get(2)?,
+                    index: r.get(3)?,
+                };
+                Ok((r.get::<_, Vec<u8>>(0)?, part))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(blob, part)| Ok((self.decrypt_at_rest(&blob)?, part)))
+            .collect()
+    }
+
+    /// The recipient has opened this session opening, whatever became of the
+    /// recording in it.
+    pub fn voice_opening_arrived(&self, outbox_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE group_bootstrap_lane SET ready=1 WHERE outbox_id=?1",
+            [outbox_id],
+        )?;
+        Ok(())
+    }
+
+    /// Drop a session that only its unconfirmed voice opening could establish.
+    /// Everything encrypted for it is lost: voice is encrypted again, texts ask
+    /// the user to send them again, as after a session repair.
+    pub fn voice_forget_opening(&self, peer: &[u8], outbox_id: i64) -> Result<()> {
+        let tag = outbox_peer_tag(&self.dek, peer);
+        let tx = self.conn.unchecked_transaction()?;
+        let dropped = tx.execute(
+            "DELETE FROM group_bootstrap_lane WHERE peer_tag=?1 AND outbox_id=?2 AND ready=0",
+            params![tag, outbox_id],
+        )?;
+        ensure!(dropped == 1, "the session opening was confirmed");
+        tx.execute(
+            "DELETE FROM voice_outbox WHERE peer_tag=?1
+             AND outbox_id IN (SELECT id FROM outbox WHERE is_wire_bytes=1)",
+            [&tag],
+        )?;
+        tx.execute(
+            "UPDATE dm_deliveries SET state='failed',error_code='session_replaced_requires_resend'
+             WHERE state!='acknowledged' AND outbox_id IN
+                (SELECT id FROM outbox WHERE peer_id=?1 AND is_wire_bytes=1)",
+            [&tag],
+        )?;
+        tx.execute("DELETE FROM ratchet_sessions WHERE peer_id=?1", [peer])?;
+        tx.execute(
+            "DELETE FROM session_anchors WHERE tag=?1",
+            [self.repair_index(b"anchor", peer)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commit the session of an opening whose recording was refused.
+    pub fn keep_refused_opening(
+        &self,
+        peer: &[u8],
+        state: ReceiveState<'_>,
+        otpk_id: Option<i64>,
+        expires_at: i64,
+        reply_prekey: Option<(&crate::protocol::prekey::SignedPrekeyRef, i64)>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.save_receive_state_in(&tx, peer, state, expires_at)?;
+        if let Some(id) = otpk_id {
+            ensure!(
+                tx.execute(
+                    "DELETE FROM my_otpks WHERE id=?1 AND consumed_at IS NULL",
+                    [id]
+                )? == 1,
+                "voice bootstrap OTPK already consumed"
+            );
+        }
+        tx.commit()?;
+        if let Some((reference, authored_at)) = reply_prekey {
+            self.remember_return_prekey(peer, reference, authored_at)?;
+        }
+        Ok(())
+    }
+
+    /// `file` is about to lose its prepared parts. One that carries an
+    /// unconfirmed session opening stays queued on its own, without our copy of
+    /// the audio: the peer can open no later message without it.
+    fn voice_detach_opening_in(
+        &self,
+        tx: &Connection,
+        file: i64,
+        only: Option<&[u8]>,
+    ) -> Result<()> {
+        let openings = tx
+            .prepare(
+                "SELECT v.outbox_id,v.idx,v.peer_tag,t.body FROM voice_outbox v
+                 JOIN group_bootstrap_lane l ON l.outbox_id=v.outbox_id AND l.ready=0
+                 JOIN voice_targets t ON t.file_id=v.file_id AND t.peer_tag=v.peer_tag
+                 JOIN outbox o ON o.id=v.outbox_id AND o.is_wire_bytes=1
+                 WHERE v.file_id=?1 AND (?2 IS NULL OR v.peer_tag=?2)",
+            )?
+            .query_map(params![file, only], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, u16, Vec<u8>, Vec<u8>)>>>()?;
+        for (outbox_id, index, tag, peer) in openings {
+            let old = self.voice_body(file)?;
+            let expires_at: i64 = tx.query_row(
+                "SELECT expires_at FROM voice_files WHERE id=?1",
+                [file],
+                |r| r.get(0),
+            )?;
+            let info = VoiceInfo {
+                voice_id: rand::random(),
+                ..old.info
+            };
+            let chat = Chat::Direct(self.decrypt_at_rest(&peer)?);
+            let id =
+                self.voice_insert_file(tx, &chat, &old.sender, &info, false, None, expires_at)?;
+            tx.execute("UPDATE voice_files SET size=0 WHERE id=?1", [id])?;
+            tx.execute(
+                "INSERT INTO voice_targets(file_id,peer_tag,state,acked,stub_sent,body)
+                 VALUES(?1,?2,'active',?3,1,?4)",
+                params![id, tag, full_mask(info.total()) & !(1 << index), peer],
+            )?;
+            tx.execute(
+                "UPDATE voice_outbox SET file_id=?2 WHERE outbox_id=?1",
+                params![outbox_id, id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// The recipient's device has stored this part. Returns false for rows that
     /// are not voice.
     pub(super) fn voice_ack_in(&self, tx: &Connection, outbox_id: i64) -> Result<bool> {
+        // Whoever has opened this message has the session it was encrypted for,
+        // also if the answer to the voice part that opened the session is lost.
+        tx.execute(
+            "UPDATE group_bootstrap_lane SET ready=1 WHERE ready=0 AND outbox_id<?1
+             AND peer_tag=(SELECT peer_id FROM outbox WHERE id=?1 AND is_wire_bytes=1)
+             AND EXISTS(SELECT 1 FROM voice_outbox v WHERE v.outbox_id=group_bootstrap_lane.outbox_id)",
+            [outbox_id],
+        )?;
         let Some((file, tag, index)) = tx
             .query_row(
                 "SELECT file_id,peer_tag,idx FROM voice_outbox WHERE outbox_id=?1",
@@ -1095,6 +1509,7 @@ impl MessageStore {
     pub fn voice_fail(&self, file_id: i64, peer: &[u8], code: &str) -> Result<()> {
         let tag = outbox_peer_tag(&self.dek, peer);
         let tx = self.conn.unchecked_transaction()?;
+        self.voice_detach_opening_in(&tx, file_id, Some(&tag))?;
         tx.execute(
             "UPDATE voice_targets SET state='failed',error_code=?3
              WHERE file_id=?1 AND peer_tag=?2 AND state='active'",
@@ -1173,6 +1588,7 @@ impl MessageStore {
         expires_at: i64,
     ) -> Result<VoiceDeliveryDto> {
         let full = full_mask(total);
+        let mut mailbox_full = false;
         let mut dto = VoiceDeliveryDto {
             state: VoiceDeliveryState::Acknowledged,
             sent_parts: 0,
@@ -1213,6 +1629,8 @@ impl MessageStore {
                 old += 1;
             } else {
                 sending += 1;
+                let code: Option<String> = row.get(2)?;
+                mailbox_full |= code.as_deref() == Some(MAILBOX_FULL);
             }
         }
         use VoiceDeliveryState as S;
@@ -1230,6 +1648,9 @@ impl MessageStore {
             } else {
                 S::InMailbox
             };
+        }
+        if mailbox_full && dto.state == S::Sending {
+            dto.error_code = Some(MAILBOX_FULL.into());
         }
         Ok(dto)
     }
@@ -1467,29 +1888,20 @@ impl MessageStore {
                 )?;
                 // Keep the first copy. The whole-file hash decides at the end.
                 if duplicate || state == "ready" {
+                    // Recognise the newer group body, its key is spent now.
+                    if source_tag.is_some() {
+                        tx.execute(
+                            "UPDATE voice_chunks SET source_tag=?3 WHERE file_id=?1 AND idx=?2",
+                            params![id, part.index, source_tag],
+                        )?;
+                    }
                     return Ok(Accepted::Part);
                 }
                 (id, expires_at)
             }
             None => {
                 let now = chrono_time();
-                // A one-part recording is complete at once and never pending.
-                if part.total > 1 {
-                    let (all, own): (i64, i64) = tx.query_row(
-                        "SELECT count(*),coalesce(sum(sender_tag=?1),0) FROM voice_files
-                         WHERE state='partial' AND expires_at>?2",
-                        params![self.voice_sender_tag(input.sender), now],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    if all >= wire::MAX_PENDING_TOTAL as i64
-                        || own >= wire::MAX_PENDING_PER_SENDER as i64
-                    {
-                        return Ok(Accepted::Busy);
-                    }
-                }
-                // The whole recording is reserved with its first part, so an
-                // accepted one can always be finished.
-                if !self.voice_fits(tx, part.info.stored_len() as u64)? {
+                if !self.voice_admits(tx, input.recipient, input.sender, &part.info, now)? {
                     return Ok(Accepted::Busy);
                 }
                 let expires_at = input
@@ -1504,6 +1916,9 @@ impl MessageStore {
                     None,
                     expires_at,
                 )?;
+                if !self.voice_knows(tx, input.recipient, input.sender)? {
+                    tx.execute("UPDATE voice_files SET stranger=1 WHERE id=?1", [id])?;
+                }
                 (id, expires_at)
             }
         };
@@ -1558,18 +1973,25 @@ impl MessageStore {
             )
             .optional()?;
         if let Some(id) = id {
-            tx.execute("DELETE FROM voice_chunks WHERE file_id=?1", [id])?;
-            tx.execute(
-                "UPDATE voice_files SET state='rejected',size=0 WHERE id=?1",
-                [id],
-            )?;
-            tx.execute(
-                "DELETE FROM voice_files WHERE state='rejected' AND sender_tag=?1 AND id NOT IN
-                 (SELECT id FROM voice_files WHERE state='rejected' AND sender_tag=?1 ORDER BY id DESC LIMIT ?2)",
-                params![self.voice_sender_tag(sender), MAX_REJECTED_PER_SENDER],
-            )?;
+            self.voice_refuse_in(&tx, id, sender)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Free an unfinished recording and leave a mark, without audio or its
+    /// description, that its other parts are to be refused.
+    fn voice_refuse_in(&self, tx: &Connection, id: i64, sender: &[u8]) -> Result<()> {
+        tx.execute("DELETE FROM voice_chunks WHERE file_id=?1", [id])?;
+        tx.execute(
+            "UPDATE voice_files SET state='rejected',size=0,body=?2 WHERE id=?1",
+            params![id, self.encrypt_at_rest(b"{}")],
+        )?;
+        tx.execute(
+            "DELETE FROM voice_files WHERE state='rejected' AND sender_tag=?1 AND id NOT IN
+             (SELECT id FROM voice_files WHERE state='rejected' AND sender_tag=?1 ORDER BY id DESC LIMIT ?2)",
+            params![self.voice_sender_tag(sender), MAX_REJECTED_PER_SENDER],
+        )?;
         Ok(())
     }
 
@@ -1581,47 +2003,65 @@ impl MessageStore {
     /// the peer could not open our next message.
     pub(super) fn voice_delete_chat_in(&self, tx: &Connection, peer: &[u8]) -> Result<()> {
         if let Some(hello) = self.voice_pending_hello(peer)? {
-            let direct = tx.execute(
-                "UPDATE voice_files SET history_id=NULL WHERE id=?1 AND history_id IS NOT NULL",
+            // Recordings sent to a group stay, and so does their opening.
+            let direct: bool = tx.query_row(
+                "SELECT history_id IS NOT NULL FROM voice_files WHERE id=?1",
                 [hello.file_id],
+                |r| r.get(0),
             )?;
-            if direct == 1 {
-                tx.execute(
-                    "UPDATE voice_targets SET stub_sent=1,
-                        acked=(SELECT ((1<<total)-1)&~(1<<?3) FROM voice_files WHERE id=?1)
-                     WHERE file_id=?1 AND peer_tag=?2",
-                    params![hello.file_id, outbox_peer_tag(&self.dek, peer), hello.index],
-                )?;
-                tx.execute("DELETE FROM voice_chunks WHERE file_id=?1", [hello.file_id])?;
+            if direct {
+                self.voice_detach_opening_in(tx, hello.file_id, None)?;
             }
         }
-        tx.execute(
-            "DELETE FROM voice_files WHERE incoming=1 AND chat_tag=?1",
-            [self.voice_chat_tag(&Chat::Direct(peer.to_vec()))],
-        )?;
+        let unfinished = tx
+            .prepare(
+                "SELECT id FROM voice_files WHERE incoming=1 AND state='partial' AND chat_tag=?1",
+            )?
+            .query_map([self.voice_chat_tag(&Chat::Direct(peer.to_vec()))], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        for id in unfinished {
+            self.voice_refuse_in(tx, id, peer)?;
+        }
         Ok(())
     }
 
     pub(super) fn voice_cleanup(&self, now: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM voice_files WHERE expires_at<=?1", [now])?;
+        self.conn
+            .execute("DELETE FROM voice_keeper_use WHERE expires_at<=?1", [now])?;
         Ok(())
     }
 
-    /// Room for one more downloaded voice record that was not accepted yet.
-    /// One sender cannot take the room of the others.
-    pub fn voice_fetch_room(&self, sender: &[u8]) -> Result<bool> {
-        let (held, own): (i64, i64) = self.conn.query_row(
-            "SELECT coalesce(sum(length(body)),0),
-                coalesce(sum(CASE WHEN sender_tag=?1 THEN length(body) ELSE 0 END),0)
-             FROM mailbox_fetch WHERE bulk=1 AND length(body)>8192",
-            [self.voice_sender_tag(sender)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(held < MAX_HELD_FETCH_BYTES && own < MAX_HELD_FETCH_BYTES / 4)
-    }
     pub(super) fn voice_sender_tag(&self, sender: &[u8]) -> Vec<u8> {
         self.repair_index(b"voice-sender", sender)
+    }
+}
+
+#[cfg(test)]
+impl MessageStore {
+    /// As if both sides had agreed on a new session with this tag.
+    pub fn set_repair_tag_for_test(&self, peer: &[u8], tag: [u8; 32]) {
+        let mut anchor = self.session_anchor(peer).unwrap().unwrap();
+        anchor.repair_tag = Some(tag);
+        let blob = self.encrypt_at_rest(&serde_json::to_vec(&anchor).unwrap());
+        let index = self.repair_index(b"anchor", peer);
+        let sql = "UPDATE session_anchors SET body=?2 WHERE tag=?1";
+        assert_eq!(self.conn.execute(sql, params![index, blob]).unwrap(), 1);
+    }
+    pub fn voice_refuse_often_for_test(&self) {
+        let sql = "UPDATE mailbox_fetch SET attempts=9,next_attempt=next_attempt+999 WHERE state='deferred'";
+        self.conn.execute(sql, []).unwrap();
+    }
+    pub fn voice_ask_again_for_test(&self) {
+        let sql = "UPDATE voice_keeper_use SET next_ask=0";
+        self.conn.execute(sql, []).unwrap();
+    }
+    pub fn drop_unfinished_voice_for_test(&self) {
+        let sql = "DELETE FROM voice_files WHERE state='partial'";
+        self.conn.execute(sql, []).unwrap();
     }
 }
 

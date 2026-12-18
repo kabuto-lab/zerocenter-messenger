@@ -356,6 +356,9 @@ fn a_flood_of_unfinished_recordings_is_bounded_and_does_not_block_others() {
     let first = |id| info(id, &file).encode_part(&file, 0).unwrap();
     let senders = MAX_PENDING_TOTAL / MAX_PENDING_PER_SENDER;
     for sender in 0..senders as u8 {
+        store
+            .add_contact(&[sender], &[sender], Some("known"))
+            .unwrap();
         for id in 0..MAX_PENDING_PER_SENDER as u8 {
             assert_eq!(receive(&store, &[sender], &[sender, id], &first(id)), PART);
         }
@@ -743,10 +746,16 @@ fn deleting_a_contact_removes_its_recordings_atomically() {
         .unwrap();
     store.delete_contact(&peer).unwrap();
     assert_eq!(
-        count(&store, "voice_files"),
+        count(&store, "voice_files WHERE state='ready'"),
         1,
         "another contact's voice stays"
     );
+    // The mark that refuses the rest of the unfinished one, without its audio.
+    assert_eq!(
+        count(&store, "voice_files WHERE state='rejected' AND size=0"),
+        1
+    );
+    assert_eq!(count(&store, "voice_files"), 2);
     assert_eq!(count(&store, "voice_chunks"), 1);
     for table in ["voice_targets", "voice_outbox", "outbox", "dm_deliveries"] {
         assert_eq!(count(&store, table), 0, "{table}");
@@ -1050,23 +1059,266 @@ fn a_text_after_the_maximum_voice_gap_still_opens() {
     assert_eq!(receiver.decrypt_v2(&text, b"ad").unwrap(), b"text");
 }
 
+/// The choice itself is covered by the tests of the node, with real records.
 #[test]
 fn one_sender_cannot_fill_the_room_for_downloaded_voice() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
-    let add = |tag: u8, sender: &[u8], len: usize| {
+    let add = |tag: u8, sender: &[u8], state: &str, len: usize| {
         store
             .conn
             .execute(
                 "INSERT INTO mailbox_fetch(keeper_tag,db_epoch,sequence,record_tag,expires_at,state,body,bulk,sender_tag)
-                 VALUES(X'00',zeroblob(32),?1,?2,?3,'deferred',zeroblob(?4),1,?5)",
-                params![tag as i64 + 1, &[tag; 32][..], week(), len as i64, store.voice_sender_tag(sender)],
+                 VALUES(X'00',zeroblob(32),?1,?2,?3,?4,zeroblob(?5),1,?6)",
+                params![tag as i64 + 1, &[tag; 32][..], week(), state, len as i64, store.voice_sender_tag(sender)],
             )
             .unwrap();
     };
-    add(0, b"eve", 1024 * 1024);
-    assert!(!store.voice_fetch_room(b"eve").unwrap());
-    assert!(store.voice_fetch_room(b"bob").unwrap());
-    add(1, b"mal", 3 * 1024 * 1024);
-    assert!(!store.voice_fetch_room(b"bob").unwrap());
+    // Synthetic bodies cannot be decoded: an error means "a record was chosen".
+    let chosen = || store.voice_due_fetches(b"me", 1, 16, false).is_err();
+    add(0, b"eve", "deferred", 1024 * 1024);
+    add(1, b"eve", "pending", 100);
+    assert!(!chosen(), "this sender has used its quarter");
+    add(2, b"bob", "pending", 100);
+    assert!(chosen());
+    add(3, b"mal", "deferred", 3 * 1024 * 1024);
+    assert!(!chosen(), "all room is used");
+    assert!(!store.voice_fetch_make_room(1).unwrap(), "not refused yet");
+    store
+        .conn
+        .execute(
+            "UPDATE mailbox_fetch SET attempts=?1",
+            [REFUSALS_BEFORE_PUT_BACK],
+        )
+        .unwrap();
+    assert!(store.voice_fetch_make_room(1).is_err(), "one is put back");
+}
+
+/// Finding 8: the recipient deletes the contact in the middle of a recording.
+/// The rest must not look delivered.
+#[test]
+fn the_rest_of_a_recording_deleted_with_its_contact_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let file = recording(5 * PART_DATA, 1);
+    let voice = info(1, &file);
+    let part = |index| voice.encode_part(&file, index).unwrap();
+    for index in 0..2 {
+        assert_eq!(receive(&store, b"bob", &[index as u8], &part(index)), PART);
+    }
+    store.delete_contact(b"bob").unwrap();
+    assert_eq!(count(&store, "voice_chunks"), 0);
+    let size: i64 = store
+        .conn
+        .query_row("SELECT coalesce(sum(size),0) FROM voice_files", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(size, 0, "the room is free");
+    for index in 2..5 {
+        assert_eq!(
+            receive(&store, b"bob", &[index as u8], &part(index)),
+            VoiceCommit::Invalid
+        );
+    }
+    // The person may send another recording.
+    let other = info(2, &file).encode_part(&file, 0).unwrap();
+    assert_eq!(receive(&store, b"bob", b"other", &other), PART);
+}
+
+/// Finding 12: a repeat under a newer group key is accepted once and must be
+/// recognised again in another pair envelope.
+#[test]
+fn a_repeated_group_part_is_recognised_in_every_envelope() {
+    let crew = Crew::new();
+    let peer = crew.bob.peer_id().to_bytes();
+    let file = recording(PART_DATA + 500, 1);
+    crew.queue(1, &file);
+    let old = crew.body(&peer, 0);
+    crew.deliver_text();
+    let stored = || VoiceCommit::Stored {
+        ready: false,
+        group: Some(crew.group),
+    };
+    assert_eq!(crew.receive(b"e1", &old), stored());
+    // The key of the group changes before the confirmation arrives.
+    for store in [&crew.a, &crew.b] {
+        store.conn.execute("UPDATE groups SET epoch=1", []).unwrap();
+    }
+    crew.a.voice_reset_stale().unwrap();
+    let new = crew.body(&peer, 0);
+    assert!(new != old);
+    crew.deliver_text();
+    assert_eq!(crew.receive(b"e2", &new), stored());
+    assert_eq!(crew.receive(b"e3", &new), stored());
+}
+
+/// Findings 3: shares of the limits. Nobody takes the room of the others.
+#[test]
+fn strangers_and_single_senders_get_only_their_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let file = recording(PART_DATA + 500, 1);
+    let first = |id| info(id, &file).encode_part(&file, 0).unwrap();
+    // Unfinished recordings: strangers together may hold half of the places.
+    for sender in 0..4u8 {
+        for id in 0..2 {
+            assert_eq!(receive(&store, &[sender], &[sender, id], &first(id)), PART);
+        }
+    }
+    assert_eq!(receive(&store, b"eve", b"e", &first(1)), VoiceCommit::Busy);
+    store.add_contact(b"bob", b"bob", Some("Bob")).unwrap();
+    store
+        .queue_dm(b"me", b"carol", b"we have talked", 600)
+        .unwrap();
+    assert_eq!(receive(&store, b"bob", b"b", &first(1)), PART);
+    assert_eq!(receive(&store, b"carol", b"c", &first(1)), PART);
+    // A contact that only wrote to us is still a stranger.
+    store.add_contact(b"mal", b"mal", None).unwrap();
+    assert_eq!(receive(&store, b"mal", b"m", &first(1)), VoiceCommit::Busy);
+
+    // Stored audio. Each case: how much is taken, and who may add one more.
+    let short = recording(100, 1);
+    let take = |sender: &[u8], stranger: bool, bytes: u64| {
+        store.conn.execute("DELETE FROM voice_files", []).unwrap();
+        let sender = if sender.is_empty() { &b"x"[..] } else { sender };
+        let one = info(9, &short).encode_part(&short, 0).unwrap();
+        let payload = rand::random::<[u8; 8]>();
+        assert_eq!(receive(&store, sender, &payload, &one), READY);
+        store
+            .conn
+            .execute(
+                "UPDATE voice_files SET size=?1,stranger=?2",
+                params![bytes as i64, stranger],
+            )
+            .unwrap();
+    };
+    let id = std::cell::Cell::new(10u8);
+    let accepted = |sender: &[u8]| {
+        id.set(id.get() + 1);
+        let one = info(id.get(), &short).encode_part(&short, 0).unwrap();
+        receive(&store, sender, &[id.get()], &one) == READY
+    };
+    let own = || {
+        id.set(id.get() + 1);
+        let voice = send(VoiceChat::Direct(PeerId::random()), id.get(), &short);
+        store.voice_queue(b"me", &voice, week()).is_ok()
+    };
+    take(b"eve", true, wire::MAX_STORED_PER_STRANGER);
+    assert!(!accepted(b"eve") && accepted(b"mal") && accepted(b"bob") && own());
+    take(b"", true, wire::MAX_STORED_STRANGERS);
+    assert!(!accepted(b"eve") && accepted(b"bob") && accepted(b"carol") && own());
+    take(b"bob", false, wire::MAX_STORED_PER_SENDER);
+    assert!(!accepted(b"bob") && accepted(b"carol") && accepted(b"eve") && own());
+    take(
+        b"",
+        false,
+        wire::MAX_STORED_BYTES - wire::OWN_STORED_RESERVE,
+    );
+    assert!(!accepted(b"bob") && !accepted(b"eve") && own());
+}
+
+/// Finding 11: the encryption of a part may replace our group key. The part
+/// must not overtake the new key.
+#[test]
+fn a_part_encrypted_under_a_new_group_key_waits_for_the_key() {
+    let crew = Crew::new();
+    let bob = crew.bob.peer_id().to_bytes();
+    crew.queue(1, &recording(100, 1));
+    crew.body(&bob, 0);
+    crew.deliver_text();
+    assert!(crew.a.voice_group_ready(&crew.group, &bob, true).unwrap());
+    let sql = "UPDATE voice_chain_use SET used=?1";
+    crew.a.conn.execute(sql, [ROTATE_ALWAYS + 1]).unwrap();
+    crew.queue(2, &recording(100, 2));
+    let mut targets = due(&crew.a);
+    targets.retain(|t| t.peer == bob && t.info.voice_id == [2; 16]);
+    let me = crew.alice.peer_id().to_bytes();
+    assert!(crew.a.voice_group_ready(&crew.group, &bob, true).unwrap());
+    crew.a
+        .voice_enqueue_part(&targets[0], 0, &me, crew.alice.keypair())
+        .unwrap();
+    assert!(!crew.a.voice_group_ready(&crew.group, &bob, true).unwrap());
+}
+
+/// Finding 13: a stub that could not be delivered is queued again.
+#[test]
+fn a_failed_stub_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let bob = PeerId::random();
+    let peer = bob.to_bytes();
+    let voice = send(VoiceChat::Direct(bob), 1, &recording(100, 1));
+    store.voice_queue(b"me", &voice, week()).unwrap();
+    store.voice_set_capability(&peer, false).unwrap();
+    let stub = store.outbox_get_for(&peer).unwrap()[0].0;
+    store
+        .conn
+        .execute("UPDATE dm_deliveries SET state='failed',attempts=8", [])
+        .unwrap();
+    store.voice_set_capability(&peer, false).unwrap();
+    let rows = store.outbox_get_for(&peer).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, stub, "the same bytes: they may open the session");
+    // Bytes of a replaced session are of no use any more.
+    store
+        .conn
+        .execute(
+            "UPDATE dm_deliveries SET state='failed',error_code='session_replaced_requires_resend'",
+            [],
+        )
+        .unwrap();
+    store.voice_set_capability(&peer, false).unwrap();
+    let rows = store.outbox_get_for(&peer).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].0 != stub, "ids are never reused");
+    let state: String = store
+        .conn
+        .query_row("SELECT state FROM dm_deliveries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "queued");
+    store.acknowledge_outbox_dm(rows[0].0).unwrap();
+    store.voice_set_capability(&peer, false).unwrap();
+    assert!(store.outbox_get_for(&peer).unwrap().is_empty());
+}
+
+/// Finding 14: a round of the scheduler does not read the whole queue.
+#[test]
+fn the_plan_of_a_round_is_bounded_per_recipient() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let peers: Vec<_> = (0..50).map(|_| PeerId::random()).collect();
+    let file = recording(100, 1);
+    let tx = store.conn.unchecked_transaction().unwrap();
+    for peer in &peers {
+        store
+            .conn
+            .execute(
+                "INSERT INTO voice_caps(peer_tag,supported,checked_at) VALUES(?1,1,0)",
+                [outbox_peer_tag(&store.dek, &peer.to_bytes())],
+            )
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    for id in 0..20 {
+        let voice = send(VoiceChat::Direct(peers[0]), id, &file);
+        store.voice_queue(b"me", &voice, week()).unwrap();
+    }
+    let other = send(VoiceChat::Direct(peers[1]), 99, &file);
+    store.voice_queue(b"me", &other, week()).unwrap();
+    let targets = due(&store);
+    let of = |peer: &PeerId| targets.iter().filter(|t| t.peer == peer.to_bytes()).count();
+    assert_eq!((of(&peers[0]), of(&peers[1])), (16, 1));
+    let ids: Vec<u8> = targets.iter().map(|t| t.info.voice_id[0]).collect();
+    assert_eq!(ids[..3], [0, 1, 2], "the oldest first");
+    // Those that only wait for their receipt do not hide the others.
+    for target in targets.iter().filter(|t| t.peer == peers[0].to_bytes()) {
+        let id = prepare(&store, target, 0);
+        store.voice_mark_stored(id, 1).unwrap();
+    }
+    let rest = store
+        .voice_due_targets(chrono_time(), chrono_time())
+        .unwrap();
+    let ids: Vec<u8> = rest.iter().map(|t| t.info.voice_id[0]).collect();
+    assert!((16..20).all(|id| ids.contains(&id)), "{ids:?}");
 }

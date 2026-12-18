@@ -4,6 +4,14 @@ use crate::network::PrekeyResponse;
 use crate::protocol::{EncryptedPayload, ProtocolMessage};
 
 impl MessageStore {
+    /// The owner says that it no longer has this key: ask for a new one before
+    /// the next X3DH. The generation floor stays.
+    pub fn forget_prekey_bundle(&self, peer: &[u8]) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM prekey_bundle_cache WHERE peer_id=?1", [peer])?;
+        Ok(())
+    }
+
     /// Remember a signed reply address from a durably accepted hello. This is
     /// not a capability bundle and cannot establish a new session or PQ suite.
     pub fn remember_return_prekey(

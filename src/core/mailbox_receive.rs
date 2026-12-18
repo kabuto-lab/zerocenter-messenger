@@ -40,11 +40,13 @@ impl P2PNode {
             .behaviour_mut()
             .mailbox
             .send_request(&peer, request.clone());
+        self.voice.keeper_asked(peer);
         self.inflight_mailbox
-            .insert(id, PendingRpc { request, work });
+            .insert(id, PendingRpc::new(request, work));
         true
     }
     pub(super) fn maintain_mailbox_receiver(&mut self, swarm: &mut Swarm<Behaviour>) {
+        self.expire_mailbox_requests();
         let peers = match self.trusted_mailbox_peers() {
             Ok(p) if !p.is_empty() => p,
             _ => return,
@@ -218,7 +220,7 @@ impl P2PNode {
                     }
                 }
             }
-            MailboxWork::Sender(_) | MailboxWork::Voice(_) => {}
+            MailboxWork::Sender(_) | MailboxWork::Voice(_) | MailboxWork::VoiceRoom(_) => {}
         }
     }
     pub(super) fn apply_mailbox_record(
@@ -272,7 +274,10 @@ impl P2PNode {
             DirectMessageResponse::Rejected {
                 reason:
                     crate::network::RejectionReason::InvalidContent
-                    | crate::network::RejectionReason::NotAuthorized,
+                    | crate::network::RejectionReason::NotAuthorized
+                    | crate::network::RejectionReason::SessionReplaced
+                    | crate::network::RejectionReason::ExpiredPrekey
+                    | crate::network::RejectionReason::UnknownPrekeyGeneration,
             } if self.voice_enabled() && crate::protocol::voice::is_voice_wire(&record.wire) => {
                 // The same bytes get the same answer for the rest of the week.
                 let _ = store.mailbox_fetch_error(key, "receiver_refused", true);

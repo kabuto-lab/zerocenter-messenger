@@ -377,7 +377,7 @@ blob = u8(AT_REST_VERSION = 1)
 - `ratchet_sessions.state_blob` — serialized RatchetState (contains current chain keys + root key + skipped MKs).
 - `my_otpks.x25519_priv` — one-time prekey private bytes.
 - `outbox.ciphertext` — unprepared outgoing plaintexts or prepared immutable wire bytes.
-- `voice_files.body`, `voice_chunks.body`, `voice_chunks.group_body`, `voice_targets.body` (schema v11) — description, chat and sender of a recording, its frames with audio, the group ciphertext of each frame, the recipient PeerId. The same v1 blob format and empty AAD; see INVARIANTS §43 for how a row swap is detected.
+- `voice_files.body`, `voice_chunks.body`, `voice_chunks.group_body`, `voice_targets.body` (schema v11) — description, chat and sender of a recording, its frames with audio, the group ciphertext of each frame, the recipient PeerId. The same v1 blob format and empty AAD; see INVARIANTS §43 for how a row swap is detected. `voice_keeper_use.body` — recipient and drop id of a record of ours that a keeper still holds.
 
 ### 10.4 What's NOT encrypted at rest
 
@@ -386,7 +386,7 @@ blob = u8(AT_REST_VERSION = 1)
 - `contacts.public_key` (public by definition).
 - `prekeys_seen.x25519_pub` / `.signature` (public).
 - Timestamps and TTLs.
-- For recordings: number of parts, stored size, per-recipient part masks, delivery state. `voice_tag`, `chat_tag`, `sender_tag` and `source_tag` are HMAC-SHA256 under the DEK through the existing `repair_index` construction with the purposes `voice-file`, `voice-chat`, `voice-sender`, `voice-group-part`; these are local index labels, never sent and never used as keys.
+- For recordings: number of parts, stored size, per-recipient part masks, delivery state, whether the sender was a stranger, size and expiry of our records in each keeper. `voice_tag`, `chat_tag`, `sender_tag` and `source_tag` are HMAC-SHA256 under the DEK through the existing `repair_index` construction with the purposes `voice-file`, `voice-chat`, `voice-sender`, `voice-group-part`; these are local index labels, never sent and never used as keys.
 
 ### 10.5 Durable DM receipts (schema v3)
 
@@ -1120,6 +1120,13 @@ index is a gap for it, and `ReceiverChain` refuses gaps above 1000. The sender
 replaces its chain by the ordinary rotation of §12.6 after 500 voice indexes as
 soon as no text of the old generation is unconfirmed, and always before the
 count passes 900. The check also runs before a text (`voice_rotation_due`).
+
+**A refused session opening.** A part may carry the X3DH hello of §7. If the
+recipient cannot store its content now, it still commits the session
+(`RatchetState::decrypt_keeping_key`): the same derivation, but the message key
+moves to the cache of skipped keys (§8, same bound) instead of being spent, so
+the identical ciphertext opens once more. The one-time prekey is consumed in the
+same transaction. A failed authentication changes nothing.
 
 **What an observer sees.** A keeper and the recipient's network see `kind` (it
 was never encrypted), one of three sizes and the number of parts, hence an

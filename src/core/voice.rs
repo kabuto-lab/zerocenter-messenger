@@ -29,6 +29,13 @@ const STALE_AFTER_SECS: i64 = 600;
 /// Refusals in a row after which a recording gives way to the next one.
 const MAX_REFUSALS: u8 = 3;
 const HOLD: Duration = Duration::from_secs(300);
+/// Failed connections in a row after which parts go through a keeper, until
+/// the peer connects anew.
+const MAX_LIVE_FAILURES: usize = 3;
+/// Requests a keeper grants at once; afterwards one per
+/// [`KEEPER_REQUEST_INTERVAL`]. Voice leaves some of them to texts.
+const KEEPER_BURST: f64 = 16.0;
+const KEEPER_REQUESTS_FOR_TEXT: f64 = 6.0;
 /// Downloaded parts applied in one round without touching the network.
 const LOCAL_PARTS: usize = 4;
 
@@ -41,6 +48,7 @@ struct Lane {
     refusals: u8,
     /// Keeper attempts that failed; picks the next keeper to try.
     failures: usize,
+    live_failures: usize,
 }
 
 struct LivePart {
@@ -61,6 +69,7 @@ pub(super) struct VoiceRpc {
     part: VoicePartRow,
     job_id: i64,
     op: KeeperOp,
+    wire_len: usize,
 }
 
 struct KeeperPause {
@@ -85,6 +94,10 @@ pub(super) struct VoiceRuntime {
     fetch_next: Instant,
     turn: u32,
     wake: Instant,
+    /// Requests each keeper still grants us, as we count them.
+    allowance: HashMap<PeerId, (f64, Instant)>,
+    /// Result of [`P2PNode::keep_refused_opening`] for its caller.
+    pub(super) opening_kept: bool,
 }
 
 impl VoiceRuntime {
@@ -102,6 +115,8 @@ impl VoiceRuntime {
             fetch_next: now,
             turn: 0,
             wake: now,
+            allowance: HashMap::new(),
+            opening_kept: false,
         }
     }
     pub(super) fn wake(&self) -> Instant {
@@ -125,6 +140,8 @@ impl VoiceRuntime {
             Some(Step::InFlight(_))
         ) {
             self.lanes.remove(&peer);
+        } else if let Some(lane) = self.lanes.get_mut(&peer) {
+            lane.live_failures = 0;
         }
         self.held.retain(|(held, _), _| *held != peer);
         self.wake_now();
@@ -169,6 +186,7 @@ impl VoiceRuntime {
             hold: now,
             refusals: 0,
             failures: 0,
+            live_failures: 0,
         });
         let step = lane.pacer.poll(now);
         if let Step::InFlight(_) = step {
@@ -224,6 +242,19 @@ impl VoiceRuntime {
         }
         self.wake_now();
     }
+    fn live_failed(&mut self, peer: PeerId, part: &VoicePartRow) {
+        if let Some(lane) = self.lanes.get_mut(&peer) {
+            if lane.file_id == part.file_id {
+                lane.live_failures += 1;
+            }
+        }
+        self.part_failed(peer, part);
+    }
+    /// The connection does not carry our parts, somebody may be blocking them.
+    fn gave_up_live(&self, peer: &PeerId) -> bool {
+        let lane = self.lanes.get(peer);
+        lane.is_some_and(|lane| lane.live_failures >= MAX_LIVE_FAILURES)
+    }
     /// The recipient answered but could not take the part. Returns true when it
     /// has done so several times in a row.
     fn part_refused(&mut self, peer: PeerId, part: &VoicePartRow) -> bool {
@@ -249,6 +280,32 @@ impl VoiceRuntime {
             .get(keeper)
             .is_none_or(|pause| pause.until <= now || (pause.quota && !quota_matters))
     }
+    fn allowance(&self, keeper: &PeerId, now: Instant) -> f64 {
+        self.allowance
+            .get(keeper)
+            .map_or(KEEPER_BURST, |(left, at)| {
+                let passed = now.saturating_duration_since(*at).as_secs_f64();
+                (left + passed / KEEPER_REQUEST_INTERVAL.as_secs_f64()).min(KEEPER_BURST)
+            })
+    }
+    /// Every request to a keeper counts, also those of texts.
+    pub(super) fn keeper_asked(&mut self, keeper: PeerId) {
+        self.keeper_asked_at(keeper, Instant::now());
+    }
+    fn keeper_asked_at(&mut self, keeper: PeerId, now: Instant) {
+        let left = self.allowance(&keeper, now) - 1.0;
+        self.allowance
+            .insert(keeper, (left.max(-KEEPER_BURST), now));
+    }
+    /// Both directions of voice together may exceed the rate of a keeper, and
+    /// then it would refuse texts as well.
+    fn keeper_spares(&mut self, keeper: &PeerId, now: Instant) -> bool {
+        let spares = self.allowance(keeper, now) > KEEPER_REQUESTS_FOR_TEXT;
+        if !spares {
+            self.wake_at(now + SOON);
+        }
+        spares
+    }
     fn keeper_failed(&mut self, keeper: PeerId, quota: bool) {
         let now = Instant::now();
         let pause = self.keepers.entry(keeper).or_insert(KeeperPause {
@@ -261,6 +318,17 @@ impl VoiceRuntime {
         pause.quota = quota;
         pause.until = now + delay;
     }
+}
+
+/// A part on its way to a keeper.
+struct Upload {
+    peer: PeerId,
+    file_id: i64,
+    index: u16,
+    /// Not needed for a part that is already encrypted.
+    target: Option<VoiceTarget>,
+    prepared: Option<(VoicePartRow, Vec<u8>)>,
+    wire_len: usize,
 }
 
 /// One recording for one recipient, ready for its next part.
@@ -363,6 +431,11 @@ impl P2PNode {
         }
         self.voice.supports.insert(peer, supported);
         let bytes = peer.to_bytes();
+        if !supported {
+            // The peer went back to a version that cannot read the part that
+            // opens the session. It has not seen it: nothing was answered.
+            self.forget_unconfirmed_opening(peer);
+        }
         let changed = self.voice_store().and_then(|store| {
             Ok(store.voice_concerns(&bytes)? && store.voice_set_capability(&bytes, supported)?)
         });
@@ -413,23 +486,33 @@ impl P2PNode {
                 None => peers.push((peer, vec![target])),
             }
         }
-        let mut openings = HashMap::new();
-        for peer in swarm.connected_peers() {
-            if let Some(part) = store.voice_pending_hello(&peer.to_bytes())? {
-                openings.insert(*peer, part);
-                if !peers.iter().any(|(known, _)| known == peer) {
-                    peers.push((*peer, Vec::new()));
-                }
+        for (peer, _) in store.voice_openings()? {
+            let Ok(peer) = PeerId::from_bytes(&peer) else {
+                continue;
+            };
+            if !peers.iter().any(|(known, _)| *known == peer) {
+                peers.push((peer, Vec::new()));
             }
         }
         let mut uploads = Vec::new();
         for (peer, targets) in peers {
-            if let Some(part) = openings.get(&peer) {
+            let connected = swarm.is_connected(&peer);
+            if let Some((part, stored)) = self.unanswered_opening(peer)? {
                 // Without this part the peer can open none of the others.
-                if let Err(e) = self.resend_opening(swarm, peer, part, now) {
-                    warn!("Cannot resend a session opening to {}: {}", peer, e);
+                let direct = connected && (keepers.is_empty() || !self.voice.gave_up_live(&peer));
+                if direct {
+                    if let Err(e) = self.resend_opening(swarm, peer, &part, now) {
+                        warn!("Cannot resend a session opening to {}: {}", peer, e);
+                    }
+                    continue;
                 }
-                continue;
+                if !stored {
+                    match self.opening_upload(peer, &part, now) {
+                        Ok(upload) => uploads.extend(upload),
+                        Err(e) => warn!("Cannot leave a session opening for {}: {}", peer, e),
+                    }
+                    continue;
+                }
             }
             match self.choose_voice(swarm, peer, targets, !keepers.is_empty(), now) {
                 Ok(Some(choice)) => {
@@ -442,7 +525,17 @@ impl P2PNode {
                         continue;
                     };
                     if !choice.live {
-                        uploads.push((peer, choice.target, index));
+                        uploads.push(Upload {
+                            peer,
+                            file_id,
+                            index,
+                            wire_len: VOICE.split(choice.target.info.file_len as usize)?
+                                [usize::from(index)]
+                            .rung
+                            .wire,
+                            target: Some(choice.target),
+                            prepared: None,
+                        });
                     } else if let Err(e) = self.send_live(swarm, peer, &choice.target, index, now) {
                         warn!("Cannot send a voice part to {}: {}", peer, e);
                     }
@@ -465,6 +558,7 @@ impl P2PNode {
     ) -> Result<Option<Choice>> {
         let connected = swarm.is_connected(&peer);
         let me = self.peer_id().to_bytes();
+        let gave_up_live = self.voice.gave_up_live(&peer);
         if self.voice_store()?.voice_text_waiting(&peer.to_bytes())? {
             if connected {
                 self.voice.wake_at(now + SOON);
@@ -489,6 +583,7 @@ impl P2PNode {
                 .filter(|part| handed_over & (1 << part.index) == 0)
                 .collect();
             let live = match route(&VOICE, &unsent, self.voice.link(&peer, connected, now)) {
+                Route::Live if gave_up_live && have_keepers => false,
                 Route::Live => true,
                 Route::Keeper if have_keepers => false,
                 // Nobody to leave it with: a circuit that closes at its limit
@@ -538,19 +633,24 @@ impl P2PNode {
         peer: PeerId,
         target: &VoiceTarget,
         index: u16,
+        live: bool,
     ) -> Result<Option<(VoicePartRow, Vec<u8>)>> {
         let me = self.peer_id().to_bytes();
         let store = self.voice_store()?;
         let row = store.voice_enqueue_part(target, index, &me, self.identity.keypair())?;
+        if let Some(group) = &target.group {
+            // Encryption may have replaced our key; it goes ahead of the part.
+            if !store.voice_group_ready(group, &target.peer, live)? {
+                self.kick_group_deliveries(swarm);
+                self.voice.wake_at(Instant::now() + SOON);
+                return Ok(None);
+            }
+        }
+        let store = self.voice_store()?;
         let (content, prepared) = store.voice_outbox_content(row.outbox_id)?;
         if prepared {
-            let suite = store.outbox_suite_for_wire(row.outbox_id, &content)?;
-            if self.check_session_suite(peer, suite).is_ok() {
-                return Ok(Some((row, content)));
-            }
-            self.voice_store()?.voice_reset_part(row.outbox_id)?;
-            self.voice.wake_at(Instant::now() + SOON);
-            return Ok(None);
+            let allowed = self.voice_suite_allowed(peer, row.outbox_id, &content)?;
+            return Ok(allowed.then_some((row, content)));
         }
         store.voice_rearm(row.outbox_id)?;
         if let Some(wire) = self.prepare_queued_dm(swarm, peer, row.outbox_id, &content) {
@@ -588,7 +688,9 @@ impl P2PNode {
         index: u16,
         now: Instant,
     ) -> Result<()> {
-        if let Some((part, wire)) = self.voice_wire(swarm, peer, target, index)? {
+        let store = self.voice_store()?;
+        store.voice_note_room(target.file_id, &target.peer, true)?;
+        if let Some((part, wire)) = self.voice_wire(swarm, peer, target, index, true)? {
             self.transmit(swarm, peer, part, wire, now);
         }
         Ok(())
@@ -621,9 +723,42 @@ impl P2PNode {
         part: &VoicePartRow,
         now: Instant,
     ) -> Result<()> {
-        let (wire, prepared) = self.voice_store()?.voice_outbox_content(part.outbox_id)?;
-        if !prepared || self.voice.live.len() >= MAX_LIVE {
+        if self.voice.live.len() >= MAX_LIVE {
             return Ok(());
+        }
+        if let Some(wire) = self.opening_wire(peer, part, now)? {
+            self.transmit(swarm, peer, *part, wire, now);
+        }
+        Ok(())
+    }
+
+    /// The same part for the mailbox of a recipient we cannot reach.
+    fn opening_upload(
+        &mut self,
+        peer: PeerId,
+        part: &VoicePartRow,
+        now: Instant,
+    ) -> Result<Option<Upload>> {
+        Ok(self.opening_wire(peer, part, now)?.map(|wire| Upload {
+            peer,
+            file_id: part.file_id,
+            index: part.index,
+            target: None,
+            wire_len: wire.len(),
+            prepared: Some((*part, wire)),
+        }))
+    }
+
+    /// Prepared bytes of a session opening, if they may be sent now.
+    fn opening_wire(
+        &mut self,
+        peer: PeerId,
+        part: &VoicePartRow,
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>> {
+        let (wire, prepared) = self.voice_store()?.voice_outbox_content(part.outbox_id)?;
+        if !prepared || !self.voice_suite_allowed(peer, part.outbox_id, &wire)? {
+            return Ok(None);
         }
         let parts = (0..=part.index)
             .map(|index| PartState {
@@ -631,14 +766,169 @@ impl P2PNode {
                 confirmed: index != part.index,
             })
             .collect();
-        if self
-            .voice
-            .next_part(peer, part.file_id, parts, now)
-            .is_some()
-        {
-            self.transmit(swarm, peer, *part, wire, now);
+        let due = self.voice.next_part(peer, part.file_id, parts, now);
+        Ok(due.map(|_| wire))
+    }
+
+    /// Prepared bytes obey the PQ policy of today, not of the day they were
+    /// made. A part that does not is forgotten and encrypted again. Asked right
+    /// before the bytes are sent.
+    fn voice_suite_allowed(&mut self, peer: PeerId, outbox_id: i64, wire: &[u8]) -> Result<bool> {
+        let store = self.voice_store()?;
+        let suite = store.outbox_suite_for_wire(outbox_id, wire)?;
+        let opening = store.voice_pending_hello(&peer.to_bytes())?;
+        let opens = opening.is_some_and(|part| part.outbox_id == outbox_id);
+        if self.check_session_suite(peer, suite).is_ok() {
+            if opens {
+                store.voice_note_opening_sent(outbox_id)?;
+            }
+            return Ok(true);
         }
-        Ok(())
+        if opens && !store.voice_opening_sent(outbox_id)? {
+            // Nobody else has this session: the next message opens another one.
+            // One that was sent stays, for the recipient would refuse a second
+            // opening; it is replaced by session repair, as for texts.
+            if self.forget_unconfirmed_opening(peer) {
+                self.voice.wake_at(Instant::now() + SOON);
+                return Ok(false);
+            }
+        }
+        let store = self.voice_store()?;
+        store.voice_reset_part(outbox_id)?;
+        self.voice.wake_at(Instant::now() + SOON);
+        Ok(false)
+    }
+
+    // ----------------------------------------------------- session openings
+
+    /// A voice part that opens the session and whose arrival is not known yet,
+    /// and whether a keeper has it.
+    fn unanswered_opening(&self, peer: PeerId) -> Result<Option<(VoicePartRow, bool)>> {
+        let store = self.voice_store()?;
+        let Some(part) = store.voice_pending_hello(&peer.to_bytes())? else {
+            return Ok(None);
+        };
+        if store.voice_opening_answered(part.outbox_id)? {
+            return Ok(None);
+        }
+        if !self.session_unconfirmed(peer)? {
+            // It writes to us in this session, or we use one that it opened.
+            store.voice_opening_arrived(part.outbox_id)?;
+            return Ok(None);
+        }
+        Ok(Some((part, store.voice_part_stored(part.outbox_id)?)))
+    }
+
+    /// We have opened the session with this peer and heard nothing in it yet.
+    fn session_unconfirmed(&self, peer: PeerId) -> Result<bool> {
+        let waits = |s: &RatchetState| s.is_initiator() && !s.has_received();
+        if let Some(session) = self.sessions.get(&peer) {
+            return Ok(waits(session));
+        }
+        let saved = self.voice_store()?.load_session(&peer.to_bytes())?;
+        Ok(saved
+            .and_then(|blob| RatchetState::from_json(std::str::from_utf8(&blob).ok()?).ok())
+            .is_some_and(|session| waits(&session)))
+    }
+
+    /// Nothing encrypted for a session can be opened before its opening. Texts
+    /// wait for the voice part that carries it: until the recipient answers, or,
+    /// if it is away, until a keeper has the part.
+    pub(super) fn texts_wait_for_opening(&self, peer: PeerId, connected: bool) -> bool {
+        if !self.voice_enabled() {
+            return false;
+        }
+        match self.unanswered_opening(peer) {
+            Ok(Some((_, stored))) => !stored || (connected && !self.voice.gave_up_live(&peer)),
+            Ok(None) => false,
+            Err(e) => {
+                warn!("Cannot read the session opening for {}: {}", peer, e);
+                false
+            }
+        }
+    }
+
+    /// The recipient will never open our voice part, and nothing shows that it
+    /// has the session. The next message opens a new one.
+    fn forget_unconfirmed_opening(&mut self, peer: PeerId) -> bool {
+        let result = (|| -> Result<bool> {
+            let bytes = peer.to_bytes();
+            let store = self.voice_store()?;
+            let Some(part) = store.voice_pending_hello(&bytes)? else {
+                return Ok(false);
+            };
+            // An answer means that it has the session, see `live_answer`. A copy
+            // in a keeper does not: a version without voice cannot open the
+            // database of one with voice, so it has none of our sessions.
+            if store.voice_opening_answered(part.outbox_id)? || !self.session_unconfirmed(peer)? {
+                return Ok(false);
+            }
+            store.voice_forget_opening(&bytes, part.outbox_id)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => {
+                self.sessions.remove(&peer);
+                self.voice.lanes.remove(&peer);
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                warn!("Cannot drop the unused session with {}: {}", peer, e);
+                false
+            }
+        }
+    }
+
+    /// Keep the session of an authenticated opening whose recording was refused
+    /// for now or for good. Its key stays: the same part may come again.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn keep_refused_opening(
+        &mut self,
+        peer: PeerId,
+        payload: &EncryptedPayload,
+        message: &crate::crypto::ratchet::RatchetMessage,
+        ad: &[u8],
+        active: bool,
+        otpk_id: Option<i64>,
+        expires_at: i64,
+    ) {
+        use crate::crypto::ratchet::ReceiveOnlyChain;
+        let kept = (|| -> Result<RatchetState> {
+            let mut session = self
+                .sessions
+                .get(&peer)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no session"))?;
+            session.decrypt_keeping_key(message, ad)?;
+            let state = if active {
+                session.to_json()?.into_bytes()
+            } else {
+                ReceiveOnlyChain::from_authenticated_bootstrap(&session, &message.header)?
+                    .to_json()?
+            };
+            let reference = payload.x3dh_identity.as_ref().zip(payload.authored_at);
+            self.voice_store()?.keep_refused_opening(
+                &peer.to_bytes(),
+                if active {
+                    ReceiveState::Active(&state)
+                } else {
+                    ReceiveState::Branch(&state)
+                },
+                otpk_id,
+                expires_at,
+                reference,
+            )?;
+            Ok(session)
+        })();
+        match kept {
+            Ok(session) if active => {
+                self.sessions.insert(peer, session);
+                self.voice.opening_kept = true;
+            }
+            Ok(_) => {}
+            Err(e) => warn!("Cannot keep the session opened by {}: {}", peer, e),
+        }
     }
 
     // ------------------------------------------------------------- answers
@@ -665,8 +955,15 @@ impl P2PNode {
                     response,
                 } => {
                     if let Some(sent) = self.voice.live.remove(&request_id) {
+                        let held = self.texts_wait_for_opening(peer, true);
+                        if let Some(lane) = self.voice.lanes.get_mut(&peer) {
+                            lane.live_failures = 0;
+                        }
                         if let Err(e) = self.live_answer(&sent, response) {
                             warn!("Cannot commit a voice answer from {}: {}", peer, e);
+                        }
+                        if held {
+                            self.drain_outbox_for(swarm, peer);
                         }
                     }
                 }
@@ -679,7 +976,7 @@ impl P2PNode {
             } => {
                 warn!("Voice part to {} failed: {:?}", peer, error);
                 if let Some(sent) = self.voice.live.remove(&request_id) {
-                    self.voice.part_failed(sent.peer, &sent.part);
+                    self.voice.live_failed(sent.peer, &sent.part);
                 }
                 if matches!(
                     error,
@@ -710,6 +1007,43 @@ impl P2PNode {
             DirectMessageResponse::Deferred { .. } => RejectionReason::RetryLater,
             DirectMessageResponse::Rejected { reason } => reason,
         };
+        if self.voice_store()?.voice_pending_hello(&bytes)? == Some(*part) {
+            match reason {
+                // Our opening was read, but leads nowhere. The next message, or
+                // the same part with a newer key, opens another session.
+                RejectionReason::ExpiredPrekey
+                | RejectionReason::UnknownPrekeyGeneration
+                | RejectionReason::PqRequired
+                | RejectionReason::PqInvalidCiphertext => {
+                    let code = match reason {
+                        RejectionReason::PqRequired => Some("pq_required"),
+                        RejectionReason::PqInvalidCiphertext => Some("pq_invalid_ciphertext"),
+                        _ => None,
+                    };
+                    if self.forget_unconfirmed_opening(*peer) {
+                        let store = self.voice_store()?;
+                        match code {
+                            Some(code) => store.voice_fail(part.file_id, &bytes, code)?,
+                            // Neither voice nor a text may use this key again.
+                            None => store.forget_prekey_bundle(&bytes)?,
+                        }
+                        // Not at once: the new key has to arrive first.
+                        self.voice
+                            .held
+                            .insert((*peer, part.file_id), Instant::now() + IDLE_ROUND);
+                        self.voice.wake_at(Instant::now() + IDLE_ROUND);
+                        return Ok(());
+                    }
+                }
+                // These follow decryption: the recipient has the session.
+                RejectionReason::InvalidContent | RejectionReason::NotAuthorized => {
+                    self.voice_store()?.voice_opening_arrived(part.outbox_id)?
+                }
+                _ => self
+                    .voice_store()?
+                    .voice_note_opening_answer(part.outbox_id)?,
+            }
+        }
         let repeated = self.voice.part_refused(*peer, part);
         self.voice.part_failed(*peer, part);
         match reason {
@@ -734,7 +1068,7 @@ impl P2PNode {
     fn voice_keeper_round(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
-        uploads: Vec<(PeerId, VoiceTarget, u16)>,
+        uploads: Vec<Upload>,
         keepers: &[(PeerId, Multiaddr)],
         now: Instant,
     ) -> Result<()> {
@@ -742,10 +1076,19 @@ impl P2PNode {
             || self
                 .inflight_mailbox
                 .values()
-                .any(|rpc| matches!(rpc.work, MailboxWork::Voice(_)))
+                .any(|rpc| matches!(rpc.work, MailboxWork::Voice(_) | MailboxWork::VoiceRoom(_)))
         {
             return Ok(());
         }
+        let keepers: Vec<_> = keepers
+            .iter()
+            .filter(|(keeper, _)| self.voice.keeper_spares(keeper, now))
+            .cloned()
+            .collect();
+        if keepers.is_empty() {
+            return Ok(());
+        }
+        let keepers = &keepers[..];
         if now < self.voice.keeper_next {
             self.voice.wake_at(self.voice.keeper_next);
             return Ok(());
@@ -756,7 +1099,7 @@ impl P2PNode {
             return Ok(());
         }
         let sent = self.replicate_voice(swarm, keepers, now)?
-            || self.upload_voice(swarm, uploads, keepers, now)
+            || self.upload_voice(swarm, uploads, keepers, now)?
             || self.ask_voice_ack(swarm, keepers, now)?;
         if sent {
             self.voice.turn = self.voice.turn.wrapping_add(1);
@@ -769,7 +1112,7 @@ impl P2PNode {
         swarm: &mut Swarm<Behaviour>,
         (keeper, address): &(PeerId, Multiaddr),
         body: RequestBody,
-        rpc: VoiceRpc,
+        work: MailboxWork,
     ) -> Result<()> {
         let request = MailboxRequest::new(
             keeper.to_bytes(),
@@ -782,9 +1125,9 @@ impl P2PNode {
             .behaviour_mut()
             .mailbox
             .send_request(keeper, request.clone());
-        let work = MailboxWork::Voice(rpc);
+        self.voice.keeper_asked(*keeper);
         self.inflight_mailbox
-            .insert(id, PendingRpc { request, work });
+            .insert(id, PendingRpc::new(request, work));
         Ok(())
     }
 
@@ -804,14 +1147,20 @@ impl P2PNode {
                 continue;
             };
             let job = store.mailbox_signed_job(stored.job_id, self.identity.keypair(), unix)?;
+            let peer = PeerId::from_bytes(&job.record.recipient)?;
+            if !self.voice_suite_allowed(peer, stored.part.outbox_id, &job.record.wire)? {
+                continue;
+            }
             let rpc = VoiceRpc {
-                peer: PeerId::from_bytes(&job.record.recipient)?,
+                peer,
                 part: stored.part,
                 job_id: stored.job_id,
                 op: KeeperOp::Replicate,
+                wire_len: job.record.wire.len(),
             };
             let record = job.record;
-            self.voice_rpc(swarm, keeper, RequestBody::Put { record }, rpc)?;
+            let body = RequestBody::Put { record };
+            self.voice_rpc(swarm, keeper, body, MailboxWork::Voice(rpc))?;
             return Ok(true);
         }
         Ok(false)
@@ -820,39 +1169,106 @@ impl P2PNode {
     fn upload_voice(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
-        uploads: Vec<(PeerId, VoiceTarget, u16)>,
+        uploads: Vec<Upload>,
         keepers: &[(PeerId, Multiaddr)],
         now: Instant,
-    ) -> bool {
+    ) -> Result<bool> {
         let ready: Vec<_> = keepers
             .iter()
             .filter(|(k, _)| self.voice.keeper_ready(k, now, false) && self.mailbox_capacity(*k))
             .collect();
         if ready.is_empty() {
-            return false;
+            return Ok(false);
         }
-        for (peer, target, index) in uploads {
+        let unix = unix_seconds_now();
+        for upload in uploads {
+            let peer = upload.peer;
+            // Voice never fills the quota that texts of the same people need.
+            let store = self.voice_store()?;
+            let mut roomy = Vec::new();
+            for keeper in &ready {
+                let id = keeper.0.to_bytes();
+                if store.voice_keeper_room(&id, &peer.to_bytes(), upload.wire_len, unix)? {
+                    roomy.push(*keeper);
+                }
+            }
+            store.voice_note_room(upload.file_id, &peer.to_bytes(), !roomy.is_empty())?;
+            if roomy.is_empty() {
+                // Old copies hold the room. Perhaps some have been picked up.
+                for keeper in &ready {
+                    if self.ask_voice_room(swarm, keeper, unix)? {
+                        return Ok(true);
+                    }
+                }
+                continue;
+            }
             let failures = self.voice.lanes.get(&peer).map_or(0, |lane| lane.failures);
-            let keeper = ready[failures % ready.len()];
-            match self.upload_part(swarm, peer, &target, index, keeper, now) {
-                Ok(true) => return true,
+            let keeper = roomy[failures % roomy.len()];
+            match self.upload_part(swarm, upload, keeper, now) {
+                Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(e) => warn!("Cannot leave a voice part for {}: {}", peer, e),
             }
         }
-        false
+        Ok(false)
+    }
+
+    /// Ask about a copy we no longer follow (the part was encrypted anew or
+    /// confirmed elsewhere): once its recipient has fetched it, its room is free.
+    fn ask_voice_room(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        keeper: &(PeerId, Multiaddr),
+        unix: i64,
+    ) -> Result<bool> {
+        let asked = self
+            .voice_store()?
+            .voice_forgotten_copy(&keeper.0.to_bytes(), unix)?;
+        let Some((job_id, recipient, drop_id)) = asked else {
+            return Ok(false);
+        };
+        let locator = DropLocator {
+            sender: self.peer_id().to_bytes(),
+            recipient,
+            drop_id,
+        };
+        let body = RequestBody::GetAck { locator };
+        self.voice_rpc(swarm, keeper, body, MailboxWork::VoiceRoom(job_id))?;
+        Ok(true)
+    }
+
+    pub(super) fn voice_room_answer(
+        &mut self,
+        keeper: PeerId,
+        job_id: i64,
+        body: Option<ResponseBody>,
+    ) {
+        self.voice.keeper_next = Instant::now() + random_pause(&mut rand::thread_rng());
+        if matches!(body, Some(ResponseBody::Ack { .. })) {
+            let freed = self
+                .voice_store()
+                .and_then(|store| store.voice_copy_gone(&keeper.to_bytes(), job_id));
+            if let Err(e) = freed {
+                warn!("Cannot record free room at a keeper: {}", e);
+            }
+        }
+        self.voice.wake_now();
     }
 
     fn upload_part(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
-        peer: PeerId,
-        target: &VoiceTarget,
-        index: u16,
+        upload: Upload,
         keeper: &(PeerId, Multiaddr),
         now: Instant,
     ) -> Result<bool> {
-        let Some((part, wire)) = self.voice_wire(swarm, peer, target, index)? else {
+        let (peer, index) = (upload.peer, upload.index);
+        let made = match (upload.prepared, &upload.target) {
+            (Some(made), _) => Some(made),
+            (None, Some(target)) => self.voice_wire(swarm, peer, target, index, false)?,
+            (None, None) => None,
+        };
+        let Some((part, wire)) = made else {
             return Ok(false);
         };
         if !self.begin_part(peer, index, &wire, now) {
@@ -870,9 +1286,11 @@ impl P2PNode {
                 part,
                 job_id: job.id,
                 op: KeeperOp::Store,
+                wire_len: wire.len(),
             };
             let record = job.record;
-            self.voice_rpc(swarm, keeper, RequestBody::Put { record }, rpc)
+            let body = RequestBody::Put { record };
+            self.voice_rpc(swarm, keeper, body, MailboxWork::Voice(rpc))
         })();
         if sent.is_err() {
             self.voice.part_failed(peer, &part);
@@ -915,31 +1333,40 @@ impl P2PNode {
             part: stored.part,
             job_id: stored.job_id,
             op: KeeperOp::AskAck,
+            wire_len: job.record.wire.len(),
         };
-        self.voice_rpc(swarm, keeper, RequestBody::GetAck { locator }, rpc)?;
+        let body = RequestBody::GetAck { locator };
+        self.voice_rpc(swarm, keeper, body, MailboxWork::Voice(rpc))?;
         Ok(true)
     }
 
     /// `None`: no valid answer (lost connection, timeout, bad signature).
     pub(super) fn voice_keeper_answer(
         &mut self,
+        swarm: &mut Swarm<Behaviour>,
         keeper: PeerId,
         rpc: VoiceRpc,
         body: Option<ResponseBody>,
     ) {
         let unix = unix_seconds_now();
         self.voice.keeper_next = Instant::now() + random_pause(&mut rand::thread_rng());
+        let connected = swarm.is_connected(&rpc.peer);
+        let held = self.texts_wait_for_opening(rpc.peer, connected);
         let mut refused = None;
         let result = self.voice_store().and_then(|store| match (&rpc.op, body) {
             (
                 KeeperOp::Store | KeeperOp::Replicate,
                 Some(ResponseBody::Stored { receipt } | ResponseBody::AlreadyStored { receipt }),
             ) => {
-                store.mailbox_record_replica(rpc.job_id, &receipt, &keeper.to_bytes(), unix)?;
+                // First, for the part may have been encrypted anew meanwhile.
+                let id = keeper.to_bytes();
+                store.voice_copy_stored(rpc.job_id, &id, &receipt, rpc.wire_len)?;
+                store.mailbox_record_replica(rpc.job_id, &receipt, &id, unix)?;
                 store.voice_mark_stored(rpc.part.outbox_id, unix)
             }
             (KeeperOp::AskAck, Some(ResponseBody::Ack { ack })) => {
-                store.mailbox_finish_sender(rpc.job_id, &ack)
+                store.mailbox_finish_sender(rpc.job_id, &ack)?;
+                store.voice_copy_gone(&keeper.to_bytes(), rpc.job_id)
             }
             (KeeperOp::AskAck, Some(ResponseBody::NotFound)) => Ok(()),
             (_, Some(ResponseBody::Rejected { code })) => {
@@ -970,6 +1397,9 @@ impl P2PNode {
                 self.voice.wake_now();
             }
         }
+        if held && !self.texts_wait_for_opening(rpc.peer, connected) {
+            self.drain_outbox_for(swarm, rpc.peer);
+        }
     }
 
     // ------------------------------------------------------------ download
@@ -990,32 +1420,40 @@ impl P2PNode {
         let keepers = self.trusted_mailbox_peers().unwrap_or_default();
         let own = self.peer_id().to_bytes();
         let unix = unix_seconds_now();
-        let tasks = self
-            .voice_store()?
-            .mailbox_due_fetches_of(&own, unix, 16, Some(true))?;
         let mut local = 0;
-        for task in tasks {
-            let Some((keeper, address)) = keepers
-                .iter()
-                .find(|(k, _)| k.to_bytes() == task.key.keeper)
-            else {
+        let store = self.voice_store()?;
+        for task in store.voice_due_fetches(&own, unix, LOCAL_PARTS, true)? {
+            let (Some(record), true) = (
+                &task.record,
+                self.voice_store()?.mailbox_fetch_attempt(&task.key, unix)?,
+            ) else {
                 continue;
             };
-            if let Some(record) = &task.record {
-                if local < LOCAL_PARTS
-                    && self.voice_store()?.mailbox_fetch_attempt(&task.key, unix)?
-                {
-                    local += 1;
-                    self.apply_mailbox_record(swarm, &task.key, record);
-                }
-                continue;
-            }
-            if !self.mailbox_capacity(*keeper)
-                || !self.voice_store()?.voice_fetch_room(&task.entry.sender)?
-                || !self.voice_store()?.mailbox_fetch_attempt(&task.key, unix)?
+            local += 1;
+            self.apply_mailbox_record(swarm, &task.key, record);
+        }
+        let store = self.voice_store()?;
+        if store.voice_fetch_make_room(unix)? {
+            self.voice.wake_at(now + SOON);
+        }
+        for task in self
+            .voice_store()?
+            .voice_due_fetches(&own, unix, 16, false)?
+        {
+            let known = keepers
+                .iter()
+                .find(|(k, _)| k.to_bytes() == task.key.keeper);
+            if known.is_some_and(|(keeper, _)| {
+                !self.mailbox_capacity(*keeper) || !self.voice.keeper_spares(keeper, now)
+            }) || !self.voice_store()?.mailbox_fetch_attempt(&task.key, unix)?
             {
                 continue;
             }
+            // A keeper that is not trusted any more; the attempt above has moved
+            // its record out of the way.
+            let Some((keeper, address)) = known else {
+                continue;
+            };
             let body = RequestBody::Get {
                 locator: task.entry.locator(&own),
             };
