@@ -435,6 +435,12 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 
 ---
 
+Voice parts (`kind = 4`) use the same chain, signature domain and AD; only the
+body encoding is binary (CRYPTO §12H). They pass the same epoch, roster and
+chain-identity checks (`group_dependency`) before anything is decrypted.
+
+---
+
 ## §25. Group membership state is only valid under founder Ed25519 signature (Phase 5)
 
 **Statement.** Three protocol points enforce the founder authority model:
@@ -626,6 +632,12 @@ outbox. DHT availability, session repair, simultaneous-init bursts beyond the
 first message and UI status presentation remain separate work. Exclusive profile
 ownership is enforced by §32. Receipts cannot be reconstructed for pre-upgrade history.
 
+Voice (kind 3 and 4, schema v11) keeps the rule per part: Applied means that this
+part, its receipt and the ratchet step are committed. The Applied of the last
+missing part additionally means that the whole file matched its SHA-256 and its
+container, and that the history row exists (§43). "Delivered" at the sender is
+the acknowledgement of every part.
+
 ---
 
 ## §32. One process owns a profile; identity replacement never truncates keys
@@ -705,6 +717,13 @@ Boundaries: P04 signed onboarding into an existing group and P05 automatic
 missing-state recovery are not implemented by P03. Old v3 group receivers do not
 produce the new group commit ACK; updated senders retain pending/failure rather
 than claiming delivery. DHT keeper durability and physical Android remain open.
+
+Voice in a group (kind 4) does not go through `group_fanout`. The sender checks
+membership in every scheduling round, and the key or invitation queued for a
+member must be confirmed (or held by a keeper, on the keeper route) first. A
+part whose key is missing at the receiver is not buffered there: it answers
+RetryLater, asks for the missing state and keeps the ratchet where it was, so
+audio cannot use up the dependency quota of §38.
 
 ## 35. Optional local IPC bridge requires shell authentication (P14)
 
@@ -963,6 +982,60 @@ Tests cover concurrent duplicate publishers, page snapshots, restart, write/COMM
 failure, wrong Noise peer, forged ACK, schema/identity/DEK and row substitution.
 These are P11 storage/format tests; runtime cutover, two deployed keeper copies and
 application receive/ACK lifecycle require P12/P13. No full offline-delivery claim.
+
+## §43. Voice messages: bounded, whole or absent, and never in the way of texts
+
+**Assembly.** A recording is keyed by HMAC(chat, authenticated sender, voice_id);
+the sender chooses `voice_id`, so it is never a key by itself and never reaches
+the interface. Every part repeats the same description. A part with another
+description, and every part of a refused recording, gets `InvalidContent`. The
+first stored copy of a part wins. The last part commits atomically with the
+hash and container check, the history row, receipt, ratchet state and one-time
+prekey; a mismatch writes nothing but the mark of refusal. Unfinished recordings
+produce no history row and no event.
+
+**Limits against a hostile sender.** Size is one of three values, checked before
+allocation. At most 4 unfinished recordings per sender and 16 in all, 256 MiB of
+audio in all; the full size is reserved by the first part. Beyond a limit the
+answer is RetryLater and nothing changes, the ratchet included. 32 refusals are
+remembered per sender. Downloaded but unaccepted keeper records take at most
+4 MiB, a quarter of that per sender, apart from the quota of texts. At most 4
+incoming streams are read at once.
+
+**Rows.** At-rest AEAD does not bind its row (§11). Each frame carries `voice_id`
+and index and is decoded and compared with the description when it is read; the
+description is compared with the HMAC tag of its row; the whole file is hashed
+again before it is played. A swapped blob is an error, not somebody else's audio.
+
+**Deletion.** Triggers on `messages` and `group_messages` delete the recording
+with its history row in the same transaction, whether by expiry or by contact
+deletion. Deleting a contact also removes its unfinished recordings and, unlike
+texts, the recordings not sent yet. One exception, as for texts: a part that
+carries an unconfirmed session opening stays queued as ciphertext without its
+audio, because the peer could not open any later message without it.
+
+**Sending.** Prepared bytes are immutable and repeated exactly. A part is
+encrypted again only when its recipient can no longer open it: the session or
+its PQ policy was replaced, or the group epoch or our chain generation changed.
+The receiver keeps one copy whatever happens. Acknowledged parts stay done.
+`outbox` ids are never reused: the migration to v11 moves the AUTOINCREMENT
+counter, since delivery rows outlive the queue.
+
+**Texts first.** Voice rows are invisible to the text queue and its mailbox
+import. A text not encrypted yet goes before the next part. Parts leave one at a
+time per recipient with a random pause of 1 to 3 seconds; keeper uploads,
+downloads and receipt questions do the same. A keeper that has given its receipt
+never gets the record again.
+
+**HttpsOnly.** Voice has no dialling of its own: it uses the existing swarm
+connections, relay dialling and trusted keeper routes, all behind §37 admission.
+
+**Logs.** The wire type prints only its length, and audio types have no `Debug`.
+
+**Tests.** `storage::store::voice::tests`, `core::node::voice::tests`,
+`network::voice::tests`, `tests/voice_e2e.rs`.
+
+---
 
 ## 2026-12-15 local hardening and API clarification
 
