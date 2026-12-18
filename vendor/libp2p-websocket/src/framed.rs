@@ -21,7 +21,7 @@
 use crate::{error::Error, quicksink, tls};
 use either::Either;
 use futures::{future::BoxFuture, prelude::*, ready, stream::BoxStream};
-use futures_rustls::{client, rustls, server};
+use futures_rustls::{rustls, server};
 use libp2p_core::{
     connection::Endpoint,
     multiaddr::{Multiaddr, Protocol},
@@ -100,7 +100,7 @@ where
     }
 }
 
-type PlainOrTls<T> = future::Either<future::Either<client::TlsStream<T>, server::TlsStream<T>>, T>;
+type PlainOrTls<T> = future::Either<future::Either<tls::ClientStream<T>, server::TlsStream<T>>, T>;
 type TlsOrPlain<T> = crate::handshake_io::HandshakeIo<PlainOrTls<T>>;
 
 impl<T> Transport for WsConfig<T>
@@ -340,20 +340,14 @@ where
             tracing::trace!(?dns_name, "Starting TLS handshake");
             let stream = crate::deadline::within(
                 crate::error::HandshakePhase::Tls,
-                tls_config.client.connect(dns_name.clone(), stream),
+                tls_config.connect_name(dns_name.clone(), stream),
             )
             .await
             .map_err(Error::Timeout)?
             .map_err(|e| {
                 tracing::debug!(?dns_name, "TLS handshake failed: {}", e);
-                Error::Tls(tls::Error::from(e))
+                Error::Tls(e)
             })?;
-
-            if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice()) {
-                return Err(Error::Tls(tls::Error::PolicyMismatch(
-                    "TLS requires negotiated ALPN http/1.1",
-                )));
-            }
             let stream: PlainOrTls<_> = future::Either::Left(future::Either::Left(stream));
             stream
         } else {
@@ -365,6 +359,20 @@ where
 
         let stream = crate::handshake_io::HandshakeIo::new(stream);
         let mut client = handshake::Client::new(stream, &addr.host_port, addr.path.as_ref());
+        #[cfg(feature = "browser-tls")]
+        let headers = crate::browser::upgrade_headers(&addr.host_port);
+        #[cfg(feature = "browser-tls")]
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| handshake::client::Header {
+                name,
+                value: value.as_bytes(),
+            })
+            .collect();
+        #[cfg(feature = "browser-tls")]
+        if addr.use_tls {
+            client.set_ordered_headers(&headers);
+        }
 
         match crate::deadline::within(crate::error::HandshakePhase::WebSocket, client.handshake())
             .await
@@ -538,6 +546,8 @@ fn parse_ws_dial_addr<T>(addr: Multiaddr) -> Result<WsAddress, Error<T>> {
         }
     };
 
+    let mut host_port = host_port;
+
     // Now consume the `Ws` / `Wss` protocol from the end of the address,
     // preserving the trailing `P2p` protocol that identifies the remote,
     // if any.
@@ -551,6 +561,10 @@ fn parse_ws_dial_addr<T>(addr: Multiaddr) -> Result<WsAddress, Error<T>> {
                 if dns_name.is_none() {
                     tracing::debug!(address=%addr, "Missing DNS name in WSS address");
                     return Err(Error::InvalidMultiaddr(addr));
+                }
+                // RFC 9110 7.2: the default port is omitted, as ordinary clients do.
+                if let Some(host) = host_port.strip_suffix(":443") {
+                    host_port = host.to_owned();
                 }
                 break (true, path.into_owned());
             }

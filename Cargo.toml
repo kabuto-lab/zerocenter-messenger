@@ -26,7 +26,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 # Async runtime
-tokio = { version = "1.35", features = ["full"] }
+tokio = { version = "1.53.3", features = ["full"] }
 # Already locked transitively by libp2p; its Codec trait uses async_trait.
 async-trait = "0.1"
 
@@ -94,7 +94,7 @@ chacha20 = "0.9"
 #   (deliberately no openssl: keeps the native-deps story portable).
 # Both are gated to async-only callers; the startup uses tokio anyway.
 hickory-resolver = "0.24"
-reqwest = { version = "0.11", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json"] }
 
 # Phase 2 — post-quantum X3DH. Adds CRYSTALS-Kyber / ML-KEM-768 (NIST
 # FIPS 203) as a hybrid alongside X25519 in the initial key agreement.
@@ -157,6 +157,15 @@ tauri = { version = "2", optional = true, features = ["custom-protocol"] }
 # WebSocket transport for the `webbridge` feature (localhost-only, no TLS).
 tokio-tungstenite = { version = "0.24", optional = true }
 
+# HTTPS discovery over the same TLS client as the WSS carrier. All four were
+# already in the lock file (MIT); `libp2p-websocket` is our vendored copy, named
+# here only to switch on its `browser-tls` feature.
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+libp2p-websocket = { version = "0.43.2", optional = true }
+
 # ── Per-target deps (M4) ──────────────────────────────────────────────
 # `keyring` brings OS-native secret storage. It is declared ONLY for
 # Windows/macOS: keyring 3.x ships its platform backends behind cargo
@@ -213,7 +222,7 @@ tauri-build = { version = "2", optional = true , features = [] }
 # Build: `cargo build --release --features gui`. Run: `ME55 --gui`.
 # The Tauri runtime + build script are pulled in only when this is on,
 # courtesy of the `optional = true` flags on the deps below.
-gui = ["dep:tauri", "dep:tauri-build", "https-transport"]
+gui = ["dep:tauri", "dep:tauri-build", "browser-tls"]
 
 # WebSocket command bridge — the non-Tauri GUI transport. Exposes the same
 # command surface as the Tauri `invoke` handler over a localhost WebSocket so
@@ -226,7 +235,19 @@ webbridge = ["dep:tokio-tungstenite"]
 # Headless/default CLI stays Legacy-only unless this feature is enabled.
 # GUI builds pull it transitively via `gui`. Relay ingress builds:
 # `cargo build --release --features https-transport`.
-https-transport = ["libp2p/websocket"]
+https-transport = [
+    "libp2p/websocket",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio-util",
+]
+
+# C2: outer TLS of both HTTPS clients (WSS carrier and manifest download) follows
+# one pinned browser profile on BoringSSL instead of rustls. Changes D01: TLS 1.2
+# is offered but refused. Needs CMake, Ninja, NASM and libclang at build time, see
+# vendor/libp2p-websocket/README.ME55.md. Not part of `gui` until C6 enables it.
+browser-tls = ["https-transport", "dep:libp2p-websocket", "libp2p-websocket/browser-tls"]
 
 # Lab-only CLI knobs for non-443 WSS (HC12-01). Production/release builds omit
 # this feature; integration tests set Config fields in-process instead.

@@ -37,6 +37,8 @@ pub struct Client<'a, T> {
 	resource: &'a str,
 	/// The HTTP headers.
 	headers: &'a [Header<'a>],
+	/// ME55: complete request header list in wire order, see `set_ordered_headers`.
+	ordered_headers: Option<&'a [Header<'a>]>,
 	/// A buffer holding the base-64 encoded request nonce.
 	nonce: WebSocketKey,
 	/// The protocols to include in the handshake.
@@ -55,6 +57,7 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
 			host,
 			resource,
 			headers: &[],
+			ordered_headers: None,
 			nonce: [0; 24],
 			protocols: Vec::new(),
 			extensions: Vec::new(),
@@ -78,6 +81,15 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
 	/// conflicts with internally set headers.
 	pub fn set_headers(&mut self, h: &'a [Header]) -> &mut Self {
 		self.headers = h;
+		self
+	}
+
+	/// ME55: replace the built-in request headers by this complete list, in this
+	/// order. An empty `Sec-WebSocket-Key` value is filled with the nonce. The list
+	/// may offer extensions that are not implemented here, therefore a response
+	/// that accepts any extension is refused instead of being misparsed later.
+	pub fn set_ordered_headers(&mut self, h: &'a [Header]) -> &mut Self {
+		self.ordered_headers = Some(h);
 		self
 	}
 
@@ -137,6 +149,20 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
 		self.buffer.extend_from_slice(b"GET ");
 		self.buffer.extend_from_slice(self.resource.as_bytes());
 		self.buffer.extend_from_slice(b" HTTP/1.1");
+		if let Some(headers) = self.ordered_headers {
+			for h in headers {
+				self.buffer.extend_from_slice(b"\r\n");
+				self.buffer.extend_from_slice(h.name.as_bytes());
+				self.buffer.extend_from_slice(b": ");
+				if h.name == "Sec-WebSocket-Key" && h.value.is_empty() {
+					self.buffer.extend_from_slice(&self.nonce)
+				} else {
+					self.buffer.extend_from_slice(h.value)
+				}
+			}
+			self.buffer.extend_from_slice(b"\r\n\r\n");
+			return;
+		}
 		self.buffer.extend_from_slice(b"\r\nHost: ");
 		self.buffer.extend_from_slice(self.host.as_bytes());
 		self.buffer.extend_from_slice(b"\r\nUpgrade: websocket\r\nConnection: Upgrade");
@@ -207,6 +233,9 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
 		// Parse `Sec-WebSocket-Extensions` headers.
 
 		for h in response.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(SEC_WEBSOCKET_EXTENSIONS)) {
+			if self.ordered_headers.is_some() {
+				return Err(Error::UnsolicitedExtension);
+			}
 			configure_extensions(&mut self.extensions, std::str::from_utf8(h.value)?)?
 		}
 

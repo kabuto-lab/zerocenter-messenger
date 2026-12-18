@@ -1,6 +1,7 @@
 //! Bounded stream instrumentation for the isolated HC09 fixture.
 //! Records are TLS/WS records, never IP packets. Payloads are not exported.
 use serde_json::{json, Value};
+use crate::client_hello::ClientHello;
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -104,6 +105,11 @@ impl TlsDissector {
                     if hlen+4>MAX_HELLO { return Err("oversized hello declaration"); }
                     if self.handshake.len()>=hlen+4 {
                         let mut hello=match self.handshake[0] { 1=>client_hello(&self.handshake[4..4+hlen])?, 2=>server_hello(&self.handshake[4..4+hlen])?, _=>return Err("first handshake is not hello") };
+                        if self.handshake[0]==1 {
+                            let parsed=ClientHello::parse(&self.handshake[..4+hlen])?;
+                            hello["ja4"]=json!(parsed.ja4()); hello["ja3_string"]=json!(parsed.ja3_string());
+                            hello["extension_sizes"]=json!(parsed.extensions); hello["record_bytes"]=json!(5+len);
+                        }
                         hello["kind"]=json!(if self.handshake[0]==1 {"client_hello"} else {"server_hello"});
                         events.push(hello); self.hello_done=true; self.handshake.clear();
                     }

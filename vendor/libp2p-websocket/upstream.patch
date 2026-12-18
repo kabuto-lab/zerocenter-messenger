@@ -1,18 +1,518 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -39,11 +39,53 @@
+     "docsrs",
+ ]
+ 
++[features]
++# ME55: browser-profile TLS client on BoringSSL; see README.ME55.md.
++browser-tls = [
++    "dep:boring",
++    "dep:boring-sys",
++    "dep:brotli-decompressor",
++    "dep:foreign-types",
++    "dep:tokio-boring",
++    "dep:tokio-util",
++]
++
++[dependencies.boring]
++version = "=5.6.1"
++optional = true
++default-features = false
++
++[dependencies.boring-sys]
++version = "=5.6.1"
++optional = true
++default-features = false
++
++[dependencies.brotli-decompressor]
++version = "5"
++optional = true
++
++[dependencies.foreign-types]
++version = "0.5"
++optional = true
++
++[dependencies.tokio-boring]
++version = "=5.6.1"
++optional = true
++default-features = false
++
++[dependencies.tokio-util]
++version = "0.7"
++features = ["compat"]
++optional = true
++
+ [dependencies.either]
+ version = "1.12.0"
+ 
+ [dependencies.futures]
+ version = "0.3.30"
++
++[dependencies.futures-timer]
++version = "3.0.3"
+ 
+ [dependencies.futures-rustls]
+ version = "0.26.0"
+@@ -78,7 +120,7 @@
+ version = "2.5"
+ 
+ [dependencies.webpki-roots]
+-version = "0.25"
++version = "1.0.10"
+ 
+ [dev-dependencies.async-std]
+ version = "1.6.5"
+diff --git a/src/browser.rs b/src/browser.rs
+new file mode 100644
+--- /dev/null
++++ b/src/browser.rs
+@@ -0,0 +1,301 @@
++//! Browser-profile TLS client (feature `browser-tls`).
++//!
++//! THE ONLY PLACE that defines the outer fingerprint: TLS ClientHello and the
++//! header layout of the WebSocket Upgrade. Every constant below is copied from
++//! **Chromium 160.0.8195.19** (Windows stable, December 2026):
++//!   net/socket/ssl_client_socket_impl.cc, net/ssl/ssl_config_service.cc,
++//!   net/ssl/cert_compression.cc, net/socket/client_socket_pool.cc (WebSocket
++//!   sockets use AlpnMode::kHttp11Only), net/websockets/websocket_stream.cc,
++//!   net/data/ssl/chrome_root_store/root_store.textproto.
++//! How to refresh it: `README.ME55.md`, section "Updating the browser profile".
++//!
++//! BoringSSL performs the handshake. Trust decisions are NOT delegated to it:
++//! chain, hostname and validity time go through the same rustls/webpki verifier
++//! and the same roots as the default build. TLS 1.2 is *offered*, because the
++//! reference offers it, but never *accepted*.
++
++use crate::tls::Error;
++use boring::ssl::{
++    CertificateCompressionAlgorithm, CertificateCompressor, ErrorCode, Ssl, SslAlert, SslContext,
++    SslMethod, SslMode, SslRef, SslSessionCacheMode, SslVerifyError, SslVerifyMode, SslVersion,
++};
++use boring_sys as ffi;
++use foreign_types::ForeignTypeRef;
++use futures::{AsyncRead, AsyncWrite};
++use futures_rustls::rustls::{
++    self,
++    client::{danger::ServerCertVerifier, WebPkiServerVerifier},
++    pki_types::{CertificateDer, ServerName, UnixTime},
++};
++use std::{
++    io,
++    sync::{Arc, Mutex},
++};
++use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
++
++/// Encrypted client stream of this build.
++pub type ClientStream<T> = Compat<tokio_boring::SslStream<Compat<T>>>;
++
++const CIPHERS: &str = "ALL:!aPSK:!ECDSA+SHA1:!3DES";
++const ALPN: &[u8] = b"\x08http/1.1";
++/// X25519MLKEM768, X25519, P-256, P-384; only the first two carry key shares.
++const GROUPS: [u16; 4] = [0x11ec, 0x001d, 0x0017, 0x0018];
++const KEY_SHARES: [u16; 2] = [0x11ec, 0x001d];
++/// ML-DSA-44/65/87, then the classical list; order is part of JA4.
++const SIGNATURE_ALGORITHMS: [u16; 11] = [
++    0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
++];
++/// Trust Anchor IDs compiled into the Chrome Root Store, sorted like Chromium does.
++/// Only a hint to the server: what we accept is decided by `Connector::verifier`.
++const TRUST_ANCHOR_IDS: &[&[u8]] = &[
++    &[0x82, 0xdf, 0x13, 0x02, 0x01], // 44947.2.1
++    &[0x82, 0xdf, 0x13, 0x02, 0x06], // 44947.2.6
++    &[0x82, 0xdf, 0x13, 0x02, 0x0d], // 44947.2.13
++    &[0x82, 0xdf, 0x13, 0x02, 0x0e], // 44947.2.14
++    &[0x82, 0xdf, 0x13, 0x02, 0x0f], // 44947.2.15
++    &[0x82, 0xdf, 0x13, 0x02, 0x12], // 44947.2.18
++    &[0x82, 0xdf, 0x13, 0x02, 0x13], // 44947.2.19
++    &[0x82, 0xdf, 0x13, 0x02, 0x14], // 44947.2.20
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07], // 52580.200109.1.7
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08], // 52580.200109.1.8
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09], // 52580.200109.1.9
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a], // 52580.200109.1.10
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b], // 52580.200109.1.11
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c], // 52580.200109.1.12
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0d], // 52580.200109.1.13
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12], // 52580.200109.1.18
++    &[0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x13], // 52580.200109.1.19
++    &[0xd6, 0x79, 0x09, 0x01], // 11129.9.1
++    &[0xd6, 0x79, 0x09, 0x04], // 11129.9.4
++    &[0xd6, 0x79, 0x09, 0x05], // 11129.9.5
++    &[0xd6, 0x79, 0x09, 0x06], // 11129.9.6
++    &[0xd6, 0x79, 0x09, 0x07], // 11129.9.7
++    &[0xd6, 0x79, 0x09, 0x08], // 11129.9.8
++    &[0xd6, 0x79, 0x09, 0x0a], // 11129.9.10
++    &[0xd6, 0x79, 0x09, 0x0b], // 11129.9.11
++    &[0xd6, 0x79, 0x09, 0x0c], // 11129.9.12
++    &[0xd6, 0x79, 0x09, 0x0d], // 11129.9.13
++    &[0xd6, 0x79, 0x09, 0x0f], // 11129.9.15
++];
++
++#[cfg(target_os = "android")]
++const USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Mobile Safari/537.36";
++#[cfg(target_os = "macos")]
++const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36";
++#[cfg(target_os = "windows")]
++const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36";
++#[cfg(not(any(target_os = "android", target_os = "macos", target_os = "windows")))]
++const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36";
++
++/// Fixed per-platform product string (Chromium's *reduced* User-Agent carries no
++/// device, build or user detail).
++pub(crate) fn user_agent() -> &'static str {
++    USER_AGENT
++}
++
++/// Upgrade headers in the reference order. `Accept-Language` is deliberately
++/// absent: it would be an invented statement about the user's locale.
++pub(crate) fn upgrade_headers(authority: &str) -> Vec<(&'static str, String)> {
++    vec![
++        ("Host", authority.into()),
++        ("Connection", "Upgrade".into()),
++        ("Pragma", "no-cache".into()),
++        ("Cache-Control", "no-cache".into()),
++        ("User-Agent", USER_AGENT.into()),
++        ("Upgrade", "websocket".into()),
++        ("Origin", format!("https://{authority}")),
++        ("Sec-WebSocket-Version", "13".into()),
++        ("Accept-Encoding", "gzip, deflate, br, zstd".into()),
++        // Filled with the per-connection nonce by soketto.
++        ("Sec-WebSocket-Key", String::new()),
++        (
++            "Sec-WebSocket-Extensions",
++            "permessage-deflate; client_max_window_bits".into(),
++        ),
++    ]
++}
++
++struct Brotli;
++impl CertificateCompressor for Brotli {
++    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::BROTLI;
++    const CAN_COMPRESS: bool = false;
++    const CAN_DECOMPRESS: bool = true;
++    fn decompress<W: io::Write>(&self, mut input: &[u8], output: &mut W) -> io::Result<()> {
++        // BoringSSL bounds the declared size; `output` refuses anything longer.
++        brotli_decompressor::BrotliDecompress(&mut input, output)
++    }
++}
++
++/// Reusable client configuration. Construction errors surface on connect, so the
++/// infallible `tls::Config::client()` API keeps its shape and nothing panics.
++#[derive(Clone)]
++pub(crate) struct Connector(Result<Arc<Inner>, Arc<str>>);
++
++struct Inner {
++    context: SslContext,
++    verifier: Arc<WebPkiServerVerifier>,
++}
++
++impl Connector {
++    pub(crate) fn new(roots: rustls::RootCertStore) -> Self {
++        Self(Inner::new(roots).map(Arc::new).map_err(|e| e.to_string().into()))
++    }
++
++    pub(crate) async fn connect<T>(
++        &self,
++        name: ServerName<'static>,
++        io: T,
++    ) -> Result<ClientStream<T>, Error>
++    where
++        T: AsyncRead + AsyncWrite + Unpin,
++    {
++        let inner = self.0.as_ref().map_err(|e| Error::Tls((&**e).into()))?;
++        let outcome = Arc::new(Mutex::new(None));
++        let ssl = inner.session(name, outcome.clone())?;
++        match tokio_boring::SslStreamBuilder::new(ssl, io.compat())
++            .connect()
++            .await
++        {
++            Ok(stream) => {
++                // Defence in depth: the verify callback already refused < 1.3.
++                require_tls13(stream.ssl())?;
++                if stream.ssl().selected_alpn_protocol() != Some(b"http/1.1".as_slice()) {
++                    return Err(Error::PolicyMismatch("TLS requires negotiated ALPN http/1.1"));
++                }
++                Ok(stream.compat())
++            }
++            Err(error) => {
++                // Our own typed reason wins over BoringSSL's generic alert.
++                if let Some(reason) = outcome.lock().ok().and_then(|mut slot| slot.take()) {
++                    return Err(reason);
++                }
++                if let Some(io_error) = error.as_io_error() {
++                    return Err(Error::Io(io::Error::new(io_error.kind(), io_error.to_string())));
++                }
++                if error.code() == Some(ErrorCode::SYSCALL) {
++                    return Err(Error::Io(io::ErrorKind::UnexpectedEof.into()));
++                }
++                Err(Error::Tls(Box::new(ProtocolError(error.to_string()))))
++            }
++        }
++    }
++}
++
++impl Inner {
++    fn new(roots: rustls::RootCertStore) -> Result<Self, Box<dyn std::error::Error>> {
++        let provider = Arc::new(rustls::crypto::ring::default_provider());
++        let verifier =
++            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build()?;
++        let mut context = SslContext::builder(SslMethod::tls())?;
++        context.set_min_proto_version(Some(SslVersion::TLS1_2))?;
++        context.set_max_proto_version(Some(SslVersion::TLS1_3))?;
++        context.set_strict_cipher_list(CIPHERS)?;
++        context.set_alpn_protos(ALPN)?;
++        context.set_grease_enabled(true);
++        context.set_permute_extensions(true);
++        context.enable_signed_cert_timestamps();
++        context.enable_ocsp_stapling();
++        context.add_certificate_compression_algorithm(Brotli)?;
++        // No resumption: no PSK, hence no 0-RTT and one stable hello shape.
++        context.set_session_cache_mode(SslSessionCacheMode::OFF);
++        // Async writers may retry with another buffer after Pending.
++        context.set_mode(
++            SslMode::ENABLE_PARTIAL_WRITE
++                | SslMode::ACCEPT_MOVING_WRITE_BUFFER
++                | SslMode::RELEASE_BUFFERS,
++        );
++        Ok(Self {
++            context: context.build(),
++            verifier,
++        })
++    }
++
++    fn session(
++        &self,
++        name: ServerName<'static>,
++        outcome: Arc<Mutex<Option<Error>>>,
++    ) -> Result<Ssl, Error> {
++        let setup = |e: boring::error::ErrorStack| Error::Tls(Box::new(ProtocolError(e.to_string())));
++        let ServerName::DnsName(host) = &name else {
++            return Err(Error::InvalidDnsName(name.to_str().into_owned()));
++        };
++        let mut ssl = Ssl::new(&self.context).map_err(setup)?;
++        ssl.set_hostname(host.as_ref()).map_err(setup)?;
++        ssl.set_enable_ech_grease(true);
++        let mut anchors = Vec::new();
++        for id in TRUST_ANCHOR_IDS {
++            anchors.push(id.len() as u8);
++            anchors.extend_from_slice(id);
++        }
++        // SAFETY: `ssl` is a live, uniquely owned SSL; every pointer/length pair
++        // describes a live slice and BoringSSL copies the data before returning.
++        let configured = unsafe {
++            let raw = ssl.as_ptr();
++            ffi::SSL_set1_group_ids(raw, GROUPS.as_ptr(), GROUPS.len()) == 1
++                && ffi::SSL_set1_client_key_shares(raw, KEY_SHARES.as_ptr(), KEY_SHARES.len()) == 1
++                && ffi::SSL_set_verify_algorithm_prefs(
++                    raw,
++                    SIGNATURE_ALGORITHMS.as_ptr(),
++                    SIGNATURE_ALGORITHMS.len(),
++                ) == 1
++                && ffi::SSL_set1_requested_trust_anchors(raw, anchors.as_ptr(), anchors.len()) == 1
++        };
++        if !configured {
++            return Err(setup(boring::error::ErrorStack::get()));
++        }
++        let verifier = self.verifier.clone();
++        ssl.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
++            verify(ssl, &verifier, &name).map_err(|(reason, alert)| {
++                if let Ok(mut slot) = outcome.lock() {
++                    *slot = Some(reason);
++                }
++                SslVerifyError::Invalid(alert)
++            })
++        });
++        Ok(ssl)
++    }
++}
++
++fn require_tls13(ssl: &SslRef) -> Result<(), Error> {
++    if ssl.version2() == Some(SslVersion::TLS1_3) {
++        Ok(())
++    } else {
++        Err(Error::PolicyMismatch("TLS 1.3 is required"))
++    }
++}
++
++fn verify(
++    ssl: &SslRef,
++    verifier: &WebPkiServerVerifier,
++    name: &ServerName<'static>,
++) -> Result<(), (Error, SslAlert)> {
++    require_tls13(ssl).map_err(|e| (e, SslAlert::PROTOCOL_VERSION))?;
++    let refuse = |e: rustls::Error| (Error::Tls(Box::new(e)), SslAlert::BAD_CERTIFICATE);
++    let mut chain = Vec::new();
++    for certificate in ssl.peer_cert_chain().into_iter().flatten() {
++        let der = certificate.to_der().map_err(|_| {
++            refuse(rustls::Error::InvalidCertificate(
++                rustls::CertificateError::BadEncoding,
++            ))
++        })?;
++        chain.push(CertificateDer::from(der));
++    }
++    let Some((leaf, intermediates)) = chain.split_first() else {
++        return Err(refuse(rustls::Error::NoCertificatesPresented));
++    };
++    // CertificateVerify/Finished remain BoringSSL's job; this is the WebPKI part.
++    verifier
++        .verify_server_cert(leaf, intermediates, name, &[], UnixTime::now())
++        .map(|_| ())
++        .map_err(refuse)
++}
++
++/// Handshake failure that is neither I/O nor certificate trust.
++#[derive(Debug)]
++pub(crate) struct ProtocolError(String);
++impl std::fmt::Display for ProtocolError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(&self.0)
++    }
++}
++impl std::error::Error for ProtocolError {}
+diff --git a/src/byte_stream.rs b/src/byte_stream.rs
+new file mode 100644
+--- /dev/null
++++ b/src/byte_stream.rs
+@@ -0,0 +1,52 @@
++//! Bound the copy performed by rw-stream-sink before constructing its queued Vec.
++use futures::io::{AsyncRead, AsyncWrite};
++use std::{
++    io,
++    pin::Pin,
++    task::{Context, Poll},
++};
++
++pub const WRITE_CHUNK: usize = 64 * 1024;
++
++/// A byte stream permits short writes. In particular, a large application write
++/// must not be copied wholesale before the framed sink can check its limit.
++pub struct ByteStream<T>(pub(crate) T);
++
++impl<T> ByteStream<T> {
++    pub fn new(inner: T) -> Self {
++        Self(inner)
++    }
++}
++
++impl<T: AsyncRead + Unpin> AsyncRead for ByteStream<T> {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut [u8],
++    ) -> Poll<io::Result<usize>> {
++        if buf.is_empty() {
++            return Poll::Ready(Ok(0));
++        }
++        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
++    }
++}
++
++impl<T: AsyncWrite + Unpin> AsyncWrite for ByteStream<T> {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        if buf.is_empty() {
++            return Poll::Ready(Ok(0));
++        }
++        let len = buf.len().min(WRITE_CHUNK);
++        Pin::new(&mut self.get_mut().0).poll_write(cx, &buf[..len])
++    }
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().0).poll_flush(cx)
++    }
++    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().0).poll_close(cx)
++    }
++}
+diff --git a/src/deadline.rs b/src/deadline.rs
+new file mode 100644
+--- /dev/null
++++ b/src/deadline.rs
+@@ -0,0 +1,20 @@
++use crate::error::HandshakePhase;
++use futures::{
++    future::{select, Either},
++    Future,
++};
++use std::time::Duration;
++
++pub(crate) const PHASE_BUDGET: Duration = Duration::from_secs(10);
++
++/// Dropping the losing future also drops its TLS/socket state. This timer is
++/// runtime independent, like the enclosing libp2p transport's aggregate timer.
++pub(crate) async fn within<F: Future>(
++    phase: HandshakePhase,
++    future: F,
++) -> Result<F::Output, HandshakePhase> {
++    match select(Box::pin(future), futures_timer::Delay::new(PHASE_BUDGET)).await {
++        Either::Left((result, _timer)) => Ok(result),
++        Either::Right(((), _cancelled)) => Err(phase),
++    }
++}
+diff --git a/src/error.rs b/src/error.rs
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -22,9 +22,18 @@
+ use libp2p_core::Multiaddr;
+ use std::{error, fmt};
+ 
++/// The bounded carrier phase that did not complete.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum HandshakePhase {
++    Tls,
++    WebSocket,
++}
++
+ /// Error in WebSockets.
+ #[derive(Debug)]
+ pub enum Error<E> {
++    /// A carrier phase exceeded its ten-second deadline.
++    Timeout(HandshakePhase),
+     /// Error in the transport layer underneath.
+     Transport(E),
+     /// A TLS related error.
+@@ -44,6 +53,7 @@
+ impl<E: fmt::Display> fmt::Display for Error<E> {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
++            Error::Timeout(phase) => write!(f, "{phase:?} handshake timed out"),
+             Error::Transport(err) => write!(f, "{err}"),
+             Error::Tls(err) => write!(f, "{err}"),
+             Error::Handshake(err) => write!(f, "{err}"),
+@@ -58,6 +68,7 @@
+ impl<E: error::Error + 'static> error::Error for Error<E> {
+     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+         match self {
++            Error::Timeout(_) => None,
+             Error::Transport(err) => Some(err),
+             Error::Tls(err) => Some(err),
+             Error::Handshake(err) => Some(&**err),
 diff --git a/src/framed.rs b/src/framed.rs
-index 69a01fd..75cb20a 100644
 --- a/src/framed.rs
 +++ b/src/framed.rs
-@@ -100,7 +100,8 @@ where
+@@ -21,7 +21,7 @@
+ use crate::{error::Error, quicksink, tls};
+ use either::Either;
+ use futures::{future::BoxFuture, prelude::*, ready, stream::BoxStream};
+-use futures_rustls::{client, rustls, server};
++use futures_rustls::{rustls, server};
+ use libp2p_core::{
+     connection::Endpoint,
+     multiaddr::{Multiaddr, Protocol},
+@@ -100,7 +100,8 @@
      }
  }
  
 -type TlsOrPlain<T> = future::Either<future::Either<client::TlsStream<T>, server::TlsStream<T>>, T>;
-+type PlainOrTls<T> = future::Either<future::Either<client::TlsStream<T>, server::TlsStream<T>>, T>;
++type PlainOrTls<T> = future::Either<future::Either<tls::ClientStream<T>, server::TlsStream<T>>, T>;
 +type TlsOrPlain<T> = crate::handshake_io::HandshakeIo<PlainOrTls<T>>;
  
  impl<T> Transport for WsConfig<T>
  where
-@@ -232,14 +233,14 @@ where
+@@ -232,14 +233,14 @@
                      .listener_protos
                      .get(&listener_id)
                      .expect("Protocol was inserted in Transport::listen_on.");
@@ -31,7 +531,7 @@ index 69a01fd..75cb20a 100644
                  TransportEvent::Incoming {
                      listener_id,
                      upgrade,
-@@ -279,11 +280,18 @@ where
+@@ -279,11 +280,18 @@
          let transport = self.transport.clone();
          let tls_config = self.tls_config.clone();
          let max_redirects = self.max_redirects;
@@ -52,7 +552,7 @@ index 69a01fd..75cb20a 100644
                  {
                      Ok(Either::Left(redirect)) => {
                          if remaining_redirects == 0 {
-@@ -308,6 +316,7 @@ where
+@@ -308,6 +316,7 @@
          addr: WsAddress,
          tls_config: tls::Config,
          role_override: Endpoint,
@@ -60,29 +560,68 @@ index 69a01fd..75cb20a 100644
      ) -> Result<Either<String, Connection<T::Output>>, Error<T::Error>> {
          tracing::trace!(address=?addr, "Dialing websocket address");
  
-@@ -338,7 +347,12 @@ where
-                 })
-                 .await?;
- 
+@@ -329,16 +338,17 @@
+                 .dns_name
+                 .expect("for use_tls we have checked that dns_name is some");
+             tracing::trace!(?dns_name, "Starting TLS handshake");
+-            let stream = tls_config
+-                .client
+-                .connect(dns_name.clone(), stream)
+-                .map_err(|e| {
+-                    tracing::debug!(?dns_name, "TLS handshake failed: {}", e);
+-                    Error::Tls(tls::Error::from(e))
+-                })
+-                .await?;
+-
 -            let stream: TlsOrPlain<_> = future::Either::Left(future::Either::Left(stream));
-+            if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice()) {
-+                return Err(Error::Tls(tls::Error::PolicyMismatch(
-+                    "TLS requires negotiated ALPN http/1.1",
-+                )));
-+            }
++            let stream = crate::deadline::within(
++                crate::error::HandshakePhase::Tls,
++                tls_config.connect_name(dns_name.clone(), stream),
++            )
++            .await
++            .map_err(Error::Timeout)?
++            .map_err(|e| {
++                tracing::debug!(?dns_name, "TLS handshake failed: {}", e);
++                Error::Tls(e)
++            })?;
 +            let stream: PlainOrTls<_> = future::Either::Left(future::Either::Left(stream));
              stream
          } else {
              // continue with plain stream
-@@ -347,6 +361,7 @@ where
+@@ -347,12 +357,27 @@
  
          tracing::trace!(port=%addr.host_port, "Sending websocket handshake");
  
 +        let stream = crate::handshake_io::HandshakeIo::new(stream);
          let mut client = handshake::Client::new(stream, &addr.host_port, addr.path.as_ref());
- 
-         match client
-@@ -371,7 +386,10 @@ where
+-
+-        match client
+-            .handshake()
+-            .map_err(|e| Error::Handshake(Box::new(e)))
+-            .await?
++        #[cfg(feature = "browser-tls")]
++        let headers = crate::browser::upgrade_headers(&addr.host_port);
++        #[cfg(feature = "browser-tls")]
++        let headers: Vec<_> = headers
++            .iter()
++            .map(|(name, value)| handshake::client::Header {
++                name,
++                value: value.as_bytes(),
++            })
++            .collect();
++        #[cfg(feature = "browser-tls")]
++        if addr.use_tls {
++            client.set_ordered_headers(&headers);
++        }
++
++        match crate::deadline::within(crate::error::HandshakePhase::WebSocket, client.handshake())
++            .await
++            .map_err(Error::Timeout)?
++            .map_err(|e| Error::Handshake(Box::new(e)))?
+         {
+             handshake::ServerResponse::Redirect {
+                 status_code,
+@@ -371,7 +396,10 @@
              }
              handshake::ServerResponse::Accepted { .. } => {
                  tracing::trace!(port=%addr.host_port, "websocket handshake successful");
@@ -94,7 +633,7 @@ index 69a01fd..75cb20a 100644
              }
          }
      }
-@@ -381,6 +399,7 @@ where
+@@ -381,6 +409,7 @@
          upgrade: T::ListenerUpgrade,
          remote_addr: Multiaddr,
          use_tls: bool,
@@ -102,11 +641,25 @@ index 69a01fd..75cb20a 100644
      ) -> <Self as Transport>::ListenerUpgrade {
          let remote_addr2 = remote_addr.clone(); // used for logging
          let tls_config = self.tls_config.clone();
-@@ -406,7 +425,12 @@ where
-                     })
-                     .await?;
+@@ -398,15 +427,21 @@
  
+                 tracing::trace!(address=%remote_addr, "awaiting TLS handshake with address");
+ 
+-                let stream = server
+-                    .accept(stream)
++                let stream = crate::deadline::within(
++                    crate::error::HandshakePhase::Tls,
++                    server.accept(stream),
++                ).await.map_err(Error::Timeout)?
+                     .map_err(move |e| {
+                         tracing::debug!(address=%remote_addr, "TLS handshake with address failed: {}", e);
+                         Error::Tls(tls::Error::from(e))
+-                    })
+-                    .await?;
+-
 -                let stream: TlsOrPlain<_> = future::Either::Left(future::Either::Right(stream));
++                    })?;
++
 +                if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice()) {
 +                    return Err(Error::Tls(tls::Error::PolicyMismatch(
 +                        "TLS requires negotiated ALPN http/1.1",
@@ -116,10 +669,13 @@ index 69a01fd..75cb20a 100644
  
                  stream
              } else {
-@@ -419,15 +443,22 @@ where
+@@ -419,15 +454,25 @@
                  "receiving websocket handshake request from address"
              );
  
++            // This single WS deadline includes request parsing and all response
++            // writes, including malformed/path-rejected upgrades.
++            crate::deadline::within(crate::error::HandshakePhase::WebSocket, async move {
 +            let stream = crate::handshake_io::HandshakeIo::new(stream);
              let mut server = handshake::Server::new(stream);
  
@@ -145,7 +701,35 @@ index 69a01fd..75cb20a 100644
  
              tracing::trace!(
                  address=%remote_addr2,
-@@ -661,8 +692,12 @@ where
+@@ -452,6 +497,7 @@
+             };
+ 
+             Ok(conn)
++            }).await.map_err(Error::Timeout)?
+         }
+         .boxed()
+     }
+@@ -500,6 +546,8 @@
+         }
+     };
+ 
++    let mut host_port = host_port;
++
+     // Now consume the `Ws` / `Wss` protocol from the end of the address,
+     // preserving the trailing `P2p` protocol that identifies the remote,
+     // if any.
+@@ -514,6 +562,10 @@
+                     tracing::debug!(address=%addr, "Missing DNS name in WSS address");
+                     return Err(Error::InvalidMultiaddr(addr));
+                 }
++                // RFC 9110 7.2: the default port is omitted, as ordinary clients do.
++                if let Some(host) = host_port.strip_suffix(":443") {
++                    host_port = host.to_owned();
++                }
+                 break (true, path.into_owned());
+             }
+             _ => return Err(Error::InvalidMultiaddr(addr)),
+@@ -661,8 +713,12 @@
          let (sender, receiver) = builder.finish();
          let sink = quicksink::make_sink(sender, |mut sender, action| async move {
              match action {
@@ -160,7 +744,7 @@ index 69a01fd..75cb20a 100644
                  }
                  quicksink::Action::Send(OutgoingData::Ping(x)) => {
                      let data = x[..].try_into().map_err(|_| {
-@@ -750,6 +785,12 @@ where
+@@ -750,6 +806,12 @@
      }
  
      fn start_send(mut self: Pin<&mut Self>, item: OutgoingData) -> io::Result<()> {
@@ -175,7 +759,6 @@ index 69a01fd..75cb20a 100644
              .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
 diff --git a/src/handshake_io.rs b/src/handshake_io.rs
 new file mode 100644
-index 0000000..531b080
 --- /dev/null
 +++ b/src/handshake_io.rs
 @@ -0,0 +1,80 @@
@@ -260,11 +843,16 @@ index 0000000..531b080
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index e0b3d09..8d821d9 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -24,10 +24,11 @@
+@@ -22,12 +22,17 @@
  
+ #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
+ 
++#[cfg(feature = "browser-tls")]
++mod browser;
++pub mod byte_stream;
++mod deadline;
  pub mod error;
  pub mod framed;
 +mod handshake_io;
@@ -276,14 +864,17 @@ index e0b3d09..8d821d9 100644
  use framed::{Connection, Incoming};
  use futures::{future::BoxFuture, prelude::*, ready};
  use libp2p_core::{
-@@ -253,8 +254,17 @@ where
+@@ -251,15 +256,27 @@
+     type Item = io::Result<Vec<u8>>;
+ 
      fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-         loop {
+-        loop {
++        for _ in 0..32 {
              if let Some(item) = ready!(self.0.try_poll_next_unpin(cx)?) {
 -                if let Incoming::Data(payload) = item {
 -                    return Poll::Ready(Some(Ok(payload.into_bytes())));
 +                match item {
-+                    Incoming::Data(framed::Data::Binary(payload)) => {
++                    Incoming::Data(framed::Data::Binary(payload)) if !payload.is_empty() => {
 +                        return Poll::Ready(Some(Ok(payload)))
 +                    }
 +                    Incoming::Data(framed::Data::Text(_)) => {
@@ -296,27 +887,143 @@ index e0b3d09..8d821d9 100644
                  }
              } else {
                  return Poll::Ready(None);
+             }
+         }
++        // Control and empty frames cannot monopolize a single executor poll.
++        cx.waker().wake_by_ref();
++        Poll::Pending
+     }
+ }
+ 
 diff --git a/src/tls.rs b/src/tls.rs
-index 77090e2..6ab73d5 100644
 --- a/src/tls.rs
 +++ b/src/tls.rs
-@@ -78,11 +78,13 @@ impl Config {
+@@ -18,13 +18,22 @@
+ // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ // DEALINGS IN THE SOFTWARE.
+ 
+-use futures_rustls::{rustls, TlsAcceptor, TlsConnector};
++use futures::{AsyncRead, AsyncWrite};
++use futures_rustls::{rustls, TlsAcceptor};
+ use std::{fmt, io, sync::Arc};
++
++#[cfg(feature = "browser-tls")]
++use crate::browser::Connector;
++#[cfg(feature = "browser-tls")]
++pub use crate::browser::ClientStream;
++/// Encrypted client stream of this build.
++#[cfg(not(feature = "browser-tls"))]
++pub type ClientStream<T> = futures_rustls::client::TlsStream<T>;
+ 
+ /// TLS configuration.
+ #[derive(Clone)]
+ pub struct Config {
+-    pub(crate) client: TlsConnector,
++    client: Connector,
+     pub(crate) server: Option<TlsAcceptor>,
+ }
+ 
+@@ -77,16 +86,31 @@
+ 
      /// Create a client-only configuration.
      pub fn client() -> Self {
-         let provider = rustls::crypto::ring::default_provider();
+-        let provider = rustls::crypto::ring::default_provider();
 -        let client = rustls::ClientConfig::builder_with_provider(provider.into())
 -            .with_safe_default_protocol_versions()
+-            .unwrap()
+-            .with_root_certificates(client_root_store())
+-            .with_no_client_auth();
+         Config {
+-            client: Arc::new(client).into(),
++            client: Connector::new(client_root_store()),
+             server: None,
+         }
++    }
++
++    /// TLS client handshake shared by the WSS carrier and HTTPS discovery, so both
++    /// show one fingerprint. Chain, hostname and time are verified; anything but
++    /// TLS 1.3 with ALPN `http/1.1` is refused before application bytes.
++    pub async fn connect<T>(&self, host: &str, io: T) -> Result<ClientStream<T>, Error>
++    where
++        T: AsyncRead + AsyncWrite + Unpin,
++    {
++        self.client.connect(dns_name_ref(host)?, io).await
++    }
++
++    pub(crate) async fn connect_name<T>(
++        &self,
++        name: rustls::pki_types::ServerName<'static>,
++        io: T,
++    ) -> Result<ClientStream<T>, Error>
++    where
++        T: AsyncRead + AsyncWrite + Unpin,
++    {
++        self.client.connect(name, io).await
+     }
+ 
+     /// Create a new TLS configuration builder.
+@@ -98,16 +122,53 @@
+     }
+ }
+ 
++/// Default client: rustls, TLS 1.3 only.
++#[cfg(not(feature = "browser-tls"))]
++#[derive(Clone)]
++struct Connector(futures_rustls::TlsConnector);
++
++#[cfg(not(feature = "browser-tls"))]
++impl Connector {
++    fn new(roots: rustls::RootCertStore) -> Self {
++        let provider = rustls::crypto::ring::default_provider();
 +        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
 +            .with_protocol_versions(&[&rustls::version::TLS13])
-             .unwrap()
-             .with_root_certificates(client_root_store())
-             .with_no_client_auth();
++            .unwrap()
++            .with_root_certificates(roots)
++            .with_no_client_auth();
 +        client.alpn_protocols = vec![b"http/1.1".to_vec()];
 +        client.enable_early_data = false;
-         Config {
-             client: Arc::new(client).into(),
-             server: None,
-@@ -125,12 +127,14 @@ impl Builder {
++        Self(Arc::new(client).into())
++    }
++
++    async fn connect<T>(
++        &self,
++        name: rustls::pki_types::ServerName<'static>,
++        io: T,
++    ) -> Result<ClientStream<T>, Error>
++    where
++        T: AsyncRead + AsyncWrite + Unpin,
++    {
++        let stream = self.0.connect(name, io).await?;
++        if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice()) {
++            return Err(Error::PolicyMismatch("TLS requires negotiated ALPN http/1.1"));
++        }
++        Ok(stream)
++    }
++}
++
++/// `User-Agent` matching the client fingerprint, if this build has a profile.
++pub fn client_user_agent() -> Option<&'static str> {
++    #[cfg(feature = "browser-tls")]
++    return Some(crate::browser::user_agent());
++    #[cfg(not(feature = "browser-tls"))]
++    None
++}
++
+ /// Setup the rustls client configuration.
+ fn client_root_store() -> rustls::RootCertStore {
+     let mut client_root_store = rustls::RootCertStore::empty();
+-    client_root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {
+-        rustls::pki_types::TrustAnchor {
+-            subject: ta.subject.into(),
+-            subject_public_key_info: ta.spki.into(),
+-            name_constraints: ta.name_constraints.map(|v| v.into()),
+-        }
+-    }));
++    client_root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+     client_root_store
+ }
+ 
+@@ -125,12 +186,14 @@
      {
          let certs = certs.into_iter().map(|c| c.0).collect();
          let provider = rustls::crypto::ring::default_provider();
@@ -333,26 +1040,28 @@ index 77090e2..6ab73d5 100644
          self.server = Some(server);
          Ok(self)
      }
-@@ -146,11 +150,13 @@ impl Builder {
+@@ -145,15 +208,8 @@
+ 
      /// Finish configuration.
      pub fn finish(self) -> Config {
-         let provider = rustls::crypto::ring::default_provider();
+-        let provider = rustls::crypto::ring::default_provider();
 -        let client = rustls::ClientConfig::builder_with_provider(provider.into())
 -            .with_safe_default_protocol_versions()
-+        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
-+            .with_protocol_versions(&[&rustls::version::TLS13])
-             .unwrap()
-             .with_root_certificates(self.client_root_store)
-             .with_no_client_auth();
-+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
-+        client.enable_early_data = false;
- 
+-            .unwrap()
+-            .with_root_certificates(self.client_root_store)
+-            .with_no_client_auth();
+-
          Config {
-             client: Arc::new(client).into(),
-@@ -166,6 +172,14 @@ pub(crate) fn dns_name_ref(name: &str) -> Result<rustls::pki_types::ServerName<'
+-            client: Arc::new(client).into(),
++            client: Connector::new(self.client_root_store),
+             server: self.server.map(|s| Arc::new(s).into()),
+         }
+     }
+@@ -165,6 +221,14 @@
+ }
  
  // Error //////////////////////////////////////////////////////////////////////////////////////////
- 
++
 +/// Stable handshake failure categories without depending on display messages.
 +#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +pub enum FailureKind {
@@ -360,11 +1069,10 @@ index 77090e2..6ab73d5 100644
 +    PolicyMismatch,
 +    Unavailable,
 +}
-+
+ 
  /// TLS related errors.
  #[derive(Debug)]
- #[non_exhaustive]
-@@ -176,6 +190,42 @@ pub enum Error {
+@@ -176,6 +240,46 @@
      Tls(Box<dyn std::error::Error + Send + Sync>),
      /// The DNS name was invalid.
      InvalidDnsName(String),
@@ -390,6 +1098,10 @@ index 77090e2..6ab73d5 100644
 +                    _ => FailureKind::PolicyMismatch,
 +                };
 +            }
++            #[cfg(feature = "browser-tls")]
++            if error.is::<crate::browser::ProtocolError>() {
++                return FailureKind::PolicyMismatch;
++            }
 +            let next = if let Some(io_error) = error.downcast_ref::<io::Error>() {
 +                io_error
 +                    .get_ref()
@@ -407,7 +1119,7 @@ index 77090e2..6ab73d5 100644
  }
  
  impl fmt::Display for Error {
-@@ -184,6 +234,7 @@ impl fmt::Display for Error {
+@@ -184,6 +288,7 @@
              Error::Io(e) => write!(f, "i/o error: {e}"),
              Error::Tls(e) => write!(f, "tls error: {e}"),
              Error::InvalidDnsName(n) => write!(f, "invalid DNS name: {n}"),
@@ -415,7 +1127,7 @@ index 77090e2..6ab73d5 100644
          }
      }
  }
-@@ -193,7 +244,7 @@ impl std::error::Error for Error {
+@@ -193,7 +298,7 @@
          match self {
              Error::Io(e) => Some(e),
              Error::Tls(e) => Some(&**e),
@@ -424,3 +1136,91 @@ index 77090e2..6ab73d5 100644
          }
      }
  }
+diff --git a/build/android-ndk.cmake b/build/android-ndk.cmake
+new file mode 100644
+--- /dev/null
++++ b/build/android-ndk.cmake
+@@ -0,0 +1,17 @@
++# NDK toolchain wrapper for boring-sys. Cargo's CC/CXX variables point at
++# `*-clang.cmd`, which CMake rejects when it re-configures; with a toolchain file
++# boring-sys leaves compiler selection to the NDK. Android API matches minSdk 24.
++if("$ENV{CARGO_CFG_TARGET_ARCH}" STREQUAL "aarch64")
++  set(ANDROID_ABI arm64-v8a)
++elseif("$ENV{CARGO_CFG_TARGET_ARCH}" STREQUAL "x86_64")
++  set(ANDROID_ABI x86_64)
++elseif("$ENV{CARGO_CFG_TARGET_ARCH}" STREQUAL "arm")
++  set(ANDROID_ABI armeabi-v7a)
++elseif("$ENV{CARGO_CFG_TARGET_ARCH}" STREQUAL "x86")
++  set(ANDROID_ABI x86)
++else()
++  message(FATAL_ERROR "unsupported Android arch: $ENV{CARGO_CFG_TARGET_ARCH}")
++endif()
++set(ANDROID_PLATFORM android-24)
++set(ANDROID_STL c++_shared)
++include("$ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")
+diff --git a/build/env.ps1 b/build/env.ps1
+new file mode 100644
+--- /dev/null
++++ b/build/env.ps1
+@@ -0,0 +1,61 @@
++<#
++Prepares the current PowerShell session to build with `--features browser-tls`
++(BoringSSL). Dot-source it, then call cargo as usual:
++
++  . vendor/libp2p-websocket/build/env.ps1                 # Windows MSVC
++  . vendor/libp2p-websocket/build/env.ps1 -Android        # + Android (NDK r27)
++
++Nothing is installed or downloaded. Required: Visual Studio C++ tools, CMake and
++Ninja (both come with them), NASM, libclang (LLVM or `pip install libclang`), git.
++Pass -Nasm / -LibClang when they are not found automatically.
++#>
++param(
++    [switch]$Android,
++    [switch]$CompilerOnly, # just the Visual Studio environment, for builds without browser-tls
++    [string]$Nasm,
++    [string]$LibClang,
++    [string]$Ndk = $env:ANDROID_NDK_HOME
++)
++$ErrorActionPreference = 'Stop'
++if (-not (Get-Command link.exe -ErrorAction SilentlyContinue | Where-Object Source -like '*\VC\*')) {
++    $vcvars = Get-ChildItem -Path "$env:ProgramFiles/Microsoft Visual Studio/*/*/VC/Auxiliary/Build/vcvars64.bat", "${env:ProgramFiles(x86)}/Microsoft Visual Studio/*/*/VC/Auxiliary/Build/vcvars64.bat" -ErrorAction SilentlyContinue | Sort-Object {
++        # Newest compiler wins: its libraries link objects of older ones, not vice versa.
++        $tools = Get-ChildItem -LiteralPath (Join-Path $_.Directory.Parent.Parent.FullName 'Tools/MSVC') -Directory -ErrorAction SilentlyContinue
++        ($tools | ForEach-Object { [version]$_.Name } | Measure-Object -Maximum).Maximum
++    } -Descending | Select-Object -First 1
++    if (-not $vcvars) { throw 'vcvars64.bat not found: install the Visual Studio C++ tools.' }
++    & cmd /c "`"$($vcvars.FullName)`" >nul 2>&1 && set" | ForEach-Object {
++        if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
++    }
++}
++if ($CompilerOnly) { return }
++if ($Nasm) { $env:PATH = "$([IO.Path]::GetFullPath($Nasm));$env:PATH" }
++if ($LibClang) { $env:LIBCLANG_PATH = [IO.Path]::GetFullPath($LibClang) }
++if (-not $env:LIBCLANG_PATH) {
++    $found = "$env:ProgramFiles/LLVM/bin", $env:VCINSTALLDIR | Where-Object { $_ } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter libclang.dll -Recurse -ErrorAction SilentlyContinue } | Where-Object FullName -notmatch 'ARM64|x86\\' | Select-Object -First 1
++    if ($found) { $env:LIBCLANG_PATH = $found.DirectoryName }
++}
++if (-not $env:LIBCLANG_PATH) { throw 'libclang.dll not found: pass -LibClang <directory>.' }
++foreach ($tool in 'nasm', 'ninja', 'cmake', 'git') {
++    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool not found in PATH (NASM can be given as -Nasm <directory>)." }
++}
++$env:CMAKE_GENERATOR = 'Ninja'
++if ($Android) {
++    if (-not $Ndk -or -not (Test-Path -LiteralPath $Ndk)) { throw 'Android NDK not found: pass -Ndk or set ANDROID_NDK_HOME.' }
++    $env:ANDROID_NDK_HOME = [IO.Path]::GetFullPath($Ndk)
++    $llvm = Join-Path $env:ANDROID_NDK_HOME 'toolchains/llvm/prebuilt/windows-x86_64'
++    $headers = (Get-ChildItem -LiteralPath (Join-Path $llvm 'lib/clang') -Directory | Select-Object -First 1).FullName.Replace('\', '/') + '/include'
++    foreach ($target in @{ rust = 'aarch64-linux-android'; clang = 'aarch64-linux-android24' }, @{ rust = 'x86_64-linux-android'; clang = 'x86_64-linux-android24' }) {
++        $name = $target.rust.Replace('-', '_')
++        Set-Item "env:CARGO_TARGET_$($name.ToUpperInvariant())_LINKER" (Join-Path $llvm "bin/$($target.clang)-clang.cmd")
++        Set-Item "env:CC_$name" (Join-Path $llvm "bin/$($target.clang)-clang.cmd")
++        Set-Item "env:CXX_$name" (Join-Path $llvm "bin/$($target.clang)-clang++.cmd")
++        Set-Item "env:AR_$name" (Join-Path $llvm 'bin/llvm-ar.exe')
++        Set-Item "env:CMAKE_TOOLCHAIN_FILE_$name" (Join-Path $PSScriptRoot 'android-ndk.cmake')
++        # BoringSSL also uses C++17 optional/variant and STL algorithms. c++abi
++        # alone leaves unresolved symbols in the cdylib and it fails at dlopen.
++        # Tauri bundles this NDK runtime beside the application library per ABI.
++        Set-Item "env:BORING_BSSL_RUST_CPPLIB_$name" 'c++_shared'
++        Set-Item "env:BINDGEN_EXTRA_CLANG_ARGS_$name" "-isystem $headers"
++    }
++}

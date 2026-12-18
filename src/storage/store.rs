@@ -27,6 +27,10 @@ mod pq_policy;
 mod prekey_rotation;
 #[path = "session_recovery.rs"]
 pub mod session_recovery;
+#[path = "dek_guard.rs"]
+mod dek_guard;
+#[path = "otpk_limits.rs"]
+mod otpk_limits;
 
 #[cfg(test)]
 #[path = "group_membership_tests.rs"]
@@ -97,6 +101,11 @@ impl MessageStore {
             schema_version <= 10,
             "message database was created by a newer client"
         );
+        // Check the existing database before any DDL, retagging or version bump.
+        // A wrong durable key must leave even a pre-fingerprint database intact.
+        let existing = Self { conn, dek };
+        existing.validate_existing_dek(dek_source)?;
+        let Self { conn, dek } = existing;
         // A delivery receipt must mean the transaction reached durable storage.
         conn.pragma_update(None, "synchronous", "FULL")?;
 
@@ -606,82 +615,14 @@ impl MessageStore {
         Ok(store)
     }
 
-    /// F14 (WP-K) DEK-generation fingerprint gate. Stores HMAC(dek, domain) once
-    /// and, on every open, refuses to proceed under a DEK that doesn't match —
-    /// instead of silently failing to decrypt every row.
+    /// Recheck before seeding; SQL errors must never look like an absent tag.
     fn check_dek_fingerprint(&self, source: crate::crypto::keyring::DekSource) -> Result<()> {
-        use crate::crypto::keyring::DekSource;
-        let fp = dek_fingerprint_tag(&self.dek);
-        let stored: Option<Vec<u8>> = self
-            .conn
-            .query_row("SELECT tag FROM dek_fingerprint WHERE id = 0", [], |r| {
-                r.get(0)
-            })
-            .ok();
-        match stored {
-            Some(tag) if tag == fp => Ok(()), // same DEK generation
-            Some(_) => {
-                // Mismatch: a different DEK generation wrote this DB. An
-                // explicitly-ephemeral run may proceed (its data is already
-                // known-disposable); otherwise refuse rather than drop every row.
-                if source == DekSource::Ephemeral {
-                    tracing::warn!(
-                        "at-rest DEK fingerprint mismatch under an EPHEMERAL DEK — proceeding; \
-                         existing at-rest rows will be unreadable"
-                    );
-                    Ok(())
-                } else {
-                    anyhow::bail!(
-                        "at-rest DEK generation mismatch: this database was written under a \
-                         different DEK. Refusing to open (would silently drop all rows). Restore \
-                         the original keyring DEK, or start with a fresh profile."
-                    )
-                }
-            }
-            None => {
-                // No fingerprint yet (fresh DB, or legacy pre-F14). Seed it — but
-                // only after proving the current DEK actually decrypts an existing
-                // blob, so a transiently-unavailable keyring (fresh random DEK)
-                // can't adopt a populated DB and silently drop its history.
-                if self.has_at_rest_rows()? && !self.trial_decrypt_ok() {
-                    anyhow::bail!(
-                        "at-rest DEK does not decrypt this database's existing data and no \
-                         fingerprint is present — refusing to seed a wrong DEK (would drop all \
-                         history). Restore the original keyring DEK."
-                    );
-                }
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO dek_fingerprint (id, tag) VALUES (0, ?1)",
-                    params![fp],
-                )?;
-                Ok(())
-            }
-        }
-    }
-
-    /// True iff the DB holds any at-rest-encrypted rows we could trial-decrypt.
-    fn has_at_rest_rows(&self) -> Result<bool> {
-        let n: i64 = self.conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM ratchet_sessions) + (SELECT COUNT(*) FROM messages)",
-            [],
-            |r| r.get(0),
+        self.validate_existing_dek(source)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO dek_fingerprint (id, tag) VALUES (0, ?1)",
+            params![dek_fingerprint_tag(&self.dek)],
         )?;
-        Ok(n > 0)
-    }
-
-    /// True iff at least one existing at-rest blob decrypts under the current DEK.
-    fn trial_decrypt_ok(&self) -> bool {
-        for sql in [
-            "SELECT state_blob FROM ratchet_sessions LIMIT 1",
-            "SELECT ciphertext FROM messages LIMIT 1",
-        ] {
-            if let Ok(blob) = self.conn.query_row(sql, [], |r| r.get::<_, Vec<u8>>(0)) {
-                if self.decrypt_at_rest(&blob).is_ok() {
-                    return true;
-                }
-            }
-        }
-        false
+        Ok(())
     }
 
     /// Encrypt a blob for at-rest storage. Used for both ratchet session
@@ -1026,18 +967,22 @@ impl MessageStore {
     ///
     /// Removes the `contacts` row plus every `messages` row where this
     /// peer is the sender or recipient, so a deleted contact leaves no
-    /// residual messages behind (and none resurface if it is re-added).
+    /// history rows behind. This does not recall messages already queued for
+    /// delivery locally or stored by a remote keeper; the UI explains that
+    /// before confirmation. Queue and cryptographic state are separate.
     /// `peer_id` is the same `PeerId::to_bytes()` encoding used by
     /// [`Self::add_contact`] and the `messages.sender`/`recipient`
     /// columns. The persisted ratchet session and prekey cache are left
     /// intact (see the `DeleteContact` handler for the rationale).
     pub fn delete_contact(&self, peer_id: &[u8]) -> Result<()> {
-        self.conn
+        let tx = self.conn.unchecked_transaction()?;
+        tx
             .execute("DELETE FROM contacts WHERE peer_id = ?1", params![peer_id])?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM messages WHERE sender = ?1 OR recipient = ?1",
             params![peer_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1257,6 +1202,7 @@ impl MessageStore {
     /// initiator fetches but never sends — pool size compensates.
     pub fn pop_unused_otpk(&self) -> Result<Option<(i64, [u8; 32], [u8; 64])>> {
         let now = chrono_time();
+        self.cleanup_expired_otpks(now)?;
         // Single round-trip: pick the oldest never-served row, return
         // its public+signature, mark it served. UPDATE ... RETURNING is
         // a sqlite 3.35+ feature; bundled rusqlite ships current sqlite.
@@ -1268,10 +1214,10 @@ impl MessageStore {
                      WHERE served_at IS NULL
                      ORDER BY id ASC
                      LIMIT 1
-              )
+              ) AND (SELECT COUNT(*) FROM my_otpks WHERE served_at IS NOT NULL AND consumed_at IS NULL) < ?2
               RETURNING id, x25519_pub, signature",
         )?;
-        let row = stmt.query_row(params![now], |row| {
+        let row = stmt.query_row(params![now, otpk_limits::MAX_SERVED_OTPKS], |row| {
             let id: i64 = row.get(0)?;
             let pub_vec: Vec<u8> = row.get(1)?;
             let sig_vec: Vec<u8> = row.get(2)?;
@@ -2406,14 +2352,23 @@ impl MessageStore {
         &self,
         group_id: &crate::protocol::GroupId,
     ) -> Result<Vec<crate::protocol::GroupStoredMessage>> {
+        self.group_messages_before(group_id, 500, None)
+    }
+
+    /// Stable (timestamp,id) cursor; the old latest-500 API remains compatible.
+    pub fn group_messages_before(
+        &self, group_id: &crate::protocol::GroupId, limit: usize, before: Option<(i64,i64)>,
+    ) -> Result<Vec<crate::protocol::GroupStoredMessage>> {
+        let (before_time,before_id) = before.unwrap_or((i64::MAX,i64::MAX));
         let mut stmt = self.conn.prepare(
             "SELECT id, group_id, sender, ciphertext, timestamp, ttl
              FROM group_messages
              WHERE group_id = ?1 AND timestamp + ttl > ?2
-             ORDER BY timestamp DESC, id DESC LIMIT 500",
+               AND (timestamp < ?3 OR (timestamp = ?3 AND id < ?4))
+             ORDER BY timestamp DESC, id DESC LIMIT ?5",
         )?;
         let mut rows: Vec<_> = stmt
-            .query_map(params![&group_id[..], chrono_time()], |r| {
+            .query_map(params![&group_id[..], chrono_time(), before_time, before_id, limit.clamp(1,500) as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -2723,6 +2678,16 @@ mod tests {
             store.group_messages_get(&group).unwrap().last().unwrap().id,
             502
         );
+        let mut ids = Vec::new();
+        let mut before = None;
+        loop {
+            let page = store.group_messages_before(&group, 60, before).unwrap();
+            if page.is_empty() { break; }
+            before = page.first().map(|m| (m.timestamp,m.id));
+            ids.extend(page.into_iter().map(|m| m.id));
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=502).collect::<Vec<_>>());
         store.cleanup_expired().unwrap();
         let expired: i64 = store
             .conn
@@ -3346,6 +3311,18 @@ mod tests {
             outbox_peer_tag(&[7u8; 32], &peer),
             outbox_peer_tag(&test_dek(), &peer),
         );
+    }
+
+    #[test]
+    fn delete_contact_rolls_back_contact_when_history_delete_fails() {
+        let dir = tempdir().unwrap();
+        let store = MessageStore::open(dir.path(), test_dek()).unwrap();
+        store.add_contact(b"alice", b"public", Some("Alice")).unwrap();
+        store.store_message(b"alice", b"self", b"keep history", 3600).unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_history_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+        assert!(store.delete_contact(b"alice").is_err());
+        assert_eq!(store.get_contacts().unwrap().len(), 1);
+        assert_eq!(store.get_recent_messages(10).unwrap().len(), 1);
     }
 
     #[test]

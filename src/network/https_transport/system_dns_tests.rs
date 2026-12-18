@@ -226,6 +226,231 @@ async fn system_dns_failures_do_not_dial_and_tcp_failures_keep_their_type() {
 }
 
 #[tokio::test]
+async fn substituted_address_is_tried_once_and_reported_as_dns_not_as_server_down() {
+    let server: Multiaddr = "/dns4/relay.example/tcp/443".parse().unwrap();
+    let answer = |ip: &str| {
+        let ip: IpAddr = ip.parse().unwrap();
+        lookup(move |_, _, _| Ok(vec![ip]))
+    };
+    let failing = || Probe {
+        fail: true,
+        ..Probe::default()
+    };
+    // 198.18.9.67 is the answer recorded in TEST.md.
+    for ip in ["198.18.9.67", "127.0.0.1", "10.1.2.3", "100.64.0.1", "0.0.0.0"] {
+        let probe = failing();
+        let error = fixture(probe.clone(), answer(ip))
+            .dial(server.clone())
+            .unwrap()
+            .await
+            .unwrap_err();
+        assert_eq!(classify_transport_error(&error), Kind::DnsFailed, "{ip}");
+        assert_eq!(probe.dials.lock().unwrap().len(), 1, "{ip}");
+    }
+    // An ordinary public address that does not answer is a server problem.
+    let error = fixture(failing(), answer("46.21.250.147"))
+        .dial(server.clone())
+        .unwrap()
+        .await
+        .unwrap_err();
+    assert_eq!(classify_transport_error(&error), Kind::TcpFailed);
+    // A "fake IP" proxy answers the same way and works; it must keep working.
+    let dialed = fixture(Probe::default(), answer("198.18.9.67"))
+        .dial(server)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(dialed, "/ip4/198.18.9.67/tcp/443".parse().unwrap());
+}
+
+/// Publish a list as discovery does after verifying it. Hosts are unique per
+/// test because the table is shared by the process.
+fn publish(host: &str, addresses: &[&str], expires_in: i64) {
+    use crate::network::bootstrap::{fallback, unix_now};
+    let manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "issued_at":unix_now()-60, "expires_at":unix_now()+expires_in,
+        "bootstraps":[], "https_endpoints":[{"peer_id":"unused","host":host,"port":443,
+            "fallback_ipv4":addresses}]}))
+    .unwrap();
+    fallback::publish(&manifest);
+}
+
+fn dialed(probe: &Probe) -> Vec<String> {
+    probe.dials.lock().unwrap().iter().map(ToString::to_string).collect()
+}
+
+#[tokio::test]
+async fn signed_address_is_tried_after_the_resolver_fails_and_never_before_it() {
+    const SIGNED: &str = "/ip4/46.21.250.147/tcp/443";
+    publish("signed.example", &["46.21.250.147"], 600);
+    let server: Multiaddr = "/dns4/signed.example/tcp/443".parse().unwrap();
+    let missing = || lookup(|_, _, _| Err(io::Error::from(io::ErrorKind::NotFound)));
+    let answer = |ip: &str| {
+        let ip: IpAddr = ip.parse().unwrap();
+        lookup(move |_, _, _| Ok(vec![ip]))
+    };
+    let failing = || Probe { fail: true, ..Probe::default() };
+
+    let probe = Probe::default();
+    fixture(probe.clone(), missing()).dial(server.clone()).unwrap().await.unwrap();
+    assert_eq!(dialed(&probe), [SIGNED]);
+
+    // A substituted answer still gets its one attempt first.
+    let probe = failing();
+    let error = fixture(probe.clone(), answer("198.18.9.67"))
+        .dial(server.clone()).unwrap().await.unwrap_err();
+    assert_eq!(dialed(&probe), ["/ip4/198.18.9.67/tcp/443", SIGNED]);
+    assert_eq!(classify_transport_error(&error), Kind::DnsFailed);
+
+    // So does a public one; its failure is still reported as a server problem.
+    let probe = failing();
+    let error = fixture(probe.clone(), answer("8.8.8.8"))
+        .dial(server.clone()).unwrap().await.unwrap_err();
+    assert_eq!(dialed(&probe), ["/ip4/8.8.8.8/tcp/443", SIGNED]);
+    assert_eq!(classify_transport_error(&error), Kind::TcpFailed);
+
+    // A correct answer is not dialed twice when the server is down.
+    let probe = failing();
+    fixture(probe.clone(), answer("46.21.250.147"))
+        .dial(server.clone()).unwrap().await.unwrap_err();
+    assert_eq!(dialed(&probe), [SIGNED]);
+
+    // Another name or port has no signed address.
+    for other in ["/dns4/other.example/tcp/443", "/dns4/signed.example/tcp/444"] {
+        let probe = Probe::default();
+        let error = fixture(probe.clone(), missing())
+            .dial(other.parse().unwrap()).unwrap().await.unwrap_err();
+        assert_eq!(classify_transport_error(&error), Kind::DnsFailed);
+        assert!(dialed(&probe).is_empty(), "{other}");
+    }
+}
+
+#[tokio::test]
+async fn answer_that_accepts_tcp_but_does_not_serve_yields_to_the_signed_address_for_a_while() {
+    const SIGNED: &str = "/ip4/46.21.250.147/tcp/443";
+    // A local proxy that answers for every name, and a provider's block page.
+    for (host, ip) in [("proxied.example", "198.18.9.67"), ("blocked.example", "8.8.8.8")] {
+        publish(host, &["46.21.250.147"], 600);
+        let server: Multiaddr = format!("/dns4/{host}/tcp/443").parse().unwrap();
+        let answer: IpAddr = ip.parse().unwrap();
+        let probe = Probe::default();
+        let mut transport = fixture(probe.clone(), lookup(move |_, _, _| Ok(vec![answer])));
+        for _ in 0..3 {
+            transport.dial(server.clone()).unwrap().await.unwrap();
+        }
+        let dns = format!("/ip4/{ip}/tcp/443");
+        assert_eq!(dialed(&probe), [dns.as_str(), SIGNED, SIGNED]);
+        // The signed address may be the stale one, so DNS gets another chance.
+        crate::network::bootstrap::fallback::age_doubt(host, 443);
+        transport.dial(server).unwrap().await.unwrap();
+        assert_eq!(dialed(&probe).last(), Some(&dns));
+    }
+    // Without a signed address, or with a matching one, nothing changes.
+    publish("matching.example", &["46.21.250.147"], 600);
+    for (host, ip) in [("unsigned.example", "198.18.9.67"), ("matching.example", "46.21.250.147")] {
+        let answer: IpAddr = ip.parse().unwrap();
+        let probe = Probe::default();
+        let mut transport = fixture(probe.clone(), lookup(move |_, _, _| Ok(vec![answer])));
+        for _ in 0..3 {
+            let server = format!("/dns4/{host}/tcp/443").parse().unwrap();
+            transport.dial(server).unwrap().await.unwrap();
+        }
+        assert_eq!(dialed(&probe), vec![format!("/ip4/{ip}/tcp/443"); 3]);
+    }
+}
+
+#[tokio::test]
+async fn signed_address_ends_with_the_list_and_can_be_withdrawn() {
+    let missing = || lookup(|_, _, _| Err(io::Error::from(io::ErrorKind::NotFound)));
+    let attempt = |host: &'static str| async move {
+        let probe = Probe::default();
+        let server = format!("/dns4/{host}/tcp/443").parse().unwrap();
+        let _ = fixture(probe.clone(), missing()).dial(server).unwrap().await;
+        dialed(&probe).len()
+    };
+    publish("brief.example", &["46.21.250.147"], 2);
+    publish("withdrawn.example", &["46.21.250.147"], 600);
+    assert_eq!(attempt("brief.example").await, 1);
+    assert_eq!(attempt("withdrawn.example").await, 1);
+    publish("withdrawn.example", &[], 600);
+    assert_eq!(attempt("withdrawn.example").await, 0);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(attempt("brief.example").await, 0, "used after the list expired");
+}
+
+/// Never completes a connection, like a filter that drops packets.
+struct Blackhole(Arc<Mutex<Vec<Multiaddr>>>);
+impl Transport for Blackhole {
+    type Output = ();
+    type Error = io::Error;
+    type ListenerUpgrade = Ready<io::Result<()>>;
+    type Dial = futures::future::Pending<io::Result<()>>;
+    fn listen_on(&mut self, _: ListenerId, _: Multiaddr) -> Result<(), TransportError<io::Error>> {
+        Ok(())
+    }
+    fn remove_listener(&mut self, _: ListenerId) -> bool {
+        true
+    }
+    fn dial(&mut self, addr: Multiaddr) -> Result<Self::Dial, TransportError<io::Error>> {
+        self.0.lock().unwrap().push(addr);
+        Ok(futures::future::pending())
+    }
+    fn dial_as_listener(&mut self, addr: Multiaddr) -> Result<Self::Dial, TransportError<io::Error>> {
+        self.dial(addr)
+    }
+    fn address_translation(&self, _: &Multiaddr, _: &Multiaddr) -> Option<Multiaddr> {
+        None
+    }
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn many_dead_false_answers_leave_time_for_every_signed_address() {
+    publish("flooded.example", &["46.21.250.147", "46.21.250.148"], 600);
+    let resolver = lookup(|_, _, _| {
+        Ok((1..=8).map(|n| IpAddr::V4([198, 18, 0, n].into())).collect())
+    });
+    let dials = Arc::new(Mutex::new(Vec::new()));
+    let mut transport = SystemDns {
+        inner: Arc::new(Mutex::new(Blackhole(dials.clone()))),
+        lookup: resolver,
+    };
+    let started = std::time::Instant::now();
+    let error = transport
+        .dial("/dns4/flooded.example/tcp/443".parse().unwrap())
+        .unwrap()
+        .await
+        .unwrap_err();
+    assert_eq!(classify_transport_error(&error), Kind::DnsFailed);
+    assert!(started.elapsed() < Duration::from_secs(27), "{:?}", started.elapsed());
+    let dialed: Vec<_> = dials.lock().unwrap().iter().map(ToString::to_string).collect();
+    assert_eq!(dialed[dialed.len() - 2..],
+        ["/ip4/46.21.250.147/tcp/443", "/ip4/46.21.250.148/tcp/443"]);
+}
+
+#[test]
+fn special_use_addresses_exclude_every_public_neighbour() {
+    for ip in [
+        "198.18.0.0", "198.19.255.255", "172.16.0.1", "172.31.255.1", "192.168.1.1",
+        "169.254.1.1", "100.127.0.1", "224.0.0.1", "255.255.255.255", "::1", "::",
+        "fe80::1", "fd00::1", "2001:db8::1", "::ffff:198.18.9.67",
+    ] {
+        assert!(is_special_use(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in [
+        "198.17.255.255", "198.20.0.0", "172.15.0.1", "172.32.0.1", "192.167.1.1",
+        "100.63.0.1", "100.128.0.1", "46.21.250.147", "8.8.8.8", "2a00:1450::1",
+        "::ffff:8.8.8.8",
+    ] {
+        assert!(!is_special_use(ip.parse().unwrap()), "{ip}");
+    }
+    assert!(names_this_machine("LOCALHOST") && names_this_machine("a.localhost"));
+    assert!(!names_this_machine("localhost.example"));
+}
+
+#[tokio::test]
 async fn system_dns_requeries_each_dial_and_preserves_peer_and_answer_limit() {
     let calls = Arc::new(AtomicUsize::new(0));
     let resolver = lookup({

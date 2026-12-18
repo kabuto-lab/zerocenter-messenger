@@ -13,19 +13,19 @@
 
 | Слой / путь | Технологии | Роль |
 |---|---|---|
-| `src/core/node.rs` (3.9k LOC) | tokio, libp2p swarm | Event-loop: send/recv, сессии, TTL-sweep, group fan-out, mailbox |
+| `src/core/node.rs` | tokio, libp2p swarm | Event-loop: send/recv, сессии, TTL-sweep, group fan-out, mailbox |
 | `src/core/identity.rs` | ed25519-dalek, x25519-dalek | Identity (Ed25519) + подписанный X25519-prekey, ленивая миграция |
 | `src/crypto/ratchet.rs` | chacha20poly1305, hkdf, hmac, sha2 | Double Ratchet (Signal spec) |
 | `src/crypto/x3dh.rs` | x25519, **ml-kem (PQ)** | X3DH-lite (2-DH / 3-DH OTPK) + гибридный PQXDH |
 | `src/crypto/megolm.rs` | hmac, chacha20poly1305 | Групповые sender-chains (Megolm-style) |
 | `src/crypto/sealed.rs` | ECIES (x25519+HKDF+AEAD) | Sealed sender |
-| `src/crypto/keyring.rs` | `keyring` крейт | DEK в OS-хранилище (**нет Android — блокер B1**) |
+| `src/crypto/keyring.rs` | `keyring` крейт | DEK в OS-хранилище; Android — Keystore wrapper, Linux — защищённый файл |
 | `src/network/behaviour.rs` | libp2p Kad/Gossipsub/mDNS/identify/**relay/dcutr** | NetworkBehaviour; relay-клиент/сервер/DCUtR уже вписаны |
 | `src/network/scramble.rs` (1.1k) | chacha20, curve25519-elligator2 | Обфускация транспорта (NTOR + padding + jitter) |
 | `src/network/mailbox.rs` | kad records | DHT store-and-forward (оффлайн-доставка) |
 | `src/network/bootstrap.rs` | hickory-resolver, reqwest | Динамический bootstrap (CLI→PEX→HTTPS-manifest→DNSADDR→hardcoded) |
 | `src/protocol/{message,group}.rs` | serde, cbor | Wire-форматы: ProtocolMessage / EncryptedPayload / GroupControl |
-| `src/storage/store.rs` (2.1k) | rusqlite (bundled) | SQLite + AEAD-at-rest под DEK |
+| `src/storage/store.rs` | rusqlite (bundled) | SQLite + AEAD-at-rest под DEK |
 | `src/gui/app.rs` + `dist/index.html` | Tauri 2.x + webview JS | GUI; команды через `mpsc<NodeCommand>` + oneshot |
 | `src/entry.rs`, `src/bin/*` | clap | Точки входа (CLI / GUI-twin / me55-tools) |
 
@@ -82,14 +82,14 @@
 ```powershell
 cargo build --release                      # headless CLI → target\release\ME55.exe
 cargo build --release --features gui       # + Tauri webview (ME55AGUI.exe)
-cargo test --lib                           # ожидается 119/119
+cargo test --lib --features browser-tls,webbridge --locked # 484/484, 15.12.2026
 $env:RUST_LOG="info"; .\target\release\ME55.exe --profile alice
 ```
 Два инстанса на одной машине: `test.bat` (или `--profile alice` / `--profile bob`, опц. `--no-mdns` для проверки bootstrap-пути).
 Данные профиля: `%LOCALAPPDATA%\ME55\<profile>\` (`identity.json`, `messages.db`).
 Git на этом репо: `-c safe.directory=E:/__Qwen1/ME55`; для коммитов также `-c user.name="kabuto-lab" -c user.email="hdart.ru@gmail.com"`.
 
-> **⚠️ Статус тулчейна на этой машине (`desktop-j16003p\a`, 2026-06-08):** `git`, `cargo`/`rustup`, Android SDK/NDK, JDK — **не установлены** (идёт провижининг: Android Studio + rustup ставит пользователь). До завершения собрать/закоммитить здесь **нельзя**; `.git` существует, но `git.exe` отсутствует. Бинарники `ME55.exe` в дереве собраны в другом окружении и скопированы. Команды §5 предполагают тулчейн — выполнятся только после M0 (`plans/APK_PLAN.md`).
+> **Статус тулчейна, 15.12.2026:** Rust/Cargo 1.96.0 и MSVC 18 установлены. Перед browser-tls подготовить окружение через `vendor/libp2p-websocket/build/env.ps1`; нужны существующие NASM/libclang (их пути передаются параметрами). В этой доработке тесты используют `CARGO_TARGET_DIR=C:/Temp/me55-remediation-target`, debug info выключен. Сломанная junction `target/debug` на отсутствующий F-кэш переименована в `target/debug.unavailable-F-20261215`, без удаления цели. По 484 lib-теста прошли с browser-tls,webbridge и https-transport,webbridge. Это не готовый EXE/APK: выпуск и физические Android-проверки ещё требуются. Полный текущий статус — раздел 10 `ANALYSIS_REPORT.md`. Запись от 08.06 о неустановленном тулчейне историческая и не описывает эту машину сейчас.
 
 ---
 
@@ -112,9 +112,9 @@ Git на этом репо: `-c safe.directory=E:/__Qwen1/ME55`; для комм
 
 | Когда | Что |
 |---|---|
-| После правок ядра | `cargo test --lib` (119/119), затем `cargo ndk` / `cargo tauri android build` |
+| После правок ядра | `cargo test --lib --features browser-tls,webbridge --locked`, затем `cargo ndk` / `cargo tauri android build` |
 | Поднятие relay | VPS: `ME55 --relay-server --daemon`; захватить PeerId; прописать в дефолтные bootstrap клиента |
-| Публичный manifest | заполнить `MAINTAINER_PUBKEY` (сейчас нулевой placeholder), подписать через `me55-tools` |
+| Публичный manifest | сохранить действующий `MAINTAINER_PUBKEY`; новый список подписать настоящим ключом владельца через `me55-tools`, проверить перед публикацией |
 
 Правило для ИИ по SSH (VPS): **строго одна shell-команда за сообщение**, следующая — после результата.
 

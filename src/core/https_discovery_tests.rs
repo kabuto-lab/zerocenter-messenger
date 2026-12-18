@@ -604,3 +604,118 @@ async fn f06_late_discovery_and_dcutr_style_dials_hit_the_real_strict_transport_
         eprintln!("F06 {mode}: actual {:?}, zero TCP accepts, mDNS/DCUtR disabled", expected);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn revoked_peer_is_dialed_from_no_source_in_strict_mode() {
+    let tls = LabTls::new();
+    let wss = WireProbe::start(None).await;
+    let raw = WireProbe::start(None).await;
+    let revoked = PeerId::random();
+    crate::network::bootstrap::revocation::lab::revoke(revoked);
+    let address = Multiaddr::empty()
+        .with(Protocol::Dns4("localhost".into()))
+        .with(Protocol::Tcp(wss.port))
+        .with(Protocol::Wss(DEFAULT_WSS_PATH.into()))
+        .with(Protocol::P2p(revoked));
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let body = serde_json::to_vec(&live_manifest(revoked, wss.port, raw.port)).unwrap();
+    let server = TlsFixture::start(
+        vec![http(&body), http(&key.sign(&body).to_bytes())],
+        key.verifying_key().to_bytes(),
+        None,
+    )
+    .await;
+    // Signed list, compiled-in list, saved settings and peer cache all name it.
+    let mut source = server.source.clone();
+    source.built_in = crate::network::bootstrap::default_https_endpoints();
+    source.built_in.truncate(1);
+    source.built_in[0].peer_id = revoked.to_string();
+    source.built_in[0].host = "localhost".into();
+    source.built_in[0].port = wss.port;
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        data_dir: dir.path().into(),
+        bootstrap_nodes: vec![address.to_string()],
+        relay_addrs: vec![address.to_string()],
+        mailbox_keepers: vec![address.to_string()],
+        disable_mdns: true,
+        transport_policy: TransportPolicy::HttpsOnly,
+        https_lab_ports: true,
+        https_lab_trust_ders: vec![tls.ca.clone()],
+        ..Config::default()
+    };
+    let lock = ProfileLock::acquire(&config.data_dir).unwrap();
+    let node = P2PNode::new(config, Identity::generate(), [63; 32], DekSource::Ephemeral, lock)
+        .await
+        .unwrap();
+    node.message_store
+        .as_ref()
+        .unwrap()
+        .peer_cache_upsert(
+            &revoked.to_bytes(),
+            &address.to_string(),
+            "pex",
+            "outbound",
+            crate::network::bootstrap::unix_now(),
+        )
+        .unwrap();
+    let client = PendingNode { node, dir }.start(ManifestSource::Lab(source)).await;
+    // An owner-typed address is refused as well, and says why.
+    client.tx.send(NodeCommand::Connect(address)).await.unwrap();
+    sleep(Duration::from_secs(6)).await;
+    let status = client.status().await;
+    assert_eq!(
+        status.transport_error,
+        Some(crate::network::TransportFailureKind::PolicyDenied)
+    );
+    // Nothing usable is left, and the status says so instead of naming a list.
+    assert_eq!(status.server_list, super::ServerListSource::None);
+    assert!(client.peers().await.is_empty());
+    assert!(wss.bytes().is_empty(), "dialed a revoked peer over WSS");
+    assert!(raw.bytes().is_empty(), "dialed a revoked peer over raw TCP");
+}
+
+#[tokio::test]
+async fn stale_work_for_a_revoked_keeper_does_not_starve_the_live_one() {
+    use crate::protocol::mailbox::{
+        record_key, IndexEntry, ListPage, MailboxRequest, MailboxResponse, RequestBody, ResponseBody,
+    };
+    use libp2p::identity::Keypair;
+    let tls = LabTls::new();
+    let pending = PendingNode::new(&tls, false, false).await;
+    let store = pending.node.message_store.as_ref().unwrap();
+    let now = crate::network::bootstrap::unix_now();
+    let own = pending.node.identity.keypair();
+    let own_id = own.public().to_peer_id().to_bytes();
+    let (revoked, live) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+    crate::network::bootstrap::revocation::lab::revoke(revoked.public().to_peer_id());
+    let sender = Keypair::generate_ed25519().public().to_peer_id().to_bytes();
+    for (keeper, count) in [(&revoked, 20u8), (&live, 1)] {
+        let entries: Vec<_> = (1..=count)
+            .map(|i| IndexEntry {
+                sequence: i.into(),
+                sender: sender.clone(),
+                drop_id: [i; 32],
+                record_key: record_key(&sender, &own_id, &[i; 32]),
+                expires_at: now + 600,
+                wire_len: 64,
+            })
+            .collect();
+        let request = MailboxRequest::new(
+            keeper.public().to_peer_id().to_bytes(),
+            RequestBody::List { recipient: own_id.clone(), after: 0, upper: None, limit: 128 },
+            own,
+            now,
+        )
+        .unwrap();
+        let page = ListPage { db_epoch: [1; 32], after: 0, upper: count.into(), entries };
+        let response =
+            MailboxResponse::new(&request, ResponseBody::Page { page }, keeper, now).unwrap();
+        store.mailbox_commit_page(&request, &response, now).unwrap();
+    }
+    assert_eq!(store.mailbox_due_fetches(&own_id, now, 128).unwrap().len(), 21);
+    pending.node.retire_revoked_keeper_tasks();
+    let left = store.mailbox_due_fetches(&own_id, now, 128).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].key.keeper, live.public().to_peer_id().to_bytes());
+}

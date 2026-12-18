@@ -6,6 +6,10 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+#[path = "profile_windows.rs"]
+mod windows;
+
 /// An OS lock held from before identity/DEK access until the node is dropped.
 /// Never unlink the lock file: another process may already have it open.
 /// Closing the handle (including process termination) releases ownership.
@@ -207,27 +211,9 @@ pub(super) fn protect_identity_file(path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let user =
-            std::env::var("USERNAME").context("USERNAME not set; cannot apply identity DACL")?;
-        let principal = match std::env::var("USERDOMAIN") {
-            Ok(domain) if !domain.is_empty() => format!("{domain}\\{user}"),
-            _ => user,
-        };
-        // Protect the EMPTY file before writing any secret bytes. The DACL
-        // follows this file when it replaces identity.json in the same folder.
-        let out = std::process::Command::new("icacls")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("{principal}:F"))
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output()
-            .context("apply owner-only identity DACL")?;
-        anyhow::ensure!(
-            out.status.success(),
-            "owner-only identity DACL failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        // Replace the entire DACL, including explicit grants restored from a
+        // backup. Disabling inheritance alone leaves those grants in place.
+        windows::protect(path).context("apply owner-only identity DACL")?;
     }
     Ok(())
 }

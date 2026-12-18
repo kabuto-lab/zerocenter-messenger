@@ -1,0 +1,41 @@
+:root {
+  --enamel: #eef3f4;
+  --sheet: #fbfdfd;
+  --ink: #17313b;
+  --soft: #4a626b;
+  --rim: #1f5a96;
+  --line: #c9d6da;
+  --s1: .5rem; --s2: 1rem; --s3: 2rem; --s4: 4rem;
+  --display: "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --text: Verdana, "DejaVu Sans", Geneva, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--enamel); color: var(--ink);
+  font: 1rem/1.6 var(--text); border-top: .6rem solid var(--rim);
+}
+main, footer { max-width: 46rem; margin: 0 auto; padding: 0 var(--s2); }
+main { padding-top: var(--s3); }
+h1 { font: 700 clamp(2.2rem, 8vw, 3.8rem)/1.05 var(--display); margin: 0 0 var(--s2); }
+h2 { font: 700 1.6rem/1.2 var(--display); margin: var(--s4) 0 var(--s2); }
+p { margin: 0 0 var(--s2); max-width: 38rem; }
+a { color: var(--rim); text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: .15em; }
+a:focus-visible { outline: 3px solid var(--rim); outline-offset: 3px; }
+nav { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); margin-top: var(--s3); }
+.sheet { overflow-x: auto; background: var(--sheet); border: 1px solid var(--line); }
+table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+caption { text-align: left; padding: var(--s2); color: var(--soft); }
+th, td { padding: .6rem var(--s2); text-align: right; border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+th:first-child { text-align: left; white-space: normal; }
+tbody th { font-weight: 400; }
+/* The measuring jug: marks stand at their true share of one litre. */
+.jug { position: relative; height: 20rem; width: min(100%, 22rem); margin: 0; padding: 0;
+  list-style: none; background: var(--sheet); border: .3rem solid var(--rim);
+  border-top: 0; border-radius: 0 0 1.6rem 1.6rem; }
+.jug li { position: absolute; left: 0; bottom: var(--at); padding-left: 4rem; line-height: 1;
+  transform: translateY(50%); font-size: .9rem; }
+.jug li::before { content: ""; position: absolute; left: 0; top: 50%; width: 3.2rem;
+  border-top: 2px solid var(--rim); }
+footer { margin-top: var(--s4); padding-bottom: var(--s3); color: var(--soft); font-size: .85rem; }

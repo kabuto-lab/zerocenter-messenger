@@ -100,15 +100,40 @@ function renderInbox(){
     :`<header class="inbox-heading"><h1>${sections[state.section]}</h1>${state.section==='profile'?'':button('plus',state.section==='groups'?'create-group':'add-contact',state.section==='groups'?'Создать группу':'Добавить контакт')}</header>${state.section==='profile'?'<div class="profile-aside"><h2>Ваше пространство.</h2><p>Контактный код и настройки этого устройства.</p><button class="primary wide" data-action="profile-open">Открыть профиль</button></div>':`<label class="search-wrap">${icon('search')}<input id="list-search" type="search" placeholder="Найти разговор" aria-label="Поиск в списке" value="${esc(state.query)}"></label><div class="chat-list" id="chat-list"></div>`}<div class="inbox-foot">${connectionButton()}</div>`;
   renderRows();
 }
+const resendRequiredCodes=new Set(['protocol_upgrade_requires_resend','session_replaced_requires_resend','expired_prekey','unknown_prekey_generation','pq_policy_requires_resend']);
+function messageDelivery(message,group=false){
+  const saved=`<span class="status-label" title="Сохранено на вашем устройстве. Получение и прочтение здесь не подтверждаются.">${icon('clock')}Сохранено на устройстве</span>`;
+  if(group||!message.delivery)return saved;
+  const delivery=message.delivery;
+  const labels={queued:'В очереди',awaiting_keys:'Ожидает ключей',sending:'Ожидает подтверждения',waiting_dependency:'Ожидает данных сеанса',acknowledged:'Получено устройством',failed:'Получение не подтверждено',expired:'Срок отправки истёк'};
+  const label=labels[delivery.state];if(!label)return saved;
+  const needsResend=delivery.state==='failed'&&resendRequiredCodes.has(delivery.error_code);
+  const retry=delivery.state==='failed'&&delivery.expires_at>Date.now()/1000;
+  return`<span class="status-label" title="${esc(delivery.state==='acknowledged'?'Устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.':'Состояние локальной очереди. Отсутствие подтверждения не доказывает, что сообщение не получено.')}">${icon(delivery.state==='acknowledged'?'check':'clock')}${esc(needsResend?'Нужна новая отправка':label)}</span>${retry?`<button class="secondary" data-action="${needsResend?'prepare-resend':'retry-message'}" data-history-id="${esc(message.id)}">${needsResend?'Вернуть текст в поле ввода':'Повторить отправку'}</button>`:''}`;
+}
+async function retryMessage(historyId,prepareResend=false){
+  const chat=currentChat(),id=Number(historyId);if(!chat||chat.group||!Number.isSafeInteger(id)||id<=0)return;
+  const message=state.histories.get(chat.key)?.rows.find(m=>m.id===id&&m.is_own);
+  if(!message||message.delivery?.state!=='failed')return;
+  if(prepareResend){
+    saveDraft();
+    if(state.drafts.get(chat.key)?.trim()){toast('Сначала отправьте или сохраните текущий черновик.');return;}
+    state.drafts.set(chat.key,message.content);renderConversation();$('#message-input')?.focus();return;
+  }
+  const operation=`retry:${id}`;if(state.pending.has(operation))return;
+  state.pending.add(operation);
+  try{await invoke('retry_message',{historyId:id});await loadThread(chat.key);}
+  finally{state.pending.delete(operation);}
+}
 function renderMessages(scroll=false){
   const container=$('#message-wrap'),chat=currentChat();if(!container||!chat)return;
   const page=state.histories.get(chat.key),scroller=$('.conversation-scroll');
   const nearBottom=scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<100,oldTop=scroller.scrollTop,oldHeight=scroller.scrollHeight;
   const messages=(page?.rows||[]).filter(m=>!state.searchConversation||m.content.toLocaleLowerCase().includes(state.searchConversation.toLocaleLowerCase()));
   let day='';
-  container.innerHTML=`<div class="privacy-note">${icon('lock')}Переписка защищена сквозным шифрованием</div>${page?.hasOlder&&!chat.group?'<button class="load-older" data-action="older">Более ранние сообщения</button>':''}${state.historyError?`<div class="empty-list" role="alert"><p>${esc(state.historyError)}</p><button class="secondary" data-action="reload-history">Повторить загрузку</button></div>`:!page?'<div class="empty-list" role="status">Загружаем переписку…</div>':messages.length?messages.map(m=>{
+  container.innerHTML=`<div class="privacy-note">${icon('lock')}Переписка защищена сквозным шифрованием</div>${page?.hasOlder?'<button class="load-older" data-action="older">Более ранние сообщения</button>':''}${state.historyError?`<div class="empty-list" role="alert"><p>${esc(state.historyError)}</p><button class="secondary" data-action="reload-history">Повторить загрузку</button></div>`:!page?'<div class="empty-list" role="status">Загружаем переписку…</div>':messages.length?messages.map(m=>{
     const date=new Date(m.timestamp*1000).toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric'}),heading=date!==day?`<p class="day-label">${esc(date)}</p>`:'';day=date;
-    return`${heading}<article class="message ${m.is_own?'mine':''}" data-message-id="${esc(m.id)}"><div class="message-author">${esc(m.is_own?'Вы':chat.group?personName(m.sender):chat.name)}</div><div class="bubble">${esc(m.content)}</div><div class="message-meta"><time>${esc(timeText(m.timestamp))}</time>${m.is_own?`<span class="status-label" title="Сохранено на вашем устройстве. Получение и прочтение здесь не подтверждаются.">${icon('clock')}Сохранено на устройстве</span>`:''}</div></article>`;
+    return`${heading}<article class="message ${m.is_own?'mine':''}" data-message-id="${esc(m.id)}"><div class="message-author">${esc(m.is_own?'Вы':chat.group?personName(m.sender):chat.name)}</div><div class="bubble">${esc(m.content)}</div><div class="message-meta"><time>${esc(timeText(m.timestamp))}</time>${m.is_own?messageDelivery(m,chat.group):''}</div></article>`;
   }).join(''):`<div class="empty-list">${state.searchConversation?'В переписке нет таких слов.':'Начните с простого «привет».'}</div>`}${state.pending.has(chat.key)?'<p class="privacy-note" role="status">Сохраняем сообщение на устройстве…</p>':''}`;
   if(scroll===true||nearBottom)scroller.scrollTop=scroller.scrollHeight;else scroller.scrollTop=scroll==='older'?oldTop+Math.max(0,scroller.scrollHeight-oldHeight):oldTop;
   $('#send-error')?.remove();const error=state.sendErrors.get(chat.key);
@@ -364,13 +389,13 @@ async function loadThread(key,older=false){
   const generation=state.viewGeneration,existing=state.histories.get(key),first=older?existing?.rows[0]:null;
   const sequence=(state.loadSequence.get(key)||0)+1;state.loadSequence.set(key,sequence);
   let rows;
-  try{rows=await invoke(chat.group?'get_group_messages':'get_message_page',chat.group?{groupId:chat.id}:{contact:chat.id,beforeTimestamp:first?.timestamp??null,beforeId:first?.id??null});}
+  try{rows=await invoke(chat.group?'get_group_message_page':'get_message_page',{...(chat.group?{groupId:chat.id}:{contact:chat.id}),beforeTimestamp:first?.timestamp??null,beforeId:first?.id??null});}
   catch(error){if(generation!==state.viewGeneration||state.selected!==key||sequence!==state.loadSequence.get(key))return;throw error;}
   if(generation!==state.viewGeneration||state.selected!==key||sequence!==state.loadSequence.get(key))return;
   const keepOlder=!older&&existing?.rows.length>60;
   const merged=older?[...rows,...(existing?.rows||[])]:keepOlder?[...existing.rows,...rows]:rows;
   const live=[...new Map(merged.map(m=>[m.id,m])).values()].filter(m=>m.expires_at==null||m.expires_at>Date.now()/1000);
-  state.histories.set(key,{rows:live,hasOlder:!chat.group&&(keepOlder?existing.hasOlder:rows.length===60)});
+  state.histories.set(key,{rows:live,hasOlder:keepOlder?existing.hasOlder:rows.length===60});
   state.historyError='';renderMessages(older?'older':!existing);
 }
 function nodeStillStarting(error){
@@ -598,7 +623,8 @@ async function submitForm(form,submitter){
   }catch(e){if(error?.isConnected)error.textContent=String(e.message||e);else toast(String(e.message||e));}
   finally{delete form.dataset.pending;if(submit?.isConnected)submit.disabled=false;}
 }
-async function action(name){
+async function action(name,element=null){
+  if(name==='retry-message'||name==='prepare-resend'){await retryMessage(element?.dataset.historyId,name==='prepare-resend');return;}
   if(name==='transport-settings'){await openTransportSettings();return;}
   if(name==='retry-transport'){await retryTransport();return;}
   if(name==='back'){saveDraft();state.viewGeneration++;state.detail=false;app.classList.remove('detail');return;}
@@ -625,9 +651,9 @@ async function action(name){
   if(name==='apply-theme'){if(!state.pendingTheme){toast('Сначала выберите файл темы.');return;}applyCustomTheme(state.pendingTheme);closeSheet();toast('Оформление применено');$('[data-action="import-theme"]')?.focus();return;}
   if(name==='edit-profile'){showSheet('Имя на этом устройстве',`<form id="profile-form"><label class="field">Имя<input name="name" maxlength="60" autofocus placeholder="Как вас видеть здесь" value="${esc(profileIdentity().stored)}"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Сохранить</button></form>`);return;}
   if(name==='search-conversation'){showSheet('Поиск в переписке',`<form id="conversation-search-form"><label class="field">Текст сообщения<input name="query" autofocus value="${esc(state.searchConversation)}"></label><p class="explanation">Поиск среди загруженных сообщений. Очистите поле, чтобы показать всё.</p><button class="primary wide" type="submit">Найти</button></form>`);return;}
-  if(name==='delivery-info'){showSheet('Статусы сообщений',`<div class="state-example">${icon('clock')}<div><strong>Сохранено на устройстве</strong><p>Текст записан в вашу локальную историю. Для личных сообщений также сохранена очередь отправки; она повторяет попытки при восстановлении связи.</p></div></div><p class="explanation">Этот статус не подтверждает получение или прочтение собеседником. Участник группы может получить сообщение позже; надёжность групповой доставки ещё дорабатывается.</p>`);return;}
+  if(name==='delivery-info'){showSheet('Статусы сообщений',`<p>«В очереди» и «Ожидает подтверждения» описывают работу отправителя. «Получено устройством» означает, что устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.</p><p>Если подтверждения нет, сообщение всё равно могло быть получено. При ошибке можно повторить попытку; когда нужна новая отправка, верните исходный текст в поле ввода и отправьте его сами.</p><p class="explanation">Для групп и старых записей без данных очереди показывается только «Сохранено на устройстве».</p>`);return;}
   if(name==='connection'){showSheet('Подключение',`<div class="detail-row"><span>Состояние</span><strong>${esc(connectionText())}</strong></div>${transportDetails()}<div class="detail-row"><span>Активных соединений</span><strong>${state.status?.connected_peers??'—'}</strong></div><p class="explanation">Соединение с сетью не означает, что собеседник сейчас онлайн или получил сообщение.</p>${state.status?.platform==='android'?'<p class="explanation">Android может ограничивать работу в фоне. Откройте приложение, чтобы проверить связь и новые сообщения.</p>':''}<button class="secondary wide" data-action="refresh">Обновить состояние</button><button class="secondary wide" data-action="transport-settings">Способ соединения</button>`);return;}
-  if(name==='confirm-delete'){showSheet('Удалить контакт?',`<p>Контакт и локальная история этого разговора будут удалены с устройства.</p><div class="form-footer"><button class="secondary" data-action="close-sheet">Отмена</button><button class="primary destructive" data-action="delete-contact">Удалить</button></div>`);return;}
+  if(name==='confirm-delete'){showSheet('Удалить контакт?',`<p>Контакт и локальная история этого разговора будут удалены с устройства.</p><p>Удаление не отменяет отправку: сообщения, оставшиеся в очереди или у хранителя, ещё могут быть доставлены собеседнику.</p><div class="form-footer"><button class="secondary" data-action="close-sheet">Отмена</button><button class="primary destructive" data-action="delete-contact">Удалить</button></div>`);return;}
   if(name==='delete-contact'){const c=currentChat();await invoke('delete_contact',{peerId:c.id});state.histories.delete(c.key);state.drafts.delete(c.key);state.selected=null;state.detail=false;state.viewGeneration++;closeSheet();await sync();renderAll();return;}
   if(name==='leave-group'){const c=currentChat();await invoke('leave_group',{groupId:c.id});await sync();if(chatByKey(c.key))throw new Error('Выход не подтверждён. Проверьте состояние группы.');closeSheet();renderAll();}
 }
@@ -638,7 +664,7 @@ document.addEventListener('click',e=>{
   if(el.dataset.filter){state.filter=el.dataset.filter;renderInbox();return;}
   if(el.dataset.theme){setTheme(el.dataset.theme);return;}
   if(el.dataset.copy){void copyText(el.dataset.copy);return;}
-  if(el.dataset.action)void action(el.dataset.action).catch(error=>toast(String(error.message||error)));
+  if(el.dataset.action)void action(el.dataset.action,el).catch(error=>toast(String(error.message||error)));
 });
 document.addEventListener('submit',e=>{
   if(e.target.id==='composer'){e.preventDefault();void sendMessage();}

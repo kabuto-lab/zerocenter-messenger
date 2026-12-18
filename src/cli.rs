@@ -149,6 +149,13 @@ pub struct Cli {
     #[arg(long = "https-lab-ports")]
     pub https_lab_ports: bool,
 
+    /// Install an owner-signed server list into this profile and exit. Use it
+    /// when every download address is blocked. FILE is either one signed-list
+    /// file, or `manifest.json` with `manifest.json.sig` next to it. The owner's
+    /// signature and expiry are checked; a list older than the stored one is refused.
+    #[arg(long = "import-manifest", value_name = "FILE")]
+    pub import_manifest: Option<std::path::PathBuf>,
+
     /// Relay only: explicit loopback WS multiaddr behind the local HTTPS proxy.
     #[arg(long = "https-ingress-listen", value_name = "MULTIADDR")]
     pub https_ingress_listen: Option<String>,
@@ -382,5 +389,12 @@ mod transport_cli_tests {
         }
         assert!(Cli::try_parse_from(["ME55", "--transport", "https-preferred"]).is_err());
         assert!(Cli::try_parse_from(["ME55", "--transport", "typo"]).is_err());
+    }
+
+    #[test]
+    fn manifest_import_takes_one_file() {
+        let cli = Cli::try_parse_from(["ME55", "--import-manifest", "list.me55"]).unwrap();
+        assert_eq!(cli.import_manifest, Some("list.me55".into()));
+        assert!(Cli::try_parse_from(["ME55", "--import-manifest"]).is_err());
     }
 }

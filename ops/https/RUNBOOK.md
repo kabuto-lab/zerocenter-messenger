@@ -5,6 +5,9 @@ Keep its profile, service user, working directory, XDG_DATA_HOME, DEK and PeerId
 Never start another process against that profile. Production changes follow HC12
 review, then standby, then primary. Templates do not prove a live deployment.
 
+Step-by-step live commands: [ROLLOUT_C7.md](ROLLOUT_C7.md). A new, empty VPS is
+prepared by `provision-ingress.sh` (shows a plan unless `--apply` is given).
+
 ## Prepare and validate
 
 1. Run `bash ops/https/preflight.sh SERVICE PUBLIC_HOST CANDIDATE_PORT` on the target.
@@ -25,9 +28,11 @@ review, then standby, then primary. Templates do not prove a live deployment.
    production uses 443 and WebPKI.
 4. Include `nginx-http-limits.conf` once in the existing `http {}`. Other sites
    do not use these zones automatically. Replace `ME55_WS_PORT` with the checked
-   numeric port in `nginx-transport.conf`; include it in the correct TLS server.
-   Only this exact location disables basic/auth_request authentication. Preserve
-   root, unknown paths, discovery and other application locations.
+   numeric port in `nginx-transport.conf`; include it at server level of the
+   correct TLS server. nginx 1.17.6 or newer is required. The carrier has no
+   location of its own: only a complete WebSocket handshake on a listed path is
+   passed to the relay, without the site's authentication. Every other request
+   is handled by the site itself. Preserve its root, unknown paths and discovery.
 5. Header settings belong to http/server scope. A dedicated ingress vhost should
    use `client_header_buffer_size 4k;`, `large_client_header_buffers 4 4k;`,
    `client_header_timeout 10s;` and `keepalive_timeout 30s;`.
@@ -46,11 +51,39 @@ review, then standby, then primary. Templates do not prove a live deployment.
 ## Limits and trust boundary
 
 The edge uses socket `$binary_remote_addr`: 5 upgrade requests/second, burst 20,
-64 simultaneous requests per IP, controlled 429 refusal. The fixed loopback
-backend receives no cookies, Authorization, XFF or compression extensions.
-Headers never authorize a peer or select a destination. GET is required;
-absent/incorrect Upgrade returns 426, other methods 405, query strings 400.
+64 simultaneous connections per IP. The fixed loopback backend receives only the
+five handshake headers: no cookies, Authorization, XFF or extensions.
+Headers never authorize a peer or select a destination.
 The backend checks exact path and RFC6455 handshake independently.
+
+### What a prober sees
+
+Any request that is not a complete handshake on the exact path gets the site's own
+answer for an address it does not have: same code, headers and body. So does a
+complete handshake over the limit or while the relay is down. The refusals are
+visible to the operator in the nginx error log ("limiting requests", "connect()
+failed"), not in the response code.
+
+Not hidden, and not claimed:
+
+- A complete handshake on the right path answers 101. Paths are public: they are in
+  the signed manifest. Junk after it only closes the connection (a silent one after
+  30 s), but someone who speaks the libp2p negotiation will be answered in kind.
+- Server address, domain, timing and volume. Two servers with the same cover page
+  resemble each other, so edit `cover-site` for each domain.
+
+### Paths
+
+| Use | Address |
+|---|---|
+| Carrier, released clients, server 46 | `/me55/transport/v1` (must stay) |
+| Carrier, new ingress | `/live/updates`, or any `--path` of your own |
+| Manifest, released clients | `/me55/bootstrap/manifest.json` and `.sig` (must stay) |
+| Manifest, neutral alias | `/assets/site-data.json` and `.sig` |
+
+A relay must announce (`--https-external`) the path its clients use. A client drops
+a reservation announced under a path it was not given. One relay can currently
+announce one path only, so 46 stays on the old path and a new ingress gets the new one.
 
 Legacy dual servers also retain globally routable raw IP/TCP advertisements for
 older clients. HttpsOnly clients reject those routes before I/O. Backend,
@@ -68,7 +101,7 @@ backend is outside this configuration and needs a separately authenticated hop.
 | Layer | Required evidence |
 |---|---|
 | Certificate | valid chain/hostname/time; `openssl s_client -tls1_3 -alpn http/1.1 -connect HOST:443 -servername HOST -verify_hostname HOST -verify_return_error` succeeds |
-| HTTP | exact path non-upgrade 426, valid Upgrade 101; root/unknown auth and discovery unchanged |
+| HTTP | carrier path without a complete handshake equals a missing page; valid Upgrade 101; root/unknown auth and discovery unchanged |
 | Identity | WSS+Noise reaches the existing PeerId; wrong expected PeerId fails |
 | Relay | outbound client reservation; Identify/reservation exclude private WS backend |
 | Application | recipient DM history + commit ACK, beyond connection success |
@@ -77,6 +110,9 @@ backend is outside this configuration and needs a separately authenticated hop.
 
 Load and adversarial probes run only in local harnesses. Execute the ignored
 `tests/https_ingress.rs` test with `ME55_NGINX_EXE`; a skipped test is NOT PASS.
+`nginx_carrier_path_answers_probes_exactly_like_a_missing_page` is the probing test.
+`test-provision-docker.sh LINUX_BINARY [debian:12]` rehearses the new-VPS script in
+a disposable systemd container; `test-check-expiry.ps1` checks the expiry script.
 Its profiles and CA are temporary; never distribute the CA key. Archive sanitized
 logs, exit codes, public certificates and source hashes. Existing service limits
 (512 MiB memory, 4096 FDs, 128 tasks where configured) remain. Proxy connection
@@ -101,3 +137,33 @@ key ownership and certificate-manager timer. Run its renewal dry-run, validate
 nginx before the reload hook and recheck WSS/Noise after renewal. Renewing TLS
 does not extend manifest `expires_at`. Never generate replacement maintainer or
 application identity keys as part of transport deployment.
+
+## Чтобы сроки больше не истекали незаметно
+
+`check-expiry.ps1` читает опубликованный манифест и сертификат по HTTPS. Ключи ему не нужны.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ops\https\check-expiry.ps1
+```
+
+Код выхода: 0 — в порядке; 1 — меньше 21 дня; 2 — меньше 7 дней, срок вышел или проверить не удалось.
+`-Manifest адрес1,адрес2` — несколько входов; `-Tools путь\me55-tools.exe` — ещё и проверка подписи
+теми же правилами, что у клиента; `-Log файл` — дописать итог в файл.
+
+Пример для Планировщика Windows: каждый день в 10:00, окно с текстом только при проблеме. Задача сама не
+создаётся, выполни это один раз, подставив свою папку:
+
+```powershell
+$script = 'E:\__Qwen1\ME55\ops\https\check-expiry.ps1'
+$command = "& '$script' -Log `"`$env:LOCALAPPDATA\me55-expiry.log`"; if (`$LASTEXITCODE) { msg.exe * 'ME55: скоро истекает манифест или сертификат. Подробности в me55-expiry.log' }"
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded"
+$trigger = New-ScheduledTaskTrigger -Daily -At 10:00
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable
+Register-ScheduledTask -TaskName 'ME55 expiry check' -Action $action -Trigger $trigger -Settings $settings
+```
+
+Удалить: `Unregister-ScheduledTask -TaskName 'ME55 expiry check'`. В Windows Home нет `msg.exe`: там смотри журнал.
+
+Продление манифеста — часть В в ROLLOUT_C7.md, раз в два месяца. Сертификат продлевает certbot;
+предупреждение о нём значит, что автоматическое продление сломалось: `certbot renew --dry-run` на сервере.

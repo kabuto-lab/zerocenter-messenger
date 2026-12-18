@@ -49,6 +49,17 @@ pub async fn run() -> Result<()> {
     let profile_lock = ProfileLock::acquire(&profile_dir)?;
     let profile_dir = profile_lock.directory().to_path_buf();
 
+    // A one-shot command: no identity, key store or network is touched.
+    if let Some(path) = &cli.import_manifest {
+        let list = crate::network::bootstrap::import_manifest_file(&profile_dir, path)?;
+        println!(
+            "{} {} HTTPS server(s), {} direct server(s), valid until {} (unix time).",
+            if list.already_current { "Server list is already installed:" } else { "Server list installed:" },
+            list.https_endpoints, list.bootstraps, list.expires_at,
+        );
+        return Ok(());
+    }
+
     info!("Starting ME55 Messenger");
     info!("Profile: {}", cli.profile);
     info!("Data directory: {:?}", profile_dir);

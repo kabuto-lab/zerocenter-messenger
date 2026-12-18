@@ -276,3 +276,41 @@ application-commit ACK are P12/P13 work; physical 48h delivery remains P24.
 | H. Quantum | conditional Hybrid establishment only (§H) | ❌ PQ auth | no general PQ claim | ❌ PQ recovery | n/a |
 | I. Coercion | ❌ no defense | ❌ | ❌ | ❌ | ❌ |
 | J. Compromised group member | n/a (legitimate) | ✅ cross-member sig unforgeable | ⚠️ rotation-on-remove best-effort | ⚠️ event-driven, not per-msg | n/a |
+
+
+## Integration clarification — 2026-12-15
+
+These statements supersede earlier assumptions about default trust, client TLS,
+local migration ordering and GUI acknowledgements; they describe local source,
+not deployed infrastructure or independently audited resistance to detection.
+
+- The compiled revocation list rejects compromised PeerIds across address
+  sources and after Noise authentication, including an address without a PeerId.
+  A different identity at the same IP is not thereby trusted.
+- Product GUI enables browser-tls. WSS and manifest downloads share the TLS
+  connector, chain/hostname/validity checks, bounded downloads and no redirects.
+  TLS metadata, public origins, timing and traffic sizes remain observable.
+- Signed discovery is cached and refreshed on expiry; unusable lists fall back
+  only to permitted compiled origins. HttpsOnly does not relax into raw TCP.
+  There is still just one built-in origin/keeper and one published list URL.
+  Compiled discovery does not yet have the signed-list fallback IP protection.
+- A durable DEK is validated before DDL and migrations. An unfingerprinted
+  database with only an outbox, private OTPKs or group state is not treated as
+  empty. The explicit laboratory Ephemeral exception remains disposable.
+- Restored identity files get an exact protected current-user Windows DACL,
+  removing inherited and explicit grants. This does not encrypt identity.json,
+  undo prior disclosure, revoke already-open handles or defend against the
+  current account, administrators or an offline filesystem reader.
+- OTPK issuance has a durable cap of 4096 unconsumed served keys. Keys remain
+  available for the full send window plus envelope lifetime and clock margin;
+  the peer cooldown map also has a 4096-entry cap. Quota exhaustion returns a
+  signed bundle without an OTPK, preserving the existing hybrid-PQ policy.
+  This is a resource bound, not a general denial-of-service defence.
+- DM receiver acknowledgement means durable receiver commit, never reading.
+  Group GUI create/send/leave acknowledgements mean local durable commit;
+  neither enqueue success nor keeper storage receipt is recipient delivery.
+- Contact deletion atomically removes contact and local history. It does not
+  cancel existing outbox/keeper jobs; confirmation explains this explicitly.
+
+Physical Android lifecycle/background testing, a fresh owner signature and
+independent redundant infrastructure remain release acceptance requirements.

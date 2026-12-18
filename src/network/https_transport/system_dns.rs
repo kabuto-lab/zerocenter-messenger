@@ -6,7 +6,19 @@
 //! A running OS lookup cannot be forcibly cancelled. Its process-wide permit is
 //! retained by the blocking job, even after timeout, node stop or reconstruction.
 //! Thus abandoned lookups remain bounded and can never initiate a late TCP dial.
+//!
+//! A censor, captive portal or local proxy may answer with an address of its own.
+//! The answer alone proves nothing: "fake IP" VPN clients hand out 198.18.0.0/15
+//! for every name and then forward correctly, so such an address is still tried.
+//! Only if it fails is the failure reported as DNS instead of "server down". A
+//! wrong but ordinary public address cannot be told apart here; it is caught by
+//! certificate validation and reported as such. TLS checks are never relaxed.
+//!
+//! When the resolver gives no answer, or one that does not work, the addresses
+//! the owner signed for this host are tried as well. They take the place of the
+//! resolver's answer and nothing else.
 
+use crate::network::bootstrap::fallback::{self, is_special_use};
 use crate::network::transport_failure::{failure_io, TransportFailureKind as Kind};
 use futures::{future::BoxFuture, FutureExt, TryFutureExt};
 use libp2p::core::{
@@ -29,6 +41,9 @@ use tokio::sync::Semaphore;
 const DNS_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_LOOKUPS: usize = 8;
 const MAX_IP_ANSWERS: usize = 8;
+/// A silently dropped SYN must leave time for the next answer and for TLS within
+/// the 30 s dial budget, and must not be reported as an overall timeout.
+const TCP_ATTEMPT_DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy)]
 enum Family {
@@ -53,6 +68,12 @@ fn bounded_addresses(addresses: impl IntoIterator<Item = IpAddr>, family: Family
         }
     }
     result
+}
+
+/// `localhost` is the only name for which a loopback answer is the right one.
+fn names_this_machine(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
 }
 
 type Resolve = dyn Fn(&str, u16, Family) -> io::Result<Vec<IpAddr>> + Send + Sync;
@@ -224,38 +245,106 @@ where
         }
         let lookup = self.lookup.clone();
         let inner = self.inner.clone();
+        let local = names_this_machine(&host);
         Ok(async move {
-            let answers = lookup.run(host, port, family).await?;
-            let mut last = None;
-            for ip in answers {
-                let mut resolved = Multiaddr::empty().with(match ip {
-                    IpAddr::V4(ip) => Protocol::Ip4(ip),
-                    IpAddr::V6(ip) => Protocol::Ip6(ip),
-                });
-                for protocol in addr.iter().skip(1) {
-                    resolved.push(protocol);
+            let mut signed = bounded_addresses(fallback::signed_addresses(&host, port), family);
+            let answers = match lookup.run(host.clone(), port, family).await {
+                Ok(answers) => answers,
+                Err(error) if signed.is_empty() => return Err(error),
+                Err(error) => {
+                    tracing::info!("DNS gave no server address; trying the owner-signed one");
+                    return dial_in_turn(&inner, &addr, role, signed).await.map_err(|last| {
+                        failure_io(
+                            Kind::DnsFailed,
+                            format!("{error}; the owner-signed address did not work either: {last}"),
+                        )
+                    });
                 }
-                let dial = dial_inner(&inner, resolved, role);
-                match dial {
-                    Ok(dial) => match dial.await {
-                        Ok(output) => return Ok(output),
-                        Err(error) => last = Some(tcp_failure(error)),
-                    },
-                    Err(TransportError::Other(error)) => last = Some(error),
-                    Err(TransportError::MultiaddrNotSupported(_)) => {
-                        last = Some(failure_io(
-                            Kind::PolicyDenied,
-                            "resolved address unsupported by TCP transport",
-                        ));
+            };
+            signed.retain(|ip| !answers.contains(ip));
+            let substituted = !local && answers.iter().all(|ip| is_special_use(*ip));
+            let result = if signed.is_empty() {
+                dial_in_turn(&inner, &addr, role, answers).await
+            } else {
+                let from_dns = async {
+                    // However many false answers there are, keep time for the rest.
+                    let attempts = dial_in_turn(&inner, &addr, role, answers);
+                    let output = tokio::time::timeout(TCP_ATTEMPT_DEADLINE, attempts)
+                        .await
+                        .unwrap_or_else(|elapsed| Err(tcp_failure(elapsed)))?;
+                    fallback::doubt_resolver(&host, port);
+                    Ok(output)
+                };
+                let from_list = dial_in_turn(&inner, &addr, role, signed);
+                if fallback::resolver_doubted(&host, port) {
+                    tracing::info!("The address from DNS did not serve; trying the owner-signed one");
+                    match from_list.await {
+                        Ok(output) => Ok(output),
+                        Err(_) => from_dns.await,
+                    }
+                } else {
+                    match from_dns.await {
+                        Ok(output) => Ok(output),
+                        Err(error) => {
+                            tracing::info!("The address from DNS did not answer; trying the owner-signed one");
+                            from_list.await.map_err(|_| error)
+                        }
                     }
                 }
-            }
-            Err(last.unwrap_or_else(|| {
-                failure_io(Kind::DnsFailed, "system resolver returned no addresses")
-            }))
+            };
+            result.map_err(|last: io::Error| {
+                if !substituted {
+                    return last;
+                }
+                tracing::warn!("DNS answered with a non-public address for a server name; the reply is probably substituted");
+                failure_io(
+                    Kind::DnsFailed,
+                    format!("DNS answered with a non-public address, which did not work: {last}"),
+                )
+            })
         }
         .boxed())
     }
+}
+
+/// Try each address over plain TCP, keeping the rest of `addr` unchanged.
+async fn dial_in_turn<T>(
+    inner: &Mutex<T>,
+    addr: &Multiaddr,
+    role: Endpoint,
+    addresses: Vec<IpAddr>,
+) -> io::Result<T::Output>
+where
+    T: Transport,
+    T::Error: Error + Send + Sync + 'static,
+{
+    let mut last = None;
+    for ip in addresses {
+        let mut resolved = Multiaddr::empty().with(match ip {
+            IpAddr::V4(ip) => Protocol::Ip4(ip),
+            IpAddr::V6(ip) => Protocol::Ip6(ip),
+        });
+        for protocol in addr.iter().skip(1) {
+            resolved.push(protocol);
+        }
+        match dial_inner(inner, resolved, role) {
+            Ok(dial) => match tokio::time::timeout(TCP_ATTEMPT_DEADLINE, dial).await {
+                Ok(Ok(output)) => return Ok(output),
+                Ok(Err(error)) => last = Some(tcp_failure(error)),
+                Err(elapsed) => last = Some(tcp_failure(elapsed)),
+            },
+            Err(TransportError::Other(error)) => last = Some(error),
+            Err(TransportError::MultiaddrNotSupported(_)) => {
+                last = Some(failure_io(
+                    Kind::PolicyDenied,
+                    "resolved address unsupported by TCP transport",
+                ));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        failure_io(Kind::DnsFailed, "system resolver returned no addresses")
+    }))
 }
 
 fn dial_inner<T>(

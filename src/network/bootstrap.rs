@@ -9,11 +9,25 @@
 //! DNS only after observed failures of every higher-tier candidate. A
 //! nonempty dead seed list does not suppress fallback. Each source is
 //! bounded and deduplicated. Manifest network/validation failures fall
-//! through; an enforced minimum version on a valid manifest fails startup.
+//! through to the stored copy and then to the compiled-in list; an enforced
+//! minimum version on a valid manifest fails startup.
+//!
+//! [`revocation`] applies below all of them: no source can bring back an
+//! identity whose key has leaked.
 
 use anyhow::{anyhow, Result};
 use libp2p::Multiaddr;
 use serde::Deserialize;
+
+pub(crate) mod fallback;
+mod manifest_store;
+pub mod revocation;
+
+pub(crate) use manifest_store::{discover, ManifestOrigin};
+pub use manifest_store::{
+    import_manifest_bundle, import_manifest_file, ImportedManifest, ManifestImportError,
+    MANIFEST_CACHE_FILE,
+};
 
 /// Hardcoded fallback bootstrap+relay multiaddrs with persistent PeerIds.
 ///
@@ -21,46 +35,52 @@ use serde::Deserialize;
 /// added to the Kademlia routing table without an extra resolution
 /// round-trip.
 pub const DEFAULT_BOOTSTRAPS: &[&str] = &[
-    // bootstrap-1 — VPS (RU), provisioned 2026-05-24. IP-pinned for
-    // now; will move behind /dns4/bootstrap-1.me55.network once DNS
-    // is set up so the node can be moved without rebuilding clients.
-    "/ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9",
-    // Standby — Zomro, separate persistent identity, provisioned 2026-10-27.
+    // Zomro, provisioned 2026-10-27. The former primary (45.9.40.37) was
+    // compromised and is listed in `revocation::REVOKED_PEERS`.
     "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
 ];
 
 /// Owner-operated HTTPS (WSS on TCP/443) ingress compiled into the client:
-/// the HttpsOnly counterpart of [`DEFAULT_BOOTSTRAPS`]. Format:
-/// `(host, path, peer_id, roles)`; port is always 443.
+/// the HttpsOnly counterpart of [`DEFAULT_BOOTSTRAPS`].
 ///
-/// Used only when signed discovery yields no `https_endpoints` (manifest
-/// unreachable, blocked or expired). Without it an expired manifest left
-/// HttpsOnly with zero routes (observed 06.12.2026 after the 26.11 expiry).
-/// The route is authenticated exactly like a hardcoded legacy seed: real
-/// TLS certificate validation for the host plus the Noise PeerId pin. It
-/// is an explicit owner grant (D04) and never enables a raw TCP fallback;
-/// the manifest expiry itself is not relaxed (D08).
-pub const DEFAULT_HTTPS_ENDPOINTS: &[(&str, &str, &str, &[&str])] = &[(
-    // этоии.рф → Zomro 46.21.250.147, nginx /me55/transport/v1 → standby relay.
-    "xn--h1aaqp8c.xn--p1ai",
-    "/me55/transport/v1",
-    "12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
-    &["bootstrap", "relay", "mailbox"],
-)];
+/// Used only when signed discovery yields no `https_endpoints` (no mirror
+/// reachable, no stored copy, or all of them expired). Without it an expired
+/// manifest left HttpsOnly with zero routes (observed 06.12.2026 after the
+/// 26.11 expiry). Each route is authenticated exactly like a hardcoded legacy
+/// seed: real TLS certificate validation for the host plus the Noise PeerId
+/// pin. It is an explicit owner grant (D04) and never enables a raw TCP
+/// fallback; the manifest expiry itself is not relaxed (D08).
+///
+/// Several entries with different hosts and PeerIds are supported; clients pick
+/// them in random order. C7 adds the second ingress here once it exists.
+pub const DEFAULT_HTTPS_ENDPOINTS: &[BuiltInEndpoint] = &[BuiltInEndpoint {
+    // этоии.рф → Zomro 46.21.250.147, nginx /me55/transport/v1 → relay.
+    host: "xn--h1aaqp8c.xn--p1ai",
+    path: "/me55/transport/v1",
+    peer_id: "12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
+    roles: &["bootstrap", "relay", "mailbox"],
+}];
 
-/// Canonical multiaddrs + roles of [`DEFAULT_HTTPS_ENDPOINTS`], built the
-/// same way as a signed [`HttpsEndpointEntry::multiaddr`].
-pub fn default_https_endpoints() -> Result<Vec<(Multiaddr, &'static [&'static str])>> {
-    use libp2p::multiaddr::Protocol;
+/// A compiled-in HTTPS ingress. The port is always 443.
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltInEndpoint {
+    pub host: &'static str,
+    pub path: &'static str,
+    pub peer_id: &'static str,
+    pub roles: &'static [&'static str],
+}
+
+/// [`DEFAULT_HTTPS_ENDPOINTS`] in the same form as signed manifest entries.
+pub fn default_https_endpoints() -> Vec<HttpsEndpointEntry> {
     DEFAULT_HTTPS_ENDPOINTS
         .iter()
-        .map(|(host, path, peer, roles)| {
-            let address = Multiaddr::empty()
-                .with(Protocol::Dns4((*host).into()))
-                .with(Protocol::Tcp(443))
-                .with(Protocol::Wss((*path).into()))
-                .with(Protocol::P2p(peer.parse()?));
-            Ok((address, *roles))
+        .map(|endpoint| HttpsEndpointEntry {
+            peer_id: endpoint.peer_id.to_owned(),
+            host: endpoint.host.to_owned(),
+            port: 443,
+            path: endpoint.path.to_owned(),
+            roles: endpoint.roles.iter().map(|role| (*role).to_owned()).collect(),
+            fallback_ipv4: Vec::new(),
         })
         .collect()
 }
@@ -80,8 +100,14 @@ pub const MAINTAINER_PUBKEY: [u8; 32] = [
 /// — fine on hostile / DNS-blocked networks.
 pub const DEFAULT_DNSADDR_DOMAIN: &str = "_dnsaddr.xn--h1aaqp8c.xn--p1ai";
 
-/// Default URL for the signed HTTPS manifest.
+/// Primary URL for the signed HTTPS manifest.
 pub const DEFAULT_MANIFEST_URL: &str = "https://xn--h1aaqp8c.xn--p1ai/me55/bootstrap/manifest.json";
+
+/// Where the same signed manifest may be found, best first. A mirror needs no
+/// trust: the owner's signature, expiry and size limits are checked identically
+/// for each, redirects are refused, and a dead mirror cannot hold startup beyond
+/// the shared deadline. C7 adds mirrors on other domains once they exist.
+pub const DEFAULT_MANIFEST_URLS: &[&str] = &[DEFAULT_MANIFEST_URL];
 
 /// One entry in the bootstrap manifest.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -143,6 +169,10 @@ pub struct HttpsEndpointEntry {
     pub path: String,
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Addresses of `host`, used when the resolver's answer is missing or
+    /// does not work. Clients that predate this field ignore it. See [`fallback`].
+    #[serde(default)]
+    pub fallback_ipv4: Vec<std::net::Ipv4Addr>,
 }
 
 fn default_wss_path() -> String {
@@ -159,10 +189,38 @@ impl HttpsEndpointEntry {
             .with(Protocol::Wss(self.path.clone().into()))
             .with(Protocol::P2p(self.peer_id.parse()?)))
     }
+
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|known| known == role)
+    }
+
+    fn allowed(&self) -> bool {
+        self.peer_id.parse().is_ok_and(|peer| !revocation::is_revoked(&peer))
+    }
 }
 
-/// The running product has a single pinned discovery source. Synthetic trust
-/// material is available only to in-crate tests, never Config/CLI/IPC or releases.
+/// Reasons a signed list is refused that a user can act on. Carried inside
+/// `anyhow::Error`; everything else is a malformed or unreachable list.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ManifestError {
+    #[error("manifest signature did not verify against pinned pubkey")]
+    Signature,
+    #[error("{0}")]
+    Lifetime(&'static str),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+pub(crate) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The running product has one pinned owner key. Synthetic trust material is
+/// available only to in-crate tests, never Config/CLI/IPC or releases.
+#[derive(Clone, Debug)]
 pub(crate) enum ManifestSource {
     Production,
     #[cfg(test)]
@@ -173,22 +231,63 @@ pub(crate) enum ManifestSource {
 #[derive(Clone, Debug)]
 pub(crate) struct LabManifestSource {
     pub url: String,
+    /// Tried after `url`, like the rest of [`DEFAULT_MANIFEST_URLS`].
+    pub mirrors: Vec<String>,
     pub pinned: [u8; 32],
     pub trust_ders: Vec<Vec<u8>>,
     pub allow_lab_ports: bool,
+    /// Stands in for [`DEFAULT_HTTPS_ENDPOINTS`]; empty in most fixtures so
+    /// that a failed discovery is visible as zero routes.
+    pub built_in: Vec<HttpsEndpointEntry>,
 }
 
-pub(crate) async fn fetch_for_source(source: &ManifestSource) -> Result<BootstrapManifest> {
-    match source {
-        ManifestSource::Production => fetch_signed_manifest(DEFAULT_MANIFEST_URL, &MAINTAINER_PUBKEY).await,
-        #[cfg(test)]
-        ManifestSource::Lab(source) => fetch_signed_manifest_lab(source).await,
+pub(crate) struct ManifestTrust<'a> {
+    pub(crate) pinned: &'a [u8; 32],
+    pub(crate) extra_roots: &'a [Vec<u8>],
+    pub(crate) allow_lab_ports: bool,
+}
+
+impl ManifestSource {
+    pub(crate) fn trust(&self) -> ManifestTrust<'_> {
+        match self {
+            Self::Production => ManifestTrust {
+                pinned: &MAINTAINER_PUBKEY,
+                extra_roots: &[],
+                allow_lab_ports: false,
+            },
+            #[cfg(test)]
+            Self::Lab(lab) => ManifestTrust {
+                pinned: &lab.pinned,
+                extra_roots: &lab.trust_ders,
+                allow_lab_ports: lab.allow_lab_ports,
+            },
+        }
+    }
+
+    pub(crate) fn urls(&self) -> Vec<String> {
+        match self {
+            Self::Production => DEFAULT_MANIFEST_URLS.iter().map(|url| (*url).to_owned()).collect(),
+            #[cfg(test)]
+            Self::Lab(lab) => std::iter::once(&lab.url).chain(&lab.mirrors).cloned().collect(),
+        }
+    }
+
+    /// Compiled-in ingress, minus anything revoked since it was compiled in.
+    pub(crate) fn built_in_endpoints(&self) -> Vec<HttpsEndpointEntry> {
+        let mut endpoints = match self {
+            Self::Production => default_https_endpoints(),
+            #[cfg(test)]
+            Self::Lab(lab) => lab.built_in.clone(),
+        };
+        endpoints.retain(HttpsEndpointEntry::allowed);
+        endpoints
     }
 }
 
 #[cfg(test)]
 pub(crate) async fn fetch_signed_manifest_lab(source: &LabManifestSource) -> Result<BootstrapManifest> {
-    fetch_manifest_inner(&source.url, &source.pinned, &source.trust_ders, source.allow_lab_ports).await
+    let source = ManifestSource::Lab(source.clone());
+    fetch_signed_inner(&source.urls()[0], &source.trust()).await.map(|signed| signed.manifest)
 }
 
 /// F35 (WP-N): is client `current` semver strictly below `floor`? Empty floor =
@@ -311,15 +410,17 @@ pub async fn fetch_signed_manifest(
     url: &str,
     pinned_pubkey: &[u8; 32],
 ) -> Result<BootstrapManifest> {
-    fetch_manifest_inner(url, pinned_pubkey, &[], false).await
+    let trust = ManifestTrust { pinned: pinned_pubkey, extra_roots: &[], allow_lab_ports: false };
+    fetch_signed_inner(url, &trust).await.map(|signed| signed.manifest)
 }
 
-async fn fetch_manifest_inner(
+async fn fetch_signed_inner(
     url: &str,
-    pinned_pubkey: &[u8; 32],
-    extra_trust: &[Vec<u8>],
-    allow_lab_ports: bool,
-) -> Result<BootstrapManifest> {
+    trust: &ManifestTrust<'_>,
+) -> Result<manifest_store::SignedManifest> {
+    let pinned_pubkey = trust.pinned;
+    let extra_trust = trust.extra_roots;
+    let allow_lab_ports = trust.allow_lab_ports;
     // Refuse to do anything if the pinned key is the all-zero
     // placeholder — that would mean accepting a manifest signed by
     // anybody, which is worse than no manifest at all.
@@ -339,6 +440,20 @@ async fn fetch_manifest_inner(
             && (allow_lab_ports || url.port_or_known_default() == Some(443)),
         "manifest URL requires a fixed HTTPS origin without credentials/query/fragment"
     );
+    #[cfg(feature = "https-transport")]
+    let (body, sig_bytes) = {
+        let host = url.host_str().ok_or_else(|| anyhow!("manifest host"))?;
+        let sig_path = format!("{}.sig", url.path());
+        let documents = [(url.path(), MAX_MANIFEST_BYTES), (sig_path.as_str(), 64)];
+        let mut bodies = crate::network::https_transport::fetch_https_documents(
+            host, url.port_or_known_default().unwrap_or(443), &documents, extra_trust,
+        ).await?;
+        let signature = bodies.pop().ok_or_else(|| anyhow!("missing manifest signature"))?;
+        let body = bodies.pop().ok_or_else(|| anyhow!("missing manifest body"))?;
+        (body, signature)
+    };
+    #[cfg(not(feature = "https-transport"))]
+    let (body, sig_bytes) = {
     let mut builder = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -367,19 +482,20 @@ async fn fetch_manifest_inner(
         return Err(anyhow!("manifest sig fetch HTTP {}", sig_resp.status()));
     }
     let sig_bytes = read_bounded(sig_resp, 64).await?;
+    (body, sig_bytes)
+    };
     if sig_bytes.len() != 64 {
         return Err(anyhow!(
             "manifest sig wrong length: got {} expected 64",
             sig_bytes.len()
         ));
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    verify_manifest_bytes_inner(&body, &sig_bytes, pinned_pubkey, now, allow_lab_ports)
+    manifest_store::SignedManifest::verify(
+        &body, &sig_bytes, pinned_pubkey, unix_now(), allow_lab_ports,
+    )
 }
 
+#[cfg(not(feature = "https-transport"))]
 async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     anyhow::ensure!(
         response
@@ -398,8 +514,17 @@ async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<V
     Ok(body)
 }
 
-/// Validate one TCP-capable seed with a single final peer identity.
+/// Validate one TCP-capable seed with a single final peer identity that has not
+/// been revoked. Every address source goes through here before use.
 pub fn seed_address(value: &str) -> Result<Multiaddr> {
+    let address = parse_seed_address(value)?;
+    revocation::ensure_address_allowed(&address)?;
+    Ok(address)
+}
+
+/// Grammar only. Manifest validation uses this so that one revoked entry is
+/// dropped instead of invalidating the owner's whole signed list.
+fn parse_seed_address(value: &str) -> Result<Multiaddr> {
     use libp2p::multiaddr::Protocol;
     anyhow::ensure!(value.len() <= 1024, "seed address too long");
     let address: Multiaddr = value.parse()?;
@@ -458,23 +583,23 @@ fn verify_manifest_bytes_inner(
     anyhow::ensure!(body.len() <= MAX_MANIFEST_BYTES, "manifest body too large");
     let signature: [u8; 64] = signature
         .try_into()
-        .map_err(|_| anyhow!("manifest signature must be 64 bytes"))?;
+        .map_err(|_| ManifestError::Signature)?;
     VerifyingKey::from_bytes(pinned)?
         .verify(body, &Signature::from_bytes(&signature))
-        .map_err(|_| anyhow!("manifest signature did not verify against pinned pubkey"))?;
+        .map_err(|_| ManifestError::Signature)?;
     let mut manifest: BootstrapManifest = serde_json::from_slice(body)?;
     anyhow::ensure!(manifest.version == 1, "unsupported manifest version");
     anyhow::ensure!(
         manifest.issued_at > 0
             && manifest.issued_at <= now.saturating_add(300)
             && now.saturating_sub(manifest.issued_at) <= MAX_MANIFEST_AGE_SECS,
-        "manifest issued_at outside allowed range"
+        ManifestError::Lifetime("manifest issued_at outside allowed range")
     );
     anyhow::ensure!(
         manifest.expires_at > now
             && manifest.expires_at > manifest.issued_at
             && manifest.expires_at.saturating_sub(manifest.issued_at) <= MAX_MANIFEST_AGE_SECS,
-        "manifest expired or invalid lifetime"
+        ManifestError::Lifetime("manifest expired or invalid lifetime")
     );
     anyhow::ensure!(
         !manifest.bootstraps.is_empty() && manifest.bootstraps.len() <= 32,
@@ -486,7 +611,7 @@ fn verify_manifest_bytes_inner(
     }
     let mut seen = std::collections::HashSet::new();
     for entry in &manifest.bootstraps {
-        seed_address(&entry.multiaddr)?;
+        parse_seed_address(&entry.multiaddr)?;
         anyhow::ensure!(seen.insert(&entry.multiaddr), "duplicate manifest seed");
         anyhow::ensure!(
             entry.regions.len() <= 8 && entry.regions.iter().all(|s| s.len() <= 16),
@@ -496,7 +621,7 @@ fn verify_manifest_bytes_inner(
     anyhow::ensure!(manifest.roles.len()<=8,"too many manifest roles");
     let mut keepers=std::collections::HashSet::new();
     for role in &manifest.roles {
-        let mut address=seed_address(&role.multiaddr)?;
+        let mut address=parse_seed_address(&role.multiaddr)?;
         let Some(libp2p::multiaddr::Protocol::P2p(peer))=address.pop() else {unreachable!()};
         anyhow::ensure!(keepers.insert(peer) && role.protocol=="/ME55/mailbox/1.0.0"
             && role.max_record_bytes==crate::protocol::mailbox::MAX_WIRE as u32
@@ -523,6 +648,7 @@ fn verify_manifest_bytes_inner(
             crate::network::admission::valid_ws_path(&ep.path),
             "invalid https_endpoints path"
         );
+        fallback::validate(ep, allow_lab_ports)?;
         anyhow::ensure!(!ep.roles.is_empty() && ep.roles.len() <= 4, "https endpoint requires 1–4 roles");
         let mut role_names = std::collections::HashSet::new();
         for r in &ep.roles {
@@ -546,8 +672,26 @@ fn verify_manifest_bytes_inner(
         let fp = format!("{}|{}|{}|{}", ep.peer_id, ep.host.to_ascii_lowercase(), ep.port, ep.path);
         anyhow::ensure!(https_fingerprints.insert(fp), "duplicate https_endpoints entry");
     }
+    drop_revoked_entries(&mut manifest);
     Ok(manifest)
 }
+
+/// Lists signed before a compromise was discovered still name the old node.
+/// Keep the rest of the owner's list usable and ignore only those entries.
+fn drop_revoked_entries(manifest: &mut BootstrapManifest) {
+    let before = manifest.bootstraps.len() + manifest.roles.len() + manifest.https_endpoints.len();
+    manifest.bootstraps.retain(|entry| seed_address(&entry.multiaddr).is_ok());
+    manifest.roles.retain(|role| seed_address(&role.multiaddr).is_ok());
+    manifest.https_endpoints.retain(HttpsEndpointEntry::allowed);
+    let after = manifest.bootstraps.len() + manifest.roles.len() + manifest.https_endpoints.len();
+    if after != before {
+        tracing::warn!("Signed server list names {} revoked entries; ignored", before - after);
+    }
+}
+
+#[cfg(test)]
+#[path = "bootstrap/manifest_store_tests.rs"]
+mod manifest_store_tests;
 
 #[cfg(test)]
 #[path = "bootstrap_tests.rs"]
@@ -649,31 +793,21 @@ mod tests {
     fn built_in_https_endpoints_are_canonical_pinned_wss_443() {
         use crate::network::admission::{admit_dial, classify, AddrClass, AdmitOpts};
         use crate::network::TransportPolicy;
-        let routes = default_https_endpoints().unwrap();
-        assert!(!routes.is_empty() && routes.len() <= 16);
-        for ((host, path, peer, roles), (address, built_roles)) in
-            DEFAULT_HTTPS_ENDPOINTS.iter().zip(&routes)
-        {
-            let signed_form = HttpsEndpointEntry {
-                peer_id: (*peer).to_owned(),
-                host: (*host).to_owned(),
-                port: 443,
-                path: (*path).to_owned(),
-                roles: roles.iter().map(|r| (*r).to_owned()).collect(),
-            };
-            assert_eq!(&signed_form.multiaddr().unwrap(), address);
-            assert_eq!(roles, built_roles);
-            assert!(roles.iter().all(|r| ["bootstrap", "relay", "mailbox"].contains(r)));
-            assert!(matches!(classify(address),
+        let endpoints = default_https_endpoints();
+        assert!(!endpoints.is_empty() && endpoints.len() <= 16);
+        for endpoint in &endpoints {
+            let address = endpoint.multiaddr().unwrap();
+            assert!(endpoint.roles.iter().all(|r| ["bootstrap", "relay", "mailbox"].contains(&r.as_str())));
+            assert!(matches!(classify(&address),
                 AddrClass::Wss { port: 443, peer: Some(_), .. }));
-            admit_dial(TransportPolicy::HttpsOnly, address, AdmitOpts::default()).unwrap();
+            admit_dial(TransportPolicy::HttpsOnly, &address, AdmitOpts::default()).unwrap();
             assert!(seed_address(&address.to_string()).is_ok());
             #[cfg(feature = "https-transport")]
             crate::network::https_transport::HttpsAuthority::new(AdmitOpts::default())
-                .authorize_explicit(address)
+                .authorize_explicit(&address)
                 .unwrap();
         }
         // The legacy hardcoded peer and the HTTPS ingress are the same keeper.
-        assert!(DEFAULT_BOOTSTRAPS.iter().any(|s| s.ends_with(DEFAULT_HTTPS_ENDPOINTS[0].2)));
+        assert!(DEFAULT_BOOTSTRAPS.iter().any(|s| s.ends_with(DEFAULT_HTTPS_ENDPOINTS[0].peer_id)));
     }
 }

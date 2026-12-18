@@ -3,6 +3,8 @@
 #![cfg(feature = "https-transport")]
 #[path = "support/https_measurements_capture.rs"]
 mod capture;
+#[path = "support/client_hello.rs"]
+mod client_hello;
 
 use capture::{Evidence, Gateway, Inspect};
 use libp2p::{multiaddr::Protocol, Multiaddr, PeerId};

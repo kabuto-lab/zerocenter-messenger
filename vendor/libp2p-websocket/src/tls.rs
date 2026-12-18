@@ -18,13 +18,22 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-use futures_rustls::{rustls, TlsAcceptor, TlsConnector};
+use futures::{AsyncRead, AsyncWrite};
+use futures_rustls::{rustls, TlsAcceptor};
 use std::{fmt, io, sync::Arc};
+
+#[cfg(feature = "browser-tls")]
+use crate::browser::Connector;
+#[cfg(feature = "browser-tls")]
+pub use crate::browser::ClientStream;
+/// Encrypted client stream of this build.
+#[cfg(not(feature = "browser-tls"))]
+pub type ClientStream<T> = futures_rustls::client::TlsStream<T>;
 
 /// TLS configuration.
 #[derive(Clone)]
 pub struct Config {
-    pub(crate) client: TlsConnector,
+    client: Connector,
     pub(crate) server: Option<TlsAcceptor>,
 }
 
@@ -77,18 +86,31 @@ impl Config {
 
     /// Create a client-only configuration.
     pub fn client() -> Self {
-        let provider = rustls::crypto::ring::default_provider();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(client_root_store())
-            .with_no_client_auth();
-        client.alpn_protocols = vec![b"http/1.1".to_vec()];
-        client.enable_early_data = false;
         Config {
-            client: Arc::new(client).into(),
+            client: Connector::new(client_root_store()),
             server: None,
         }
+    }
+
+    /// TLS client handshake shared by the WSS carrier and HTTPS discovery, so both
+    /// show one fingerprint. Chain, hostname and time are verified; anything but
+    /// TLS 1.3 with ALPN `http/1.1` is refused before application bytes.
+    pub async fn connect<T>(&self, host: &str, io: T) -> Result<ClientStream<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.client.connect(dns_name_ref(host)?, io).await
+    }
+
+    pub(crate) async fn connect_name<T>(
+        &self,
+        name: rustls::pki_types::ServerName<'static>,
+        io: T,
+    ) -> Result<ClientStream<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.client.connect(name, io).await
     }
 
     /// Create a new TLS configuration builder.
@@ -100,16 +122,53 @@ impl Config {
     }
 }
 
+/// Default client: rustls, TLS 1.3 only.
+#[cfg(not(feature = "browser-tls"))]
+#[derive(Clone)]
+struct Connector(futures_rustls::TlsConnector);
+
+#[cfg(not(feature = "browser-tls"))]
+impl Connector {
+    fn new(roots: rustls::RootCertStore) -> Self {
+        let provider = rustls::crypto::ring::default_provider();
+        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        client.enable_early_data = false;
+        Self(Arc::new(client).into())
+    }
+
+    async fn connect<T>(
+        &self,
+        name: rustls::pki_types::ServerName<'static>,
+        io: T,
+    ) -> Result<ClientStream<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let stream = self.0.connect(name, io).await?;
+        if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice()) {
+            return Err(Error::PolicyMismatch("TLS requires negotiated ALPN http/1.1"));
+        }
+        Ok(stream)
+    }
+}
+
+/// `User-Agent` matching the client fingerprint, if this build has a profile.
+pub fn client_user_agent() -> Option<&'static str> {
+    #[cfg(feature = "browser-tls")]
+    return Some(crate::browser::user_agent());
+    #[cfg(not(feature = "browser-tls"))]
+    None
+}
+
 /// Setup the rustls client configuration.
 fn client_root_store() -> rustls::RootCertStore {
     let mut client_root_store = rustls::RootCertStore::empty();
-    client_root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {
-        rustls::pki_types::TrustAnchor {
-            subject: ta.subject.into(),
-            subject_public_key_info: ta.spki.into(),
-            name_constraints: ta.name_constraints.map(|v| v.into()),
-        }
-    }));
+    client_root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     client_root_store
 }
 
@@ -149,17 +208,8 @@ impl Builder {
 
     /// Finish configuration.
     pub fn finish(self) -> Config {
-        let provider = rustls::crypto::ring::default_provider();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(self.client_root_store)
-            .with_no_client_auth();
-        client.alpn_protocols = vec![b"http/1.1".to_vec()];
-        client.enable_early_data = false;
-
         Config {
-            client: Arc::new(client).into(),
+            client: Connector::new(self.client_root_store),
             server: self.server.map(|s| Arc::new(s).into()),
         }
     }
@@ -211,6 +261,10 @@ impl Error {
                     | rustls::Error::NoCertificatesPresented => FailureKind::CertificateInvalid,
                     _ => FailureKind::PolicyMismatch,
                 };
+            }
+            #[cfg(feature = "browser-tls")]
+            if error.is::<crate::browser::ProtocolError>() {
+                return FailureKind::PolicyMismatch;
             }
             let next = if let Some(io_error) = error.downcast_ref::<io::Error>() {
                 io_error

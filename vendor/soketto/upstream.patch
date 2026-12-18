@@ -1,0 +1,226 @@
+diff --git a/src/connection.rs b/src/connection.rs
+index 9ae2d4f..eae00d2 100644
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -88,6 +88,11 @@ pub struct Receiver<T> {
+ 	ctrl_buffer: BytesMut,
+ 	max_message_size: usize,
+ 	is_closed: bool,
++	// Fragment state must survive an immediately returned interleaved PONG.
++	fragment_opcode: Option<OpCode>,
++	fragment_length: usize,
++	fragment_start: usize,
++	frames_since_yield: u8,
+ }
+ 
+ /// A connection builder.
+@@ -182,6 +187,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Builder<T> {
+ 			ctrl_buffer: BytesMut::new(),
+ 			max_message_size: self.max_message_size,
+ 			is_closed: false,
++			fragment_opcode: None,
++			fragment_length: 0,
++			fragment_start: 0,
++			frames_since_yield: 0,
+ 		};
+ 
+ 		let send = Sender {
+@@ -210,18 +219,39 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Receiver<T> {
+ 	/// [`Receiver::receive_data`] may be used instead which skips over PONGs
+ 	/// and considers only application payload data.
+ 	pub async fn receive(&mut self, message: &mut Vec<u8>) -> Result<Incoming<'_>, Error> {
+-		let mut first_fragment_opcode = None;
+-		let mut length: usize = 0;
+-		let message_len = message.len();
++		let message_len = if self.fragment_opcode.is_some() { self.fragment_start } else { message.len() };
+ 		loop {
+ 			if self.is_closed {
+ 				log::debug!("{}: cannot receive, connection is closed", self.id);
+ 				return Err(Error::Closed);
+ 			}
++			// Even zero-length fragments and control frames have a finite CPU
++			// budget per poll, including on an always-ready underlying stream.
++			if self.frames_since_yield == 32 {
++				self.frames_since_yield = 0;
++				let mut yielded = false;
++				futures::future::poll_fn(|cx| {
++					if yielded {
++						return std::task::Poll::Ready(());
++					}
++					yielded = true;
++					cx.waker().wake_by_ref();
++					std::task::Poll::Pending
++				})
++				.await;
++			}
+ 
+ 			self.ctrl_buffer.clear();
+ 			let mut header = self.receive_header().await?;
++			self.frames_since_yield += 1;
+ 			log::trace!("{}: recv: {}", self.id, header);
++			if header.is_masked() != self.mode.is_server() {
++				self.is_closed = true;
++				return Err(Error::Io(io::Error::new(
++					io::ErrorKind::InvalidData,
++					"WebSocket masking does not match peer role",
++				)));
++			}
+ 
+ 			// Handle control frames: PING, PONG and CLOSE.
+ 			if header.opcode().is_control() {
+@@ -238,16 +268,26 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Receiver<T> {
+ 				continue;
+ 			}
+ 
+-			length = length.saturating_add(header.payload_len());
++			// Reject an invalid continuation/new-message sequence before reading
++			// or allocating its payload, not after appending it to the message.
++			if (self.fragment_opcode.is_none() && header.opcode() == OpCode::Continue)
++				|| (self.fragment_opcode.is_some() && header.opcode() != OpCode::Continue)
++			{
++				self.is_closed = true;
++				return Err(Error::UnexpectedOpCode(header.opcode()));
++			}
++			let length = self.fragment_length.saturating_add(header.payload_len());
+ 
+ 			// Check if total message does not exceed maximum.
+ 			if length > self.max_message_size {
+ 				log::warn!("{}: accumulated message length exceeds maximum", self.id);
+ 
+-				// Discard bytes that were too large to fit in the buffer.
+-				discard_bytes(length as u64, &mut self.reader).await?;
++				// The header is sufficient evidence. Waiting to discard an
++				// attacker-controlled body would make this refusal unbounded.
++				self.is_closed = true;
+ 				return Err(Error::MessageTooLarge { current: length, maximum: self.max_message_size });
+ 			}
++			self.fragment_length = length;
+ 
+ 			// Get the frame's payload data bytes from buffer or socket.
+ 			{
+@@ -283,7 +323,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Receiver<T> {
+ 			match (header.is_fin(), header.opcode()) {
+ 				(false, OpCode::Continue) => {
+ 					// Intermediate message fragment.
+-					if first_fragment_opcode.is_none() {
++					if self.fragment_opcode.is_none() {
+ 						log::debug!("{}: continue frame while not processing message fragments", self.id);
+ 						return Err(Error::UnexpectedOpCode(OpCode::Continue));
+ 					}
+@@ -291,18 +331,19 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Receiver<T> {
+ 				}
+ 				(false, oc) => {
+ 					// Initial message fragment.
+-					if first_fragment_opcode.is_some() {
++					if self.fragment_opcode.is_some() {
+ 						log::debug!("{}: initial fragment while processing a fragmented message", self.id);
+ 						return Err(Error::UnexpectedOpCode(oc));
+ 					}
+-					first_fragment_opcode = Some(oc);
++					self.fragment_opcode = Some(oc);
++					self.fragment_start = message_len;
+ 					self.decode_with_extensions(&mut header, message).await?;
+ 					continue;
+ 				}
+ 				(true, OpCode::Continue) => {
+ 					// Last message fragment.
+-					if let Some(oc) = first_fragment_opcode.take() {
+-						header.set_payload_len(message.len());
++					if let Some(oc) = self.fragment_opcode.take() {
++						header.set_payload_len(message.len() - message_len);
+ 						log::trace!("{}: last fragment: total length = {} bytes", self.id, message.len());
+ 						self.decode_with_extensions(&mut header, message).await?;
+ 						header.set_opcode(oc);
+@@ -313,7 +354,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Receiver<T> {
+ 				}
+ 				(true, oc) => {
+ 					// Regular non-fragmented message.
+-					if first_fragment_opcode.is_some() {
++					if self.fragment_opcode.is_some() {
+ 						log::debug!("{}: regular message while processing fragmented message", self.id);
+ 						return Err(Error::UnexpectedOpCode(oc));
+ 					}
+@@ -322,6 +363,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Receiver<T> {
+ 			}
+ 
+ 			let num_bytes = message.len() - message_len;
++			self.fragment_length = 0;
+ 
+ 			if header.opcode() == OpCode::Text {
+ 				return Ok(Incoming::Data(Data::Text(num_bytes)));
+@@ -693,6 +735,7 @@ impl From<base::Error> for Error {
+ }
+ 
+ /// Discard `n` bytes from the underlying reader.
++#[cfg(test)]
+ async fn discard_bytes<R: AsyncRead + Unpin>(n: u64, reader: R) -> Result<u64, io::Error> {
+ 	futures::io::copy(&mut reader.take(n), &mut futures::io::sink()).await
+ }
+diff --git a/src/handshake/client.rs b/src/handshake/client.rs
+index 6f652c4..ef8321c 100644
+--- a/src/handshake/client.rs
++++ b/src/handshake/client.rs
+@@ -37,6 +37,8 @@ pub struct Client<'a, T> {
+ 	resource: &'a str,
+ 	/// The HTTP headers.
+ 	headers: &'a [Header<'a>],
++	/// ME55: complete request header list in wire order, see `set_ordered_headers`.
++	ordered_headers: Option<&'a [Header<'a>]>,
+ 	/// A buffer holding the base-64 encoded request nonce.
+ 	nonce: WebSocketKey,
+ 	/// The protocols to include in the handshake.
+@@ -55,6 +57,7 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
+ 			host,
+ 			resource,
+ 			headers: &[],
++			ordered_headers: None,
+ 			nonce: [0; 24],
+ 			protocols: Vec::new(),
+ 			extensions: Vec::new(),
+@@ -81,6 +84,15 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
+ 		self
+ 	}
+ 
++	/// ME55: replace the built-in request headers by this complete list, in this
++	/// order. An empty `Sec-WebSocket-Key` value is filled with the nonce. The list
++	/// may offer extensions that are not implemented here, therefore a response
++	/// that accepts any extension is refused instead of being misparsed later.
++	pub fn set_ordered_headers(&mut self, h: &'a [Header]) -> &mut Self {
++		self.ordered_headers = Some(h);
++		self
++	}
++
+ 	/// Add a protocol to be included in the handshake.
+ 	pub fn add_protocol(&mut self, p: &'a str) -> &mut Self {
+ 		self.protocols.push(p);
+@@ -137,6 +149,20 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
+ 		self.buffer.extend_from_slice(b"GET ");
+ 		self.buffer.extend_from_slice(self.resource.as_bytes());
+ 		self.buffer.extend_from_slice(b" HTTP/1.1");
++		if let Some(headers) = self.ordered_headers {
++			for h in headers {
++				self.buffer.extend_from_slice(b"\r\n");
++				self.buffer.extend_from_slice(h.name.as_bytes());
++				self.buffer.extend_from_slice(b": ");
++				if h.name == "Sec-WebSocket-Key" && h.value.is_empty() {
++					self.buffer.extend_from_slice(&self.nonce)
++				} else {
++					self.buffer.extend_from_slice(h.value)
++				}
++			}
++			self.buffer.extend_from_slice(b"\r\n\r\n");
++			return;
++		}
+ 		self.buffer.extend_from_slice(b"\r\nHost: ");
+ 		self.buffer.extend_from_slice(self.host.as_bytes());
+ 		self.buffer.extend_from_slice(b"\r\nUpgrade: websocket\r\nConnection: Upgrade");
+@@ -207,6 +233,9 @@ impl<'a, T: AsyncRead + AsyncWrite + Unpin> Client<'a, T> {
+ 		// Parse `Sec-WebSocket-Extensions` headers.
+ 
+ 		for h in response.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(SEC_WEBSOCKET_EXTENSIONS)) {
++			if self.ordered_headers.is_some() {
++				return Err(Error::UnsolicitedExtension);
++			}
+ 			configure_extensions(&mut self.extensions, std::str::from_utf8(h.value)?)?
+ 		}
+ 

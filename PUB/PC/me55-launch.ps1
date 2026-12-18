@@ -7,8 +7,8 @@
 # Сообщения relay всё равно читать не может (сквозное шифрование).
 param([switch]$RouteOnly)
 
-$RelayIp   = '45.9.40.37'
-$RelayArg  = '--relay /ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9'
+$RelayIp   = '46.21.250.147'
+$RelayArg  = '--relay /ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1'
 $VpnRegex  = 'TUN|TAP|Wintun|WireGuard|OpenVPN|Tailscale|MantaRay|VPN'
 
 function Test-NeedsBypass {
@@ -50,5 +50,6 @@ if (Test-NeedsBypass) {
 
 # Double-click of the exe also opens "main" (see entry::agui_launched_without_profile).
 # Pass it here too so the launcher does not depend on that default.
-$exeArgs = @('--profile', 'main') + ($RelayArg -split ' ', 2)
+$route = ($RelayArg -split ' ', 2)[1]
+$exeArgs = @('--profile', 'main', '--no-default-bootstrap', '--bootstrap', $route, '--relay', $route)
 Start-Process "$PSScriptRoot\ME55AGUI.exe" -ArgumentList $exeArgs

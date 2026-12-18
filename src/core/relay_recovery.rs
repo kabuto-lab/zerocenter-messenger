@@ -9,6 +9,8 @@ use std::time::Instant;
 const MAX_RELAY_ROUTES: usize = 16;
 const MAX_RELAY_PEERS: usize = 8;
 const MAX_DIAL_STATES: usize = 1024;
+/// Two live reservations survive the loss of either ingress without a gap.
+const PACED_RELAYS: usize = 2;
 const RESERVATION_TIMEOUT: Duration = Duration::from_secs(25);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -63,6 +65,7 @@ pub(super) struct RelayRecovery {
     direct: Vec<DirectListener>,
     recipients: HashMap<PeerId, RecipientDial>,
     scan_offset: usize,
+    paced: bool,
 }
 
 impl RelayRecovery {
@@ -110,7 +113,40 @@ impl RelayRecovery {
             direct: Vec::new(),
             recipients: HashMap::new(),
             scan_offset: 0,
+            paced: false,
         })
+    }
+
+    /// HttpsOnly: hold reservations on at most [`PACED_RELAYS`] ingresses and
+    /// begin one attempt per tick. The others stay in reserve for failover, so a
+    /// longer list adds survivability without adding simultaneous connections.
+    pub(super) fn paced(mut self) -> Self {
+        self.paced = true;
+        self
+    }
+
+    /// Adopt a refreshed route list. Routes that remain keep their listener and
+    /// backoff; reservations through dropped routes are closed.
+    #[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
+    pub(super) fn replace_routes(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        addresses: Vec<String>,
+    ) -> Result<()> {
+        let mut relays = Self::new(addresses)?.relays;
+        let mut old = std::mem::take(&mut self.relays);
+        for relay in &mut relays {
+            if let Some(index) = old.iter().position(|old| old.address == relay.address) {
+                *relay = old.swap_remove(index);
+            }
+        }
+        for dropped in old {
+            if let Some(id) = dropped.listener {
+                swarm.remove_listener(id);
+            }
+        }
+        self.relays = relays;
+        Ok(())
     }
 
     pub(super) fn is_relay(&self, peer: PeerId) -> bool {
@@ -197,6 +233,12 @@ impl RelayRecovery {
         // Preserve configured order between independent peers, too.
         let mut candidates: Vec<_> = candidates.into_values().collect();
         candidates.sort_unstable();
+        if self.paced {
+            // Longest-waiting first: a dead ingress whose backoff keeps expiring
+            // must not hold back one that was never tried.
+            candidates.sort_by_key(|index| self.relays[*index].retry.next);
+            candidates.truncate(PACED_RELAYS.saturating_sub(active.len()).min(1));
+        }
         for index in candidates {
             let relay = &mut self.relays[index];
             let circuit = relay.address.clone().with(Protocol::P2pCircuit);
@@ -306,10 +348,11 @@ impl RelayRecovery {
         {
             return;
         }
-        let addresses = self
-            .relays
-            .iter()
-            .filter(|r| r.peer != peer)
+        // Live reservations first, then the routes that failed longest ago.
+        let mut relays: Vec<_> = self.relays.iter().filter(|r| r.peer != peer).collect();
+        relays.sort_by_key(|r| (!(r.ready && r.reservation), r.retry.next));
+        let addresses = relays
+            .into_iter()
             .map(|r| {
                 r.address
                     .clone()
@@ -319,6 +362,7 @@ impl RelayRecovery {
             .collect();
         let opts = DialOpts::peer_id(peer)
             .addresses(addresses)
+            .override_dial_concurrency_factor(super::seed_recovery::DIAL_CONCURRENCY)
             .condition(PeerCondition::DisconnectedAndNotDialing)
             .build();
         state.retry.failed(now);
@@ -377,6 +421,16 @@ impl P2PNode {
         }
     }
 
+    /// Sending drains the queue once, and stops at a message that is in a retry
+    /// pause. Come back for the ones behind it: until they are encrypted, no
+    /// keeper can take them, and the contact may stay offline for days. Skipped
+    /// while keys are missing, because only the contact can supply those.
+    fn prepare_offline_outbox(&mut self, swarm: &mut Swarm<Behaviour>, peer: PeerId) {
+        if self.restore_session_if_persisted(&peer) && self.reply_prekey(&peer).is_some() {
+            self.drain_outbox_for(swarm, peer);
+        }
+    }
+
     pub(super) fn retry_pending_connections(&mut self, swarm: &mut Swarm<Behaviour>) {
         let now = Instant::now();
         self.relay_recovery.maintain(swarm, now);
@@ -404,6 +458,7 @@ impl P2PNode {
         };
         for peer in self.relay_recovery.pending_batch(&pending, now) {
             if peer != self.peer_id() && !swarm.is_connected(&peer) {
+                self.prepare_offline_outbox(swarm, peer);
                 self.dial_via_relay(swarm, peer);
             }
         }
@@ -538,6 +593,39 @@ mod tests {
         assert_eq!(recovery.reservation_count(), 1);
         assert!(recovery.relays[0].listener.is_none());
         assert_eq!(recovery.relays[1].listener, Some(second));
+    }
+
+    #[tokio::test]
+    async fn paced_ingresses_start_one_by_one_hold_two_and_fail_over_to_the_reserve() {
+        let (_directory, mut node) = isolated_node().await;
+        let mut swarm = node.swarm.take().unwrap();
+        let route = |port: u16| format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::random());
+        let routes = vec![route(1234), route(2345), route(3456), route(4567)];
+        let mut recovery = RelayRecovery::new(routes.clone()).unwrap().paced();
+        let active = |recovery: &RelayRecovery| -> Vec<bool> {
+            recovery.relays.iter().map(|relay| relay.listener.is_some()).collect()
+        };
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        recovery.maintain(&mut swarm, at(0));
+        assert_eq!(active(&recovery), [true, false, false, false], "burst at start");
+        recovery.maintain(&mut swarm, at(5));
+        recovery.maintain(&mut swarm, at(10));
+        assert_eq!(active(&recovery), [true, true, false, false], "more than two");
+        // Losing one ingress moves to a route never tried, not back to the dead one.
+        let dead = recovery.relays[0].peer;
+        recovery.peer_disconnected(&mut swarm, dead, at(11));
+        recovery.maintain(&mut swarm, at(12));
+        assert_eq!(active(&recovery), [false, true, true, false]);
+        // A refreshed list keeps the live listener and drops the removed routes.
+        let kept = recovery.relays[1].listener;
+        recovery
+            .replace_routes(&mut swarm, vec![route(5678), routes[1].clone()])
+            .unwrap();
+        assert_eq!(recovery.relays.len(), 2);
+        assert_eq!(recovery.relays[1].listener, kept);
+        assert!(recovery.relays[0].listener.is_none());
+        assert!(recovery.paced);
     }
 
     #[tokio::test]

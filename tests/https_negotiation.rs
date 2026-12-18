@@ -61,6 +61,9 @@ async fn bound(server: &mut Stack) -> u16 {
     .await
     .unwrap()
 }
+// Intentionally return the unpolled handshake: the quota test must collect
+// eight futures that own permits before driving or cancelling any of them.
+#[allow(clippy::async_yields_async)]
 async fn upgrade(server: &mut Stack) -> <Stack as Transport>::ListenerUpgrade {
     timeout(Duration::from_secs(3), async {
         loop {

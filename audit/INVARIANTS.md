@@ -964,6 +964,28 @@ failure, wrong Noise peer, forged ACK, schema/identity/DEK and row substitution.
 These are P11 storage/format tests; runtime cutover, two deployed keeper copies and
 application receive/ACK lifecycle require P12/P13. No full offline-delivery claim.
 
+## 2026-12-15 local hardening and API clarification
+
+- Before the first migration write, an existing durable DEK fingerprint must
+  match, or at least one existing AEAD blob must verify for a legacy database
+  without a fingerprint. Probe all supported encrypted stores; propagate SQL
+  errors. A failed gate does not retag an outbox or advance its schema.
+- Windows identity-file protection replaces the DACL with one protected ACE
+  for the process token SID; spoofable account-name environment variables are
+  not authority. Existing explicit broad grants are not retained.
+- At most 4096 unconsumed served OTPKs are newly issued while their retention
+  window remains live. GC uses PREKEY_PERIOD + MAX_ENVELOPE_LIFETIME + twice
+  CLOCK_SKEW, never immediate deletion on serve. Quota refusal does not generate
+  replacement keys. Old over-limit live rows are retained until safely expired.
+- Group create/send/leave GUI replies follow the existing atomic local commit
+  and propagate its failure; cryptographic formats, domains and wire versions
+  are unchanged. Legacy CLI-shaped commands remain available.
+- New group history pages are bounded, ordered by (timestamp,id), exclude expired
+  records and accept a complete cursor. The legacy latest-500 API is preserved.
+- GUI DM status is read from the same local delivery state as the node. Unknown
+  data means local-saved only; acknowledged is not read. Retry does not overwrite
+  an existing draft or silently turn a requires-resend record into new plaintext.
+
 ## End of invariants
 
 This list is not exhaustive — it captures what the implementers consider load-bearing. A reviewer should treat anything *not* listed here as also potentially load-bearing and dig in.

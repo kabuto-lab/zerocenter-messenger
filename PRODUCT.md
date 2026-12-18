@@ -17,9 +17,9 @@ Contacts are exchanged by PeerId or QR. Messages may wait locally for a connecti
 
 ## Capabilities and Constraints
 Direct E2EE, local encrypted history, durable outgoing DM queue and receiver commit
-ACK in direct-message/3.0.0. The GUI reports local storage; read receipts and a
-complete durable delivery-status API are not available. Group reliability, relay
-recovery and Android background/process recreation remain work in progress.
+ACK. The GUI displays actual local delivery state and receiver commit acknowledgements
+for DMs; acknowledgements are not read receipts. Groups retain explicit local-saved
+status. Android background/process recreation still needs physical-device validation.
 
 ## Brand Commitments
 Approved Lumen and Orbit themes, sharing one compact layout. Lumen is raised

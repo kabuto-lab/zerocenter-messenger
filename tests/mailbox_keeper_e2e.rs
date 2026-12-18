@@ -1346,3 +1346,130 @@ async fn lost_stored_and_ackstored_returns_recover_exact_wire_and_durable_ack_af
     assert_eq!(rows.len(), 2);
     println!("HC07 PASS: real {} downstream Stored/AckStored loss, two durable keepers, exact wire/expiry/hybrid session preserved, ACK intents replayed, one recipient commit", if use_wss() { "TLS1.3/WSS" } else { "Legacy" });
 }
+
+/// The default network has one keeper since the former primary was revoked.
+/// Pins what that means: offline delivery works; while the keeper is down
+/// messages wait in the sender's outbox, uncounted as stored; after it returns
+/// they arrive once, with the sender already offline.
+#[tokio::test]
+async fn single_keeper_delivers_offline_and_its_outage_only_delays() {
+    let mut keeper = Server::new(true).await;
+    let mut alice = Server::new(false).await;
+    let mut bob = Server::new(false).await;
+    alice.keepers = vec![keeper.address().await.to_string()];
+    bob.keepers = alice.keepers.clone();
+    alice.restart().await;
+    bob.restart().await;
+    alice
+        .tx
+        .send(NodeCommand::Connect(bob.address().await))
+        .await
+        .unwrap();
+    send_text(&alice, bob.identity.peer_id(), "warm single keeper".into()).await;
+    await_count(bob.dir.path(), "SELECT count(*) FROM messages", 1).await;
+    await_count(alice.dir.path(), "SELECT count(*) FROM outbox", 0).await;
+    bob.stop().await;
+
+    let replicas = "SELECT count(*) FROM mailbox_replicas";
+    send_text(&alice, bob.identity.peer_id(), "keeper up".into()).await;
+    await_count(alice.dir.path(), replicas, 1).await;
+
+    keeper.stop().await;
+    send_text(&alice, bob.identity.peer_id(), "keeper down".into()).await;
+    sleep(Duration::from_secs(12)).await;
+    await_count(alice.dir.path(), replicas, 1).await;
+    await_count(alice.dir.path(), "SELECT count(*) FROM outbox", 2).await;
+    await_count(
+        alice.dir.path(),
+        "SELECT count(*) FROM dm_deliveries WHERE state='acknowledged'",
+        1,
+    )
+    .await;
+
+    // Nobody has to act, but the sender retries on a doubling timer (5 s … 5 min)
+    // that does not notice the keeper's return: expect minutes, not seconds.
+    keeper.restart().await;
+    await_count_within(alice.dir.path(), replicas, 2, Duration::from_secs(240)).await;
+    // One stored copy per message, never reported as two.
+    await_count(
+        alice.dir.path(),
+        "SELECT max(n) FROM (SELECT count(DISTINCT keeper_tag) n FROM mailbox_replicas GROUP BY job_id)",
+        1,
+    )
+    .await;
+    alice.stop().await;
+    bob.restart().await;
+    await_count_within(
+        bob.dir.path(),
+        "SELECT count(*) FROM messages",
+        3,
+        Duration::from_secs(120),
+    )
+    .await;
+    // The receipt must reach the keeper before the recipient leaves: with both
+    // of them gone, nobody else could tell the sender.
+    let acks = || {
+        rusqlite::Connection::open(keeper.dir.path().join("keeper.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM keeper_records WHERE acknowledged=1", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    timeout(Duration::from_secs(60), async {
+        while acks() < 2 {
+            sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .expect("recipient receipts were not stored by the keeper");
+    bob.stop().await;
+    // Only every other retry asks for the receipt, so by now that can be more
+    // than four minutes away. Skip the wait, not the mechanism.
+    rusqlite::Connection::open(alice.dir.path().join("messages.db"))
+        .unwrap()
+        .execute("UPDATE mailbox_jobs SET attempts=1,next_attempt=0", [])
+        .unwrap();
+    alice.restart().await;
+    await_count_within(
+        alice.dir.path(),
+        "SELECT count(*) FROM outbox",
+        0,
+        Duration::from_secs(120),
+    )
+    .await;
+    bob.restart().await;
+    sleep(Duration::from_secs(6)).await;
+    await_count(bob.dir.path(), "SELECT count(*) FROM messages", 3).await;
+}
+
+/// A contact that has just gone offline leaves the previous message in a retry
+/// pause. A message written during that pause used to stay unencrypted, and so
+/// never reached the keeper until both people were online at once.
+#[tokio::test]
+async fn message_written_during_a_retry_pause_still_reaches_the_keeper() {
+    let keeper = Server::new(true).await;
+    let mut alice = Server::new(false).await;
+    let mut bob = Server::new(false).await;
+    alice.keepers = vec![keeper.address().await.to_string()];
+    alice.restart().await;
+    alice
+        .tx
+        .send(NodeCommand::Connect(bob.address().await))
+        .await
+        .unwrap();
+    send_text(&alice, bob.identity.peer_id(), "warm".into()).await;
+    await_count(bob.dir.path(), "SELECT count(*) FROM messages", 1).await;
+    await_count(alice.dir.path(), "SELECT count(*) FROM outbox", 0).await;
+    bob.stop().await;
+    send_text(&alice, bob.identity.peer_id(), "first".into()).await;
+    let replicas = "SELECT count(*) FROM mailbox_replicas";
+    await_count(alice.dir.path(), replicas, 1).await;
+    let db = rusqlite::Connection::open(alice.dir.path().join("messages.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute(
+        "UPDATE dm_deliveries SET next_attempt_at=?1 WHERE state!='acknowledged'",
+        [now() + 5],
+    )
+    .unwrap();
+    send_text(&alice, bob.identity.peer_id(), "second".into()).await;
+    await_count_within(alice.dir.path(), replicas, 2, Duration::from_secs(60)).await;
+}

@@ -1,0 +1,88 @@
+{
+  "builtAtMoscow": "2026-12-16T01:06:02.669249+03:00",
+  "sourceRoot": "E:\\__Qwen1\\ME55",
+  "baseCommit": "f429187119d89c348100971cfad84a5bc3758e9b",
+  "workingTree": "dirty, fixes not committed",
+  "features": [
+    "gui",
+    "browser-tls",
+    "https-transport",
+    "tauri/custom-protocol"
+  ],
+  "buildExitCodes": {
+    "windows": 0,
+    "android": 0
+  },
+  "sourceInputs": "source-inputs.json",
+  "sourceNormalization": [],
+  "windows": {
+    "path": "Windows/ME55AGUI.exe",
+    "size": 27196416,
+    "sha256": "b8c4646e56b2d99defc558d6fff076a51467c94e4735ab9d36eed3c7082660ae",
+    "architecture": "x86_64",
+    "subsystem": "Windows GUI",
+    "commands": {
+      "get_group_message_page": true,
+      "retry_message": true
+    },
+    "downloadFileName": "ME55AGUI.exe",
+    "authenticode": "NotSigned"
+  },
+  "android": {
+    "path": "Android/ME55-fixed-arm64-x86_64.apk",
+    "size": 41539305,
+    "sha256": "39def9c5b1d4e6a0433e9be7cb849b0e2a840ba415651c9d330136c25b7e0729",
+    "zip_crc": "PASS",
+    "libraries": {
+      "arm64-v8a": {
+        "machine": 183,
+        "load_alignments": [
+          16384,
+          16384,
+          16384,
+          16384
+        ],
+        "sha256": "e8a2a1fe84f78358c2f6aac221e310a404b2033762d0ea362ebd58e0259c6001",
+        "size": 18426648
+      },
+      "x86_64": {
+        "machine": 62,
+        "load_alignments": [
+          16384,
+          16384,
+          16384,
+          16384
+        ],
+        "sha256": "fb5916091f9e88a305703a56c9f87e1dd84ad544c44e7838a0a0f2aedf018502",
+        "size": 20592056
+      }
+    },
+    "signingCertificateSha256": "64cb683bc34d79f82ce59d60afbb9d01c06cafacec964e6c3478282a581b788e",
+    "previousSignerMatches": true,
+    "zipalign16KB": "PASS",
+    "package": "network.me55.app",
+    "minimumSdk": 24,
+    "targetSdk": 36,
+    "debuggable": false,
+    "serviceExported": false,
+    "downloadFileName": "ME55-fixed-arm64-x86_64.apk",
+    "startupVerification": "FAIL: reproduced dlopen missing C++ STL symbols, 2026-12-16",
+    "releaseStatus": "SUPERSEDED_BY_VERIFIED_STARTUP_FIX",
+    "replacementFileName": "ME55-startup-fix-arm64-x86_64.apk",
+    "replacementSha256": "7ccc6a3e60f29dc5d85f6fc987186d504fe77bc7dbf6b746c872dacb2ac7cf66"
+  },
+  "windowsSmoke": {
+    "status": "PASS",
+    "noDefaultBootstrap": true,
+    "transport": "https-only",
+    "realProfileTouched": false,
+    "alive": true,
+    "windowTitle": "ME55 Messenger",
+    "responding": true,
+    "databaseCreated": true,
+    "webviewChildren": 1,
+    "forcedCleanup": false
+  },
+  "physicalAndroidTest": "NOT_RUN",
+  "serverDeployment": "NOT_RUN"
+}

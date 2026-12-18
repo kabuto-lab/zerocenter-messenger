@@ -22,6 +22,8 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
+#[cfg(feature = "browser-tls")]
+mod browser;
 pub mod byte_stream;
 mod deadline;
 pub mod error;

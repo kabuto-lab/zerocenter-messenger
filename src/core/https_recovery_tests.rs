@@ -7,7 +7,7 @@ use crate::crypto::{
     ratchet::{EstablishmentSuite, RatchetState},
 };
 use crate::network::bootstrap::{
-    hardening_tests::{http, LabTls, TlsFixture},
+    hardening_tests::{http, LabTls, TlsFixture, UNRESOLVABLE_HOST},
     ManifestSource,
 };
 use crate::network::{https_transport::DEFAULT_WSS_PATH, TransportPolicy};
@@ -568,6 +568,11 @@ struct Relay {
 }
 impl Relay {
     async fn new(tls: &LabTls, enabled: bool) -> Self {
+        Self::named(tls, enabled, "localhost").await
+    }
+
+    /// `host` is the public name the relay gives out with each reservation.
+    async fn named(tls: &LabTls, enabled: bool, host: &str) -> Self {
         let profile = Profile::new(tls, true);
         let mut node = profile.pending().await;
         node.start().await.unwrap();
@@ -593,7 +598,7 @@ impl Relay {
             .unwrap();
         let proxy = Proxy::new(Some(port), enabled).await;
         let public = Multiaddr::empty()
-            .with(Protocol::Dns4("localhost".into()))
+            .with(Protocol::Dns4(host.to_owned().into()))
             .with(Protocol::Tcp(proxy.port))
             .with(Protocol::Wss(DEFAULT_WSS_PATH.into()))
             .with(Protocol::P2p(profile.peer));
@@ -1237,4 +1242,235 @@ async fn lost_applied_after_receiver_commit_survives_both_cold_restarts_without_
     gate.cut().await;
     eprintln!("F06 lost Applied PASS: both cold profiles retained identities/hybrid sessions/exact wire_sha256={}/expiry={}; receipt replay ACKed once with original history id, no repair, all {} carriers TLS-first, active sockets=0",
         hex::encode(Sha256::digest(&original.bytes)), original.created + original.ttl, bytes.len());
+}
+
+fn endpoint_of(relay: &Relay) -> crate::network::bootstrap::HttpsEndpointEntry {
+    serde_json::from_value(json!({"peer_id":relay.node.peer().to_string(),"host":"localhost",
+        "port":relay.proxy.port,"path":DEFAULT_WSS_PATH,"roles":["relay","bootstrap"]}))
+    .unwrap()
+}
+
+/// Signed list naming one ingress that expires `lifetime` seconds from now.
+async fn short_lived_manifest(relay: &Relay, raw: &Proxy, lifetime: i64) -> TlsFixture {
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let now = crate::network::bootstrap::unix_now();
+    let body = serde_json::to_vec(&json!({"version":1,"issued_at":now-5,"expires_at":now+lifetime,
+        "bootstraps":[{"multiaddr":format!("/ip4/127.0.0.1/tcp/{}/p2p/{}",raw.port,relay.node.peer())}],
+        "https_endpoints":[{"peer_id":relay.node.peer().to_string(),"host":"localhost",
+            "port":relay.proxy.port,"path":DEFAULT_WSS_PATH,"roles":["relay","bootstrap"]}]}))
+    .unwrap();
+    TlsFixture::start(
+        vec![http(&body), http(&key.sign(&body).to_bytes())],
+        key.verifying_key().to_bytes(),
+        None,
+    )
+    .await
+}
+
+async fn exchange(alice: &Node, bob: &Node, label: &str) {
+    let text = format!("C1 {label} from alice");
+    let (history, _) = alice.send(bob.peer(), &text).await;
+    alice.acked(bob, history, &text).await;
+    let text = format!("C1 {label} from bob");
+    let (history, _) = bob.send(alice.peer(), &text).await;
+    bob.acked(alice, history, &text).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_either_of_two_ingresses_neither_loses_nor_duplicates_messages() {
+    let tls = LabTls::new();
+    let first = Relay::new(&tls, true).await;
+    let second = Relay::new(&tls, true).await;
+    let raw = Proxy::new(None, false).await;
+    let source = manifest(&[&first, &second], &raw, 2).await;
+    let alice = Profile::new(&tls, false).start(&source).await;
+    let bob = Profile::new(&tls, false).start(&source).await;
+    for relay in [&first, &second] {
+        alice.reserved(relay.node.peer()).await;
+        bob.reserved(relay.node.peer()).await;
+    }
+    warm(&alice, &bob).await;
+    for (lost, label) in [(&first, "first ingress lost"), (&second, "second ingress lost")] {
+        // Queue while the carrier is being cut, so the message has to cross it.
+        let text = format!("C1 in flight while {label}");
+        let cut = lost.proxy.cut();
+        let (history, _) = alice.send(bob.peer(), &text).await;
+        cut.await;
+        alice.disconnected(lost.node.peer()).await;
+        bob.disconnected(lost.node.peer()).await;
+        alice.acked(&bob, history, &text).await;
+        exchange(&alice, &bob, label).await;
+        lost.proxy.restore();
+        alice.reserved(lost.node.peer()).await;
+        bob.reserved(lost.node.peer()).await;
+    }
+    // `acked` proves exactly one copy at that moment; late retries through the
+    // restored ingress must not add another one afterwards.
+    sleep(Duration::from_secs(6)).await;
+    for (node, peer) in [(&alice, bob.peer()), (&bob, alice.peer())] {
+        let rows = node.messages(peer).await;
+        let unique: std::collections::HashSet<_> =
+            rows.iter().map(|row| (row.is_own, row.content.clone())).collect();
+        assert_eq!(rows.len(), unique.len(), "duplicate history row");
+        assert_eq!(rows.len(), 8, "lost or extra message");
+    }
+    assert_eq!(raw.attempts(), 0, "opened direct TCP");
+    first.proxy.assert_tls();
+    second.proxy.assert_tls();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unusable_signed_list_falls_back_to_built_in_ingresses_and_never_to_direct_tcp() {
+    let tls = LabTls::new();
+    // One of the two compiled-in ingresses is down from the start.
+    let down = Relay::new(&tls, false).await;
+    let up = Relay::new(&tls, true).await;
+    let raw = Proxy::new(None, false).await;
+    let expired = short_lived_manifest(&down, &raw, -1).await;
+    let missing = TlsFixture::start(
+        vec![b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()],
+        expired.source.pinned,
+        None,
+    )
+    .await;
+    let mut nodes = Vec::new();
+    for (server, stored) in [(&expired, None), (&missing, Some(&b"damaged stored list"[..]))] {
+        let profile = Profile::new(&tls, false);
+        if let Some(stored) = stored {
+            let path = profile.dir.path().join(crate::network::bootstrap::MANIFEST_CACHE_FILE);
+            std::fs::write(path, stored).unwrap();
+        }
+        let mut source = server.source.clone();
+        source.built_in = vec![endpoint_of(&down), endpoint_of(&up)];
+        let mut node = profile.pending().await;
+        node.start_with_manifest_source(ManifestSource::Lab(source)).await.unwrap();
+        nodes.push(Node::run(profile, node, CircuitEvents::default()));
+    }
+    let (alice, bob) = (&nodes[0], &nodes[1]);
+    alice.reserved(up.node.peer()).await;
+    bob.reserved(up.node.peer()).await;
+    let status = alice.status().await;
+    assert_eq!(status.server_list, super::ServerListSource::BuiltIn);
+    assert_eq!(status.server_list_expires_at, None);
+    exchange(alice, bob, "built-in ingress").await;
+    assert_eq!(raw.attempts(), 0, "opened direct TCP");
+    up.proxy.assert_tls();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_list_expiring_while_running_hands_over_to_built_in_ingress_without_restart() {
+    let tls = LabTls::new();
+    let signed = Relay::new(&tls, true).await;
+    let built_in = Relay::new(&tls, true).await;
+    let raw = Proxy::new(None, false).await;
+    let mut nodes = Vec::new();
+    let mut fixtures = Vec::new();
+    for _ in 0..2 {
+        let fixture = short_lived_manifest(&signed, &raw, 25).await;
+        let mut source = fixture.source.clone();
+        source.built_in = vec![endpoint_of(&built_in)];
+        let profile = Profile::new(&tls, false);
+        let mut node = profile.pending().await;
+        node.start_with_manifest_source(ManifestSource::Lab(source)).await.unwrap();
+        nodes.push(Node::run(profile, node, CircuitEvents::default()));
+        fixtures.push(fixture);
+    }
+    let (alice, bob) = (&nodes[0], &nodes[1]);
+    alice.reserved(signed.node.peer()).await;
+    bob.reserved(signed.node.peer()).await;
+    let status = alice.status().await;
+    assert_eq!(status.server_list, super::ServerListSource::Signed);
+    assert!(status.server_list_expires_at.is_some());
+    assert_eq!(built_in.proxy.attempts(), 0, "built-in used while a signed list is valid");
+    exchange(alice, bob, "before expiry").await;
+    for node in [alice, bob] {
+        node.reserved(built_in.node.peer()).await;
+        assert_eq!(node.status().await.server_list, super::ServerListSource::BuiltIn);
+    }
+    // The expired grant is void: the node must not dial that ingress again.
+    signed.proxy.cut().await;
+    let attempts = signed.proxy.attempts();
+    exchange(alice, bob, "after expiry").await;
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(signed.proxy.attempts(), attempts, "dialed an expired signed route");
+    assert_eq!(raw.attempts(), 0, "opened direct TCP");
+}
+
+/// Signed list with one ingress whose name DNS cannot resolve.
+async fn unresolvable_manifest(
+    peer: PeerId, host: &str, port: u16, raw: &Proxy, fallback: &[&str],
+) -> TlsFixture {
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let now = crate::network::bootstrap::unix_now();
+    let body = serde_json::to_vec(&json!({"version":1,"issued_at":now-5,"expires_at":now+600,
+        "bootstraps":[{"multiaddr":format!("/ip4/127.0.0.1/tcp/{}/p2p/{peer}",raw.port)}],
+        "https_endpoints":[{"peer_id":peer.to_string(),"host":host,"port":port,
+            "path":DEFAULT_WSS_PATH,"roles":["relay","bootstrap"],"fallback_ipv4":fallback}]}))
+    .unwrap();
+    TlsFixture::start(
+        vec![http(&body), http(&key.sign(&body).to_bytes())],
+        key.verifying_key().to_bytes(),
+        None,
+    )
+    .await
+}
+
+async fn start_from(tls: &LabTls, fixture: &TlsFixture) -> Node {
+    let profile = Profile::new(tls, false);
+    let mut node = profile.pending().await;
+    let source = ManifestSource::Lab(fixture.source.clone());
+    node.start_with_manifest_source(source).await.unwrap();
+    Node::run(profile, node, CircuitEvents::default())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unresolvable_ingress_is_reached_through_its_signed_address() {
+    let tls = LabTls::new();
+    let relay = Relay::named(&tls, true, UNRESOLVABLE_HOST).await;
+    let raw = Proxy::new(None, false).await;
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        let fixture = unresolvable_manifest(
+            relay.node.peer(), UNRESOLVABLE_HOST, relay.proxy.port, &raw, &["127.0.0.1"],
+        )
+        .await;
+        nodes.push(start_from(&tls, &fixture).await);
+    }
+    let (alice, bob) = (&nodes[0], &nodes[1]);
+    alice.reserved(relay.node.peer()).await;
+    bob.reserved(relay.node.peer()).await;
+    exchange(alice, bob, "signed address").await;
+    assert_eq!(raw.attempts(), 0, "opened direct TCP");
+    relay.proxy.assert_tls();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_address_does_not_relax_the_name_or_the_peer_identity() {
+    let tls = LabTls::new();
+    let raw = Proxy::new(None, false).await;
+    let expected = crate::core::Identity::generate().peer_id();
+    // A certificate for another name, then the right name with another PeerId.
+    for wrong_name in [true, false] {
+        let relay = Relay::new(&tls, true).await;
+        let (peer, host) = if wrong_name {
+            (relay.node.peer(), "other.me55-lab.invalid")
+        } else {
+            (expected, UNRESOLVABLE_HOST)
+        };
+        let fixture =
+            unresolvable_manifest(peer, host, relay.proxy.port, &raw, &["127.0.0.1"]).await;
+        let client = start_from(&tls, &fixture).await;
+        timeout(LIMIT, async {
+            while relay.proxy.attempts() == 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("signed address was never tried");
+        sleep(Duration::from_secs(3)).await;
+        assert!(client.peers().await.is_empty(), "wrong_name={wrong_name}");
+        assert_eq!(client.status().await.relay_reservations, 0, "wrong_name={wrong_name}");
+        relay.proxy.assert_tls();
+    }
+    assert_eq!(raw.attempts(), 0, "opened direct TCP");
 }

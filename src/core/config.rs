@@ -4,8 +4,10 @@ use std::path::PathBuf;
 
 /// Shared desktop/mobile fallback. Reachability is recovered at runtime;
 /// this address is not a claim of operator availability or bootstrap trust.
+/// The same list names the default mailbox keepers. With one entry there is one
+/// stored copy of an offline message, not two: while that keeper is down,
+/// messages wait in the sender's outbox.
 pub const DEFAULT_RELAYS: &[&str] = &[
-    "/ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9",
     "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
 ];
 
@@ -56,8 +58,8 @@ pub struct Config {
     /// Explicit durable storage service; ordinary clients never enable it.
     #[serde(default)]
     pub enable_mailbox_keeper: bool,
-    /// Explicitly trusted mailbox peers. Empty uses the two public fallbacks only
-    /// with default bootstrap enabled; PEX never supplies keeper authority.
+    /// Explicitly trusted mailbox peers. Empty uses the public fallback keepers
+    /// only with default bootstrap enabled; PEX never supplies keeper authority.
     #[serde(default)]
     pub mailbox_keepers: Vec<String>,
 
@@ -191,8 +193,10 @@ impl Config {
                 },
             )?;
             match crate::network::admission::classify(&external) {
-                crate::network::admission::AddrClass::Wss { host, path: public_path, peer: Some(_), .. } => {
-                    anyhow::ensure!(public_path == path.as_ref(), "public WSS path must match ingress path");
+                crate::network::admission::AddrClass::Wss { host, peer: Some(_), .. } => {
+                    // A reverse proxy may rewrite several public aliases to
+                    // one loopback backend. Admission above still validates
+                    // the full canonical public route; node startup pins PeerId.
                     let host = host.to_ascii_lowercase();
                     anyhow::ensure!(self.https_lab_ports || (host != "localhost" && !host.ends_with(".localhost")), "localhost advertisement is lab-only");
                 }
@@ -200,6 +204,26 @@ impl Config {
             }
         }
         Ok(Some(address))
+    }
+
+    /// Remove revoked identities from explicitly configured routes (command line
+    /// or saved settings) and return what was removed, so the caller can say so.
+    /// A list that becomes empty falls back to normal discovery, if enabled.
+    pub fn remove_revoked_peers(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        for list in [&mut self.bootstrap_nodes, &mut self.relay_addrs, &mut self.mailbox_keepers] {
+            list.retain(|value| {
+                // Malformed values are reported by their own validation later.
+                let revoked = value.parse().is_ok_and(|address| {
+                    crate::network::bootstrap::revocation::ensure_address_allowed(&address).is_err()
+                });
+                if revoked && !removed.contains(value) {
+                    removed.push(value.clone());
+                }
+                !revoked
+            });
+        }
+        removed
     }
 
     pub fn effective_mailbox_keepers(&self) -> Vec<String> {
@@ -253,6 +277,35 @@ impl Config {
 #[cfg(test)]
 mod hc12_lab_config_tests {
     use super::*;
+
+    #[cfg(feature = "https-transport")]
+    #[test]
+    fn public_proxy_aliases_work_without_weakening_ingress_admission() {
+        let peer = libp2p::PeerId::random();
+        let mut config = Config {
+            enable_relay_server: true,
+            https_ingress_listen: Some("/ip4/127.0.0.1/tcp/9081/ws/me55/transport/v1".into()),
+            https_external_addrs: vec![
+                format!("/dns4/relay.example.test/tcp/443/wss/live/updates/p2p/{peer}"),
+                format!("/dns4/relay.example.test/tcp/443/wss/me55/transport/v1/p2p/{peer}"),
+            ],
+            ..Config::default()
+        };
+        // Use the canonical multiaddr encoder for paths containing slashes.
+        use libp2p::{Multiaddr, multiaddr::Protocol};
+        config.https_ingress_listen = Some(Multiaddr::empty()
+            .with(Protocol::Ip4([127,0,0,1].into())).with(Protocol::Tcp(9081))
+            .with(Protocol::Ws("/me55/transport/v1".into())).to_string());
+        config.https_external_addrs = ["/live/updates", "/me55/transport/v1"].iter().map(|path|
+            Multiaddr::empty().with(Protocol::Dns4("relay.example.test".into()))
+                .with(Protocol::Tcp(443)).with(Protocol::Wss((*path).into()))
+                .with(Protocol::P2p(peer)).to_string()).collect();
+        assert!(config.validated_https_ingress().unwrap().is_some());
+        config.https_external_addrs = vec![format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}")];
+        assert!(config.validated_https_ingress().is_err());
+        config.https_ingress_listen = Some("/ip4/0.0.0.0/tcp/9081/ws".into());
+        assert!(config.validated_https_ingress().is_err());
+    }
 
     #[test]
     fn lab_tls_and_ports_cannot_be_injected_via_config_json() {

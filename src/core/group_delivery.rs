@@ -36,28 +36,14 @@ impl P2PNode {
     }
 
     pub(super) fn durable_group_send(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        group: crate::protocol::GroupId,
-        content: &str,
-    ) {
-        let result = self
-            .message_store
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("message store unavailable"))
-            .and_then(|store| {
-                store.queue_group_message(
-                    &group,
-                    &self.peer_id().to_bytes(),
-                    content.as_bytes(),
-                    self.identity.keypair(),
-                    unix_seconds_now() + 7 * 24 * 3600,
-                )
-            });
-        match result {
-            Ok(_) => self.kick_group_deliveries(swarm),
-            Err(e) => warn!("Group send was not committed: {}", e),
-        }
+        &mut self, swarm: &mut Swarm<Behaviour>, group: crate::protocol::GroupId, content: &str,
+    ) -> Result<()> {
+        let store = self.message_store.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("message store unavailable"))?;
+        store.queue_group_message(&group, &self.peer_id().to_bytes(), content.as_bytes(),
+            self.identity.keypair(), unix_seconds_now() + 7 * 24 * 3600)?;
+        self.kick_group_deliveries(swarm);
+        Ok(())
     }
 
     pub(super) fn durable_group_intent(
@@ -113,39 +99,20 @@ impl P2PNode {
     }
 
     pub(super) fn durable_group_create(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        name: String,
-        mut members: Vec<PeerId>,
-    ) {
-        if name.trim().is_empty() || name.len() > 1024 || members.len() > 255 {
-            warn!("Invalid group name or member count");
-            return;
-        }
+        &mut self, swarm: &mut Swarm<Behaviour>, name: String, mut members: Vec<PeerId>,
+    ) -> Result<()> {
+        anyhow::ensure!(!name.trim().is_empty() && name.len() <= 1024 && members.len() <= 255,
+            "Invalid group name or member count");
         let me = self.peer_id();
-        if !members.contains(&me) {
-            members.push(me);
-        }
+        if !members.contains(&me) { members.push(me); }
         let mut member_bytes: Vec<_> = members.iter().map(|peer| peer.to_bytes()).collect();
-        member_bytes.sort();
-        member_bytes.dedup();
+        member_bytes.sort(); member_bytes.dedup();
         let mut group = [0; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut group);
-        match crate::protocol::GroupControl::new_create_group(
-            group,
-            name,
-            me.to_bytes(),
-            member_bytes,
-            0,
-            self.identity.keypair(),
-        ) {
-            Ok(ctrl) => {
-                if let Err(e) = self.commit_group_command(swarm, ctrl) {
-                    warn!("Group creation was not committed: {}", e);
-                }
-            }
-            Err(e) => warn!("Cannot sign group invitation: {}", e),
-        }
+        let ctrl = crate::protocol::GroupControl::new_create_group(
+            group, name, me.to_bytes(), member_bytes, 0, self.identity.keypair(),
+        )?;
+        self.commit_group_command(swarm, ctrl)
     }
 
     pub(super) fn durable_group_change(
@@ -187,32 +154,18 @@ impl P2PNode {
     }
 
     pub(super) fn durable_group_leave(
-        &mut self,
-        swarm: &mut Swarm<Behaviour>,
-        group: crate::protocol::GroupId,
-    ) {
-        let Some(store) = &self.message_store else {
-            return;
-        };
-        let Ok(Some(row)) = store.group_get(&group) else {
-            return;
-        };
-        match crate::protocol::GroupControl::new_leave(
-            group,
-            self.peer_id().to_bytes(),
-            row.epoch,
-            self.identity.keypair(),
-        ) {
-            Ok(ctrl) => {
-                if let Err(e) = self.commit_group_command(swarm, ctrl) {
-                    warn!("Group leave was not committed: {}", e);
-                }
-            }
-            Err(e) => warn!("Cannot sign group leave: {}", e),
-        }
-        // Retain the founder/epoch tombstone: forgetting metadata would let an
-        // old invitation silently undo a committed leave.
+        &mut self, swarm: &mut Swarm<Behaviour>, group: crate::protocol::GroupId,
+    ) -> Result<()> {
+        let store = self.message_store.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("message store unavailable"))?;
+        let row = store.group_get(&group)?.ok_or_else(|| anyhow::anyhow!("unknown group"))?;
+        let ctrl = crate::protocol::GroupControl::new_leave(
+            group, self.peer_id().to_bytes(), row.epoch, self.identity.keypair(),
+        )?;
+        // Keep the founder/epoch tombstone: an old invitation must not undo leave.
+        self.commit_group_command(swarm, ctrl)
     }
+
 }
 
 #[cfg(test)]

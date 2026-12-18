@@ -76,14 +76,15 @@ async function harness() {
     cleanup:()=>({unlistened,cleared})};
 }
 
-(async()=>{
+module.exports={harness,status,view};
+if(require.main===module)(async()=>{
   let count=0;
   async function test(name,fn){await fn();count++;console.log('PASS '+name);}
   await test('saved HTTPS is distinct from effective Legacy; routes and errors are escaped',async()=>{
     const h=await harness();h.setView(view('https_only'));
     await h.run('openTransportSettings()');
     assert.match(h.html(),/value="https_only" checked/);
-    assert.match(h.html(),/Текущий способ соединения<\/span><strong>Обычное соединение/);
+    assert.match(h.html(),/Текущий способ соединения<\/span><strong>Прямое/);
     h.state().status=status({transport_policy:'https_only',strict_active:true,transport_degraded:true,transport_error:'tls_certificate_invalid',listen_addresses:['<img onerror=x>/p2p-circuit']});
     h.run('renderTransportSheet()');
     assert.match(h.html(),/Сертификат HTTPS-сервера не прошёл проверку/);
@@ -127,9 +128,9 @@ async function harness() {
   });
   await test('feature-off HTTPS cannot be submitted',async()=>{
     const h=await harness();h.setView(view('legacy',{https_supported:false}));await h.run('openTransportSettings()');
-    assert.match(h.html(),/В этой сборке HTTPS недоступен/);
+    assert.match(h.html(),/В этой сборке режим «Через веб» недоступен/);
     const {form,error}=h.form();h.context.form=form;await h.run('submitForm(form)');
-    assert.match(error.textContent,/HTTPS недоступен/);assert.equal(h.calls.filter(c=>c.command==='set_transport_settings').length,0);
+    assert.match(error.textContent,/режим «Через веб» недоступен/);assert.equal(h.calls.filter(c=>c.command==='set_transport_settings').length,0);
   });
   await test('corrupt settings require an explicit new choice and preserve the failed profile',async()=>{
     const h=await harness();h.state().status=null;h.state().runtime={phase:'failed',generation:1};h.state().drafts.set('d:friend','keep me');

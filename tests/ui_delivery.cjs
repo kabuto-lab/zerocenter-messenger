@@ -1,0 +1,64 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {harness}=require('./ui_transport.cjs');
+
+(async()=>{
+  const h=await harness();
+  const now=Math.floor(Date.now()/1000);
+  const message={id:7,is_own:true,content:'original text',timestamp:now,expires_at:now+3600,
+    delivery:{state:'failed',expires_at:now+3600,error_code:'retry_exhausted'}};
+  h.context.message=message;
+  let html=h.run('messageDelivery(message)');
+  assert.match(html,/Получение не подтверждено/);
+  assert.match(html,/data-action="retry-message"/);
+  assert.doesNotMatch(html,/прочитано|Доставлено/);
+  message.delivery.state='acknowledged';
+  html=h.run('messageDelivery(message)');
+  assert.match(html,/Получено устройством/);
+  assert.match(html,/не отметка о прочтении/);
+  assert.doesNotMatch(html,/data-action=/);
+  assert.match(h.run('messageDelivery(message,true)'),/Сохранено на устройстве/);
+  message.delivery={state:'failed',expires_at:now+3600,error_code:'pq_policy_requires_resend'};
+  assert.match(h.run('messageDelivery(message)'),/data-action="prepare-resend"/);
+  message.delivery.expires_at=now-1;
+  assert.doesNotMatch(h.run('messageDelivery(message)'),/data-action=/);
+  message.delivery={state:'<img onerror=x>',expires_at:now+3600,error_code:'<img onerror=x>'};
+  assert.doesNotMatch(h.run('messageDelivery(message)'),/<img/);
+
+  const state=h.state();
+  state.contacts=[{key:'d:friend',id:'friend',name:'Friend',group:false}];
+  state.selected='d:friend';
+  message.delivery={state:'failed',expires_at:now+3600,error_code:'retry_exhausted'};
+  state.histories.set('d:friend',{rows:[message],hasOlder:false});
+  let complete;
+  h.handlers.retry_message=()=>new Promise(resolve=>{complete=resolve;});
+  h.handlers.get_message_page=()=>[];
+  const first=h.run('retryMessage(7)');
+  await Promise.resolve();
+  await h.run('retryMessage(7)');
+  assert.equal(h.calls.filter(c=>c.command==='retry_message').length,1);
+  complete();await first;
+  state.histories.set('d:friend',{rows:[message],hasOlder:false});
+  state.drafts.set('d:friend','keep my unsent draft');
+  await h.run('retryMessage(7,true)');
+  assert.equal(state.drafts.get('d:friend'),'keep my unsent draft');
+  await h.run("action('confirm-delete')");
+  assert.match(h.html(),/Удаление не отменяет отправку/);
+  const groups=await harness();
+  groups.state().groups=[{key:'g:team',id:'team',name:'Team',group:true}];
+  groups.state().selected='g:team';
+  groups.run('renderMessages=()=>{}'); // Isolate the real async page controller.
+  const records=Array.from({length:70},(_,i)=>({id:i+1,timestamp:now,content:String(i+1),is_own:false,expires_at:now+3600}));
+  groups.handlers.get_group_message_page=params=>params.beforeId?records.filter(m=>m.id<params.beforeId).slice(-60):records.slice(-60);
+  await groups.run("loadThread('g:team')");
+  assert.equal(groups.state().histories.get('g:team').rows.length,60);
+  assert.equal(groups.state().histories.get('g:team').hasOlder,true);
+  await groups.run("loadThread('g:team',true)");
+  assert.equal(groups.state().histories.get('g:team').rows.length,70);
+  assert.equal(groups.state().histories.get('g:team').hasOlder,false);
+  const older=groups.calls.filter(c=>c.command==='get_group_message_page').at(-1);
+  assert.equal(older.params.beforeTimestamp,now);assert.equal(older.params.beforeId,11);
+  await groups.run("loadThread('g:team')");
+  assert.equal(groups.state().histories.get('g:team').rows.length,70);
+  console.log('ui_delivery.cjs: PASS actual application statuses, retry deduplication, draft retention and deletion warning; no browser');
+})().catch(error=>{console.error(error);process.exitCode=1;});

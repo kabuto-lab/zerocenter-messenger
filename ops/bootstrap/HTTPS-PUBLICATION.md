@@ -14,6 +14,12 @@ verification. Each endpoint needs 1–4 distinct roles from `bootstrap`, `relay`
 capability by PeerId and limits. Limits: 16 routes, 8 distinct HTTPS peers. Multiple
 routes for one keeper still represent one receipt identity.
 
+Build new manifests with `me55-tools build-manifest` from a node list
+(`ops/https/nodes.example.json`); it applies the client's rules and refuses the
+compromised 45.9.40.37. `manifest-https-46-candidate.UNSIGNED.json` and the example
+above are historical: they still list that server, so never sign or publish them.
+The path may differ per origin; new ones use a neutral path (see ops/https/RUNBOOK.md).
+
 Generate the multiaddr with the typed encoder, never by appending a raw path:
 
 ```text

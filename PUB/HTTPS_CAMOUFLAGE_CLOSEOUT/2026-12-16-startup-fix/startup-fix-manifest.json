@@ -1,0 +1,151 @@
+{
+  "builtAtMoscow": "2026-12-16T01:41:03.240468+03:00",
+  "sourceRoot": "E:\\__Qwen1\\ME55",
+  "baseCommit": "f429187119d89c348100971cfad84a5bc3758e9b",
+  "workingTree": "dirty, fixes not committed",
+  "artifact": {
+    "fileName": "ME55-startup-fix-arm64-x86_64.apk",
+    "sha256": "7ccc6a3e60f29dc5d85f6fc987186d504fe77bc7dbf6b746c872dacb2ac7cf66",
+    "bytes": 44617870
+  },
+  "replacesBrokenApkSha256": "39def9c5b1d4e6a0433e9be7cb849b0e2a840ba415651c9d330136c25b7e0729",
+  "cause": "BoringSSL linked only c++abi; six unresolved C++ STL imports caused dlopen failure",
+  "fix": "full NDK libc++_shared.so linked and bundled for both ABIs",
+  "features": [
+    "gui",
+    "browser-tls",
+    "https-transport",
+    "tauri/custom-protocol"
+  ],
+  "buildExitCode": 0,
+  "certificateSha256": "64cb683bc34d79f82ce59d60afbb9d01c06cafacec964e6c3478282a581b788e",
+  "previousSignerMatches": true,
+  "package": "network.me55.app",
+  "minimumApi": 24,
+  "targetApi": 36,
+  "nativeDependencyClosure": [
+    {
+      "abi": "arm64-v8a",
+      "library": "libc++_shared.so",
+      "dependencies": [
+        "libc.so",
+        "libc++_shared.so",
+        "libdl.so",
+        "libm.so"
+      ],
+      "missingLibraries": [],
+      "unresolvedStrongSymbols": [],
+      "loadAlignments": [
+        16384,
+        16384,
+        16384,
+        16384
+      ],
+      "pass": true
+    },
+    {
+      "abi": "arm64-v8a",
+      "library": "libME55_messenger.so",
+      "dependencies": [
+        "libandroid.so",
+        "libc.so",
+        "libc++_shared.so",
+        "libdl.so",
+        "liblog.so",
+        "libm.so",
+        "libME55_messenger.so"
+      ],
+      "missingLibraries": [],
+      "unresolvedStrongSymbols": [],
+      "loadAlignments": [
+        16384,
+        16384,
+        16384,
+        16384
+      ],
+      "pass": true
+    },
+    {
+      "abi": "x86_64",
+      "library": "libc++_shared.so",
+      "dependencies": [
+        "libc.so",
+        "libc++_shared.so",
+        "libdl.so",
+        "libm.so"
+      ],
+      "missingLibraries": [],
+      "unresolvedStrongSymbols": [],
+      "loadAlignments": [
+        16384,
+        16384,
+        16384,
+        16384
+      ],
+      "pass": true
+    },
+    {
+      "abi": "x86_64",
+      "library": "libME55_messenger.so",
+      "dependencies": [
+        "libandroid.so",
+        "libc.so",
+        "libc++_shared.so",
+        "libdl.so",
+        "liblog.so",
+        "libm.so",
+        "libME55_messenger.so"
+      ],
+      "missingLibraries": [],
+      "unresolvedStrongSymbols": [],
+      "loadAlignments": [
+        16384,
+        16384,
+        16384,
+        16384
+      ],
+      "pass": true
+    }
+  ],
+  "nativeLibraries": {
+    "lib/arm64-v8a/libME55_messenger.so": {
+      "bytes": 18245984,
+      "sha256": "29a93fe5cc649ce919c486c466b988d7c5a81fbdf630424d0a1ba2a496d2cf67"
+    },
+    "lib/arm64-v8a/libc++_shared.so": {
+      "bytes": 1794776,
+      "sha256": "f9992c4ba6b7c5a716e3a202fceb1ce029d6a2b0605838ac6b3219f489dd7970"
+    },
+    "lib/x86_64/libME55_messenger.so": {
+      "bytes": 20415304,
+      "sha256": "8298e4c5cec81f3ab16111e31e5c09b07ea17fed696c2a0a032c528bb2ef24d3"
+    },
+    "lib/x86_64/libc++_shared.so": {
+      "bytes": 1617608,
+      "sha256": "cd110349c4a6d0a3efb4aee6beb1a621e243d2a9bc5566c96fbe0c38c9ca9d39"
+    }
+  },
+  "nativeStartup": {
+    "x86_64": {
+      "abi": "x86_64",
+      "arm64Translation": false,
+      "coldLaunches": 3,
+      "backgroundResumeCycles": 3,
+      "fatalStartupErrors": 0,
+      "status": "PASS",
+      "visualUi": "PASS: chats, groups, contacts and profile controls visible; screenshot inspected"
+    },
+    "arm64-v8a": {
+      "abi": "arm64-v8a",
+      "arm64Translation": true,
+      "coldLaunches": 3,
+      "backgroundResumeCycles": 3,
+      "fatalStartupErrors": 0,
+      "status": "PASS",
+      "visualUi": "PASS: chats screenshot inspected and profile opened by tap; accessibility tree under ARM translation limited"
+    }
+  },
+  "physicalPhoneTest": "NOT_RUN: USB device not connected",
+  "dataPreservation": "updates installed with -r, no uninstall or pm clear; isolated emulator ceDataInode remained 320141",
+  "windowsExe": "unchanged; existing EXE SHA-256 b8c4646e56b2d99defc558d6fff076a51467c94e4735ab9d36eed3c7082660ae"
+}

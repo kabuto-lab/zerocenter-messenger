@@ -13,7 +13,7 @@ if ! mkdir "$RUNDIR/start.lock" 2>/dev/null; then
 fi
 trap 'rmdir "$RUNDIR/start.lock" 2>/dev/null || true' 0
 trap 'exit 1' 1 2 15
-RELAY="/ip4/45.9.40.37/tcp/4001/p2p/12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9"
+RELAY="/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1"
 PORT=8787
 
 NODE_PID=""
@@ -28,7 +28,7 @@ if [ -n "$NODE_PID" ] && kill -0 "$NODE_PID" 2>/dev/null \
 else
   TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
   printf '%s\n' "$TOKEN" > "$RUNDIR/session.token"
-  ME55_WEBBRIDGE_TOKEN="$TOKEN" "$APPDIR/ME55" --profile ut2 --webbridge "$PORT" --relay "$RELAY" \
+  ME55_WEBBRIDGE_TOKEN="$TOKEN" "$APPDIR/ME55" --profile ut2 --webbridge "$PORT" --no-default-bootstrap --bootstrap "$RELAY" --relay "$RELAY" \
     > "$LOGDIR/node.log" 2>&1 &
   NODE_PID=$!
   printf '%s\n' "$NODE_PID" > "$RUNDIR/node.pid"

@@ -1,5 +1,7 @@
 # Rust
 /target/
+/PUB/HTTPS_CAMOUFLAGE_CLOSEOUT/**/*.exe
+/PUB/HTTPS_CAMOUFLAGE_CLOSEOUT/**/*.apk
 **/*.rs.bk
 # NOTE: Cargo.lock is committed for binary crates (reproducible builds).
 

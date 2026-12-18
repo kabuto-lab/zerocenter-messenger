@@ -235,12 +235,6 @@ where
     serde_json::to_value(val).map_err(|e| e.to_string())
 }
 
-/// Fire-and-forget `NodeCommand` (no reply channel); resolves to `null`.
-async fn fire(cmd_tx: &mpsc::Sender<NodeCommand>, cmd: NodeCommand) -> Result<Value, String> {
-    cmd_tx.send(cmd).await.map_err(|e| e.to_string())?;
-    Ok(Value::Null)
-}
-
 // ── method dispatch ─────────────────────────────────────────────────────
 
 async fn handle_method(
@@ -289,6 +283,15 @@ async fn handle_method(
             let gid = parse_gid(params, &["groupId", "group_id"])?;
             query(cmd_tx, |reply| NodeCommand::QueryGroupMessages(gid, reply)).await
         }
+        "get_group_message_page" => {
+            let gid = parse_gid(params, &["groupId", "group_id"])?;
+            let timestamp = params.get("beforeTimestamp").or_else(|| params.get("before_timestamp")).and_then(Value::as_i64);
+            let row_id = params.get("beforeId").or_else(|| params.get("before_id")).and_then(Value::as_i64);
+            if timestamp.is_some() != row_id.is_some() { return Err("Incomplete history cursor".into()); }
+            let (reply, response) = oneshot::channel();
+            cmd_tx.send(NodeCommand::QueryGroupMessagePage(gid, timestamp.zip(row_id), reply)).await.map_err(|e| e.to_string())?;
+            serde_json::to_value(response.await.map_err(|e| e.to_string())??).map_err(|e| e.to_string())
+        }
 
         "send_message" => {
             let peer = parse_peer(params, &["recipient", "peerId", "peer_id"])?;
@@ -301,7 +304,9 @@ async fn handle_method(
         "send_group_message" => {
             let gid = parse_gid(params, &["groupId", "group_id"])?;
             let content = pstr(params, &["content"])?.to_string();
-            fire(cmd_tx, NodeCommand::GroupSend(gid, content)).await
+            let (reply, response) = oneshot::channel();
+            cmd_tx.send(NodeCommand::GroupSendStored(gid, content, reply)).await.map_err(|e| e.to_string())?;
+            response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
         }
 
         "add_contact" => {
@@ -342,7 +347,9 @@ async fn handle_method(
                         .and_then(|s| s.parse::<PeerId>().map_err(|e| format!("invalid member peer id: {e}")))
                 })
                 .collect::<Result<Vec<PeerId>, String>>()?;
-            fire(cmd_tx, NodeCommand::GroupCreate(name, members)).await
+            let (reply, response) = oneshot::channel();
+            cmd_tx.send(NodeCommand::GroupCreateStored(name, members, reply)).await.map_err(|e| e.to_string())?;
+            response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
         }
         "add_group_member" | "remove_group_member" => {
             let gid = parse_gid(params, &["groupId", "group_id"])?;
@@ -354,7 +361,9 @@ async fn handle_method(
         }
         "leave_group" => {
             let gid = parse_gid(params, &["groupId", "group_id"])?;
-            fire(cmd_tx, NodeCommand::GroupLeave(gid)).await
+            let (reply, response) = oneshot::channel();
+            cmd_tx.send(NodeCommand::GroupLeaveStored(gid, reply)).await.map_err(|e| e.to_string())?;
+            response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
         }
 
         other => Err(format!("unknown method '{other}'")),

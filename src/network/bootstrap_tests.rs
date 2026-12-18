@@ -105,7 +105,42 @@ fn keeper_roles_are_explicitly_signed_bounded_and_do_not_follow_pex() {
     assert!(config.effective_mailbox_keepers().is_empty());
     let config = crate::core::Config::default();
     assert!(!config.enable_mailbox_keeper);
-    assert_eq!(config.effective_mailbox_keepers().len(), 2);
+    // One keeper since the former primary was revoked: one copy, not two.
+    assert_eq!(config.effective_mailbox_keepers().len(), 1);
+}
+
+#[test]
+fn signed_fallback_addresses_are_optional_public_bounded_and_covered_by_the_signature() {
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let with = |addresses: serde_json::Value| {
+        let mut value = manifest();
+        value["https_endpoints"] = json!([{"peer_id":DEFAULT_HTTPS_ENDPOINTS[0].peer_id,
+            "host":"relay.example","port":443,"roles":["bootstrap","relay"],
+            "fallback_ipv4":addresses}]);
+        value
+    };
+    let good = with(json!(["46.21.250.147"]));
+    let verified = verify(&good, &key).unwrap();
+    let endpoint = &verified.https_endpoints[0];
+    assert_eq!(endpoint.fallback_ipv4, [std::net::Ipv4Addr::new(46, 21, 250, 147)]);
+    // The name, not the address, is what gets dialed and checked by TLS.
+    assert!(endpoint.multiaddr().unwrap().to_string().starts_with("/dns4/relay.example/tcp/443/"));
+    let mut absent = good.clone();
+    absent["https_endpoints"][0].as_object_mut().unwrap().remove("fallback_ipv4");
+    assert!(verify(&absent, &key).unwrap().https_endpoints[0].fallback_ipv4.is_empty());
+    for bad in [
+        json!(["127.0.0.1"]), json!(["192.168.1.5"]), json!(["198.18.9.67"]), json!(["0.0.0.0"]),
+        json!(["46.21.250.147", "46.21.250.147"]), json!(["8.8.8.8", "8.8.4.4", "1.1.1.1"]),
+        json!(["relay.example"]), json!(["2a00:1450::1"]), json!("46.21.250.147"),
+    ] {
+        assert!(verify(&with(bad.clone()), &key).is_err(), "{bad}");
+    }
+    // Replacing the address invalidates the owner's signature.
+    let signature = key.sign(&serde_json::to_vec(&good).unwrap()).to_bytes();
+    let changed = serde_json::to_vec(&with(json!(["46.21.250.148"]))).unwrap();
+    assert!(
+        verify_manifest_bytes(&changed, &signature, &key.verifying_key().to_bytes(), NOW).is_err()
+    );
 }
 
 #[test]
@@ -151,6 +186,9 @@ pub(crate) struct LabTls {
     pub key: Vec<u8>,
 }
 
+/// Covered by the lab certificate but never resolvable (RFC 6761).
+pub(crate) const UNRESOLVABLE_HOST: &str = "ingress.me55-lab.invalid";
+
 impl LabTls {
     pub fn new() -> Self {
         use rcgen::{
@@ -163,7 +201,7 @@ impl LabTls {
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let ca = params.self_signed(&ca_key).unwrap();
         let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".into(), UNRESOLVABLE_HOST.into()]).unwrap();
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
@@ -221,9 +259,11 @@ impl TlsFixture {
                 "https://localhost:{}/manifest.json",
                 listener.local_addr().unwrap().port()
             ),
+            mirrors: Vec::new(),
             pinned,
             trust_ders: vec![tls.ca],
             allow_lab_ports: true,
+            built_in: Vec::new(),
         };
         let paths = Arc::new(Mutex::new(Vec::new()));
         let observed = paths.clone();

@@ -2,8 +2,13 @@
 use super::*;
 use crate::network::bootstrap;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
-use rand::Rng;
+use rand::{seq::SliceRandom, Rng};
+use std::num::NonZeroU8;
 use std::time::Instant;
+
+/// Routes tried in parallel for one peer. Enough to step over a silent address
+/// without opening every alternative at once.
+pub(super) const DIAL_CONCURRENCY: NonZeroU8 = NonZeroU8::MIN.saturating_add(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SeedTier {
@@ -39,6 +44,8 @@ impl Seed {
 
 pub(super) struct SeedRecovery {
     seeds: Vec<Seed>,
+    max_active: usize,
+    max_started_per_tick: usize,
 }
 
 impl SeedRecovery {
@@ -84,7 +91,32 @@ impl SeedRecovery {
                 warn!("Seed peer limit reached; lower-ranked candidate deferred until next discovery refresh");
             }
         }
-        Self { seeds }
+        Self { seeds, max_active: 4, max_started_per_tick: 4 }
+    }
+
+    /// HttpsOnly: one new TLS connection per tick and two attempts in flight, so
+    /// a list of several ingresses never turns into a burst of handshakes.
+    pub(super) fn paced(mut self) -> Self {
+        self.max_active = 2;
+        self.max_started_per_tick = 1;
+        self
+    }
+
+    /// Adopt a refreshed candidate list, keeping what is already known about
+    /// peers that stay in it (backoff, health, dials in progress).
+    #[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
+    pub(super) fn replace(&mut self, mut fresh: Self) {
+        for seed in &mut fresh.seeds {
+            if let Some(old) = self.seeds.iter().find(|old| old.peer == seed.peer) {
+                seed.next = old.next;
+                seed.started = old.started;
+                seed.connected_since = old.connected_since;
+                seed.supports_kad = old.supports_kad;
+                seed.failed_once = old.failed_once;
+                seed.failures = old.failures;
+            }
+        }
+        *self = fresh;
     }
 
     pub(super) fn is_seed(&self, peer: PeerId) -> bool {
@@ -154,8 +186,9 @@ impl SeedRecovery {
                     && !(s.supports_kad && swarm.is_connected(&s.peer))
             });
         let mut active = self.seeds.iter().filter(|s| s.started.is_some()).count();
+        let mut started = 0;
         for seed in &mut self.seeds {
-            if active >= 4 {
+            if active >= self.max_active || started >= self.max_started_per_tick {
                 break;
             }
             if swarm.is_connected(&seed.peer) || seed.started.is_some() || now < seed.next {
@@ -178,12 +211,14 @@ impl SeedRecovery {
             }
             let options = DialOpts::peer_id(seed.peer)
                 .addresses(addresses)
+                .override_dial_concurrency_factor(DIAL_CONCURRENCY)
                 .condition(PeerCondition::DisconnectedAndNotDialing)
                 .build();
             match swarm.dial(options) {
                 Ok(()) => {
                     seed.started = Some(now);
                     active += 1;
+                    started += 1;
                     info!("Dialing {:?} bootstrap seed {}", seed.rank, seed.peer);
                 }
                 Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {
@@ -200,6 +235,22 @@ impl SeedRecovery {
     }
 }
 
+/// Where the HttpsOnly routes in use came from. Shown to the user: a stored or
+/// built-in list works, but may miss servers the owner has added since.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerListSource {
+    /// No list applies: Legacy mode, default discovery disabled, or nothing found.
+    #[default]
+    None,
+    /// Signed list downloaded by this run.
+    Signed,
+    /// Signed list from the local copy or a manual import; still in date.
+    Stored,
+    /// Compiled-in ingress, because no valid signed list offered any.
+    BuiltIn,
+}
+
 /// Discovery is prepared before any listener, relay reservation or dial exists.
 /// Keep explicit and signed grants separate so a later startup cannot promote
 /// expired manifest routes to permanent operator authority.
@@ -209,127 +260,283 @@ pub(super) struct PreparedStartup {
     pub(super) keepers: Vec<String>,
     pub(super) explicit: Vec<Multiaddr>,
     pub(super) signed: Vec<Multiaddr>,
+    #[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
     pub(super) signed_expires_at: Option<i64>,
+    pub(super) discovery: Option<Discovery>,
+}
+
+type Discovered = (bootstrap::BootstrapManifest, bootstrap::ManifestOrigin);
+
+const DISCOVERY_RETRY: Duration = Duration::from_secs(15 * 60);
+const DISCOVERY_RETRY_OFFLINE: Duration = Duration::from_secs(2 * 60);
+const DISCOVERY_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
+#[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
+const UNUSABLE_GRACE: Duration = Duration::from_secs(120);
+#[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
+const MAX_RENEWAL_MARGIN_SECS: i64 = 3 * 24 * 3600;
+
+/// Keeps a long-running HttpsOnly node supplied with routes: a list signed for
+/// a limited time runs out, and every server in it may be replaced, while the
+/// node stays up. Healthy nodes do not refetch, so this adds no regular traffic.
+pub(super) struct Discovery {
+    source: bootstrap::ManifestSource,
+    pub(super) list: ServerListSource,
+    pub(super) issued_at: i64,
+    pub(super) expires_at: Option<i64>,
+    next: Instant,
+    attempts: u8,
+    unusable_since: Option<Instant>,
+    task: Option<tokio::task::JoinHandle<Result<Discovered>>>,
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+impl Discovery {
+    fn new(source: bootstrap::ManifestSource) -> Self {
+        let mut discovery = Self {
+            source,
+            list: ServerListSource::None,
+            issued_at: 0,
+            expires_at: None,
+            next: Instant::now(),
+            attempts: 0,
+            unusable_since: None,
+            task: None,
+        };
+        discovery.schedule(Instant::now());
+        discovery
+    }
+
+    fn adopt(&mut self, found: Option<&Discovered>, has_signed_routes: bool) {
+        match found {
+            Some((manifest, origin)) if has_signed_routes => {
+                self.list = match origin {
+                    bootstrap::ManifestOrigin::Mirror => ServerListSource::Signed,
+                    bootstrap::ManifestOrigin::Cache => ServerListSource::Stored,
+                };
+                bootstrap::fallback::publish(manifest);
+                self.issued_at = manifest.issued_at;
+                self.expires_at = Some(manifest.expires_at);
+            }
+            _ => {
+                self.list = if self.source.built_in_endpoints().is_empty() {
+                    ServerListSource::None
+                } else {
+                    ServerListSource::BuiltIn
+                };
+                self.issued_at = 0;
+                self.expires_at = None;
+            }
+        }
+    }
+
+    fn schedule(&mut self, now: Instant) {
+        let base = if self.unusable_since.is_some() {
+            DISCOVERY_RETRY_OFFLINE
+        } else {
+            DISCOVERY_RETRY
+        };
+        let delay = (base * (1 << self.attempts.min(8))).min(DISCOVERY_RETRY_MAX);
+        self.attempts = self.attempts.saturating_add(1);
+        self.next = now + delay.mul_f64(rand::thread_rng().gen_range(1.0..=1.25));
+    }
+
+    /// Track route health and decide whether to ask the mirrors now.
+    #[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
+    fn due(&mut self, now: Instant, unix: i64, usable: bool) -> bool {
+        if usable {
+            self.unusable_since = None;
+        } else if self.unusable_since.is_none() {
+            // Losing every route is a new situation: do not sit out a long delay
+            // left over from an earlier one, but do not ask immediately either.
+            self.unusable_since = Some(now);
+            self.attempts = 0;
+            self.next = self.next.min(now + UNUSABLE_GRACE);
+        }
+        let expiring = self.expires_at.map_or(true, |expiry| {
+            let margin = (expiry.saturating_sub(self.issued_at) / 10).min(MAX_RENEWAL_MARGIN_SECS);
+            expiry.saturating_sub(unix) <= margin
+        });
+        let stranded = self
+            .unusable_since
+            .is_some_and(|since| now.duration_since(since) >= UNUSABLE_GRACE);
+        if !expiring && !stranded {
+            self.attempts = 0;
+            return false;
+        }
+        self.task.is_none() && now >= self.next
+    }
+}
+
+/// HttpsOnly routes by role, from explicit configuration plus one list.
+struct StrictRoutes {
+    candidates: Vec<(SeedTier, String)>,
+    relays: Vec<String>,
+    keepers: Vec<String>,
+    explicit: Vec<Multiaddr>,
+    signed: Vec<Multiaddr>,
+    signed_expires_at: Option<i64>,
 }
 
 impl P2PNode {
+    /// The signed list if it names any HTTPS endpoint, otherwise the compiled-in
+    /// ingress. Both are WSS only: no outcome of discovery opens a raw route.
+    fn strict_routes(
+        &self,
+        manifest: Option<&bootstrap::BootstrapManifest>,
+        source: &bootstrap::ManifestSource,
+    ) -> Result<StrictRoutes> {
+        let policy = self.config.transport_policy;
+        let opts = crate::network::admission::AdmitOpts {
+            allow_non_443: self.config.https_lab_ports,
+            privileged_ingress: false,
+        };
+        let mut routes = StrictRoutes {
+            candidates: self.config.bootstrap_nodes.iter()
+                .map(|value| (SeedTier::Cli, value.clone())).collect(),
+            relays: self.config.effective_relays(),
+            keepers: self.config.effective_mailbox_keepers(),
+            explicit: Vec::new(),
+            signed: Vec::new(),
+            signed_expires_at: None,
+        };
+        for value in self.config.bootstrap_nodes.iter()
+            .chain(&self.config.relay_addrs).chain(&self.config.mailbox_keepers) {
+            let address = bootstrap::seed_address(value)?;
+            crate::network::admission::admit_dial(policy, &address, opts)?;
+            if !routes.explicit.contains(&address) {
+                routes.explicit.push(address);
+            }
+        }
+        if !self.config.use_default_bootstraps {
+            return Ok(routes);
+        }
+        let signed = manifest.filter(|manifest| !manifest.https_endpoints.is_empty());
+        let (mut endpoints, tier) = match signed {
+            Some(manifest) => {
+                routes.signed_expires_at = Some(manifest.expires_at);
+                (manifest.https_endpoints.clone(), SeedTier::Signed)
+            }
+            None => {
+                info!("HttpsOnly: no signed HTTPS endpoint; using built-in owner ingress");
+                (source.built_in_endpoints(), SeedTier::Hardcoded)
+            }
+        };
+        // Spread clients over the ingresses instead of sending all to the first.
+        endpoints.shuffle(&mut rand::thread_rng());
+        for endpoint in endpoints {
+            let address = endpoint.multiaddr()?;
+            crate::network::admission::admit_dial(policy, &address, opts)?;
+            let value = address.to_string();
+            if endpoint.has_role("bootstrap") {
+                routes.candidates.push((tier, value.clone()));
+            }
+            if !self.config.enable_relay_server {
+                if self.config.relay_addrs.is_empty() && endpoint.has_role("relay")
+                    && !routes.relays.contains(&value) {
+                    routes.relays.push(value.clone());
+                }
+                if self.config.mailbox_keepers.is_empty() && endpoint.has_role("mailbox")
+                    && !routes.keepers.contains(&value) {
+                    routes.keepers.push(value);
+                }
+            }
+            if signed.is_some() {
+                routes.signed.push(address);
+            } else if !routes.explicit.contains(&address) {
+                routes.explicit.push(address);
+            }
+        }
+        Ok(routes)
+    }
+
+    fn check_manifest_version(&self, manifest: &bootstrap::BootstrapManifest) -> Result<()> {
+        if bootstrap::check_minimum_version(
+            env!("CARGO_PKG_VERSION"),
+            &manifest.min_client_version,
+            self.config.enforce_min_version,
+        )? {
+            warn!("Client is below signed network minimum (warn-only policy)");
+        }
+        Ok(())
+    }
+
+    /// Signed list from a mirror or the local copy. `Err` only for an enforced
+    /// minimum version, which must stop the network start, not skip one source.
+    /// `&mut self` keeps the future `Send`: a node is not `Sync`.
+    async fn discover_manifest(
+        &mut self,
+        source: &bootstrap::ManifestSource,
+    ) -> Result<Option<Discovered>> {
+        if !self.config.use_default_bootstraps {
+            return Ok(None);
+        }
+        match bootstrap::discover(source, &self.config.data_dir).await {
+            Ok(found) => {
+                self.check_manifest_version(&found.0)?;
+                Ok(Some(found))
+            }
+            Err(e) => {
+                info!("Signed bootstrap manifest unavailable: {:#}", e);
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) async fn load_bootstrap_seeds(
         &mut self,
         source: &bootstrap::ManifestSource,
     ) -> Result<PreparedStartup> {
-        let strict = self.config.transport_policy.rejects_raw_p2p();
-        let mut explicit = Vec::new();
-        if strict {
-            for value in self.config.bootstrap_nodes.iter()
-                .chain(&self.config.relay_addrs).chain(&self.config.mailbox_keepers) {
-                let address = bootstrap::seed_address(value)?;
-                crate::network::admission::admit_dial(
-                    self.config.transport_policy, &address,
-                    crate::network::admission::AdmitOpts {
-                        allow_non_443: self.config.https_lab_ports,
-                        privileged_ingress: false,
-                    },
-                )?;
-                if !explicit.contains(&address) {
-                    explicit.push(address);
-                }
-            }
+        let found = self.discover_manifest(source).await?;
+        if self.config.transport_policy.rejects_raw_p2p() {
+            let routes = self.strict_routes(found.as_ref().map(|(manifest, _)| manifest), source)?;
+            let discovery = self.config.use_default_bootstraps.then(|| {
+                let mut discovery = Discovery::new(source.clone());
+                discovery.adopt(found.as_ref(), !routes.signed.is_empty());
+                discovery
+            });
+            return Ok(PreparedStartup {
+                seeds: SeedRecovery::new(routes.candidates).paced(),
+                relays: routes.relays,
+                keepers: routes.keepers,
+                explicit: routes.explicit,
+                signed: routes.signed,
+                signed_expires_at: routes.signed_expires_at,
+                discovery,
+            });
         }
-        let mut relays = self.config.effective_relays();
+
+        let relays = self.config.effective_relays();
         let mut keepers = self.config.effective_mailbox_keepers();
-        let mut signed = Vec::new();
-        let mut signed_expires_at = None;
         let mut candidates: Vec<_> = self
             .config
             .bootstrap_nodes
             .iter()
             .map(|s| (SeedTier::Cli, s.clone()))
             .collect();
+        if let Some((manifest, _)) = found {
+            if self.config.mailbox_keepers.is_empty()
+                && !self.config.enable_relay_server
+                && !manifest.roles.is_empty() {
+                keepers = manifest.roles.into_iter().map(|role| role.multiaddr).collect();
+            }
+            candidates.extend(manifest.bootstraps.into_iter()
+                .map(|entry| (SeedTier::Signed, entry.multiaddr)));
+        }
         if self.config.use_default_bootstraps {
-            match bootstrap::fetch_for_source(source).await {
-                Ok(manifest) => {
-                    let below = bootstrap::check_minimum_version(
-                        env!("CARGO_PKG_VERSION"),
-                        &manifest.min_client_version,
-                        self.config.enforce_min_version,
-                    )?;
-                    if below {
-                        warn!("Client is below signed network minimum (warn-only policy)");
-                    }
-                    if strict {
-                        signed_expires_at = Some(manifest.expires_at);
-                        for endpoint in &manifest.https_endpoints {
-                            let address = endpoint.multiaddr()?;
-                            let value = address.to_string();
-                            if endpoint.roles.iter().any(|role| role == "bootstrap") {
-                                candidates.push((SeedTier::Signed, value.clone()));
-                            }
-                            if !self.config.enable_relay_server {
-                                if self.config.relay_addrs.is_empty()
-                                    && endpoint.roles.iter().any(|role| role == "relay") {
-                                    relays.push(value.clone());
-                                }
-                                if self.config.mailbox_keepers.is_empty()
-                                    && endpoint.roles.iter().any(|role| role == "mailbox") {
-                                    keepers.push(value);
-                                }
-                            }
-                            signed.push(address);
-                        }
-                    } else {
-                        if self.config.mailbox_keepers.is_empty()
-                            && !self.config.enable_relay_server
-                            && !manifest.roles.is_empty() {
-                            keepers = manifest.roles.into_iter().map(|role| role.multiaddr).collect();
-                        }
-                        candidates.extend(manifest.bootstraps.into_iter()
-                            .map(|entry| (SeedTier::Signed, entry.multiaddr)));
-                    }
-                }
-                Err(e) => info!("Signed bootstrap manifest unavailable: {}", e),
-            }
-            if strict && signed.is_empty()
-                && matches!(source, bootstrap::ManifestSource::Production) {
-                // No signed HTTPS route (manifest unreachable/expired or
-                // without https_endpoints): fall back to the compiled-in owner
-                // ingress instead of leaving HttpsOnly with zero routes. Still
-                // WSS/443 only; admission is re-checked before any dial. Lab
-                // discovery fixtures never reach the production ingress.
-                for (address, roles) in bootstrap::default_https_endpoints()? {
-                    crate::network::admission::admit_dial(
-                        self.config.transport_policy, &address,
-                        crate::network::admission::AdmitOpts {
-                            allow_non_443: false,
-                            privileged_ingress: false,
-                        },
-                    )?;
-                    let value = address.to_string();
-                    if roles.contains(&"bootstrap") {
-                        candidates.push((SeedTier::Hardcoded, value.clone()));
-                    }
-                    if !self.config.enable_relay_server {
-                        if self.config.relay_addrs.is_empty() && roles.contains(&"relay")
-                            && !relays.contains(&value) {
-                            relays.push(value.clone());
-                        }
-                        if self.config.mailbox_keepers.is_empty() && roles.contains(&"mailbox")
-                            && !keepers.contains(&value) {
-                            keepers.push(value);
-                        }
-                    }
-                    if !explicit.contains(&address) {
-                        explicit.push(address);
-                    }
-                }
-                info!("HttpsOnly: no signed HTTPS endpoint; using built-in owner ingress");
-            }
-            if !strict { candidates.extend(
+            candidates.extend(
                 bootstrap::DEFAULT_BOOTSTRAPS
                     .iter()
                     .map(|s| (SeedTier::Hardcoded, (*s).to_owned())),
-            ); }
+            );
         }
-        if !strict { if let Some(store) = &self.message_store {
+        if let Some(store) = &self.message_store {
             match store.peer_cache_recent_good(50) {
                 Ok(rows) => {
                     for (pid, address) in rows {
@@ -344,8 +551,8 @@ impl P2PNode {
                 }
                 Err(e) => warn!("Cannot read bootstrap PEX cache: {}", e),
             }
-        } }
-        if self.config.use_default_bootstraps && !strict {
+        }
+        if self.config.use_default_bootstraps {
             // Resolve now with a 3s bound, but admit DNS only after higher-tier
             // peers actually fail. A nonempty dead seed list is not success.
             candidates.extend(
@@ -357,8 +564,86 @@ impl P2PNode {
         }
         Ok(PreparedStartup {
             seeds: SeedRecovery::new(candidates), relays, keepers,
-            explicit, signed, signed_expires_at,
+            explicit: Vec::new(), signed: Vec::new(), signed_expires_at: None,
+            discovery: None,
         })
+    }
+
+    /// Runs on the regular retry tick; never blocks the event loop on the network.
+    #[cfg(feature = "https-transport")]
+    pub(super) fn maintain_discovery(&mut self, swarm: &mut Swarm<Behaviour>) {
+        use futures::FutureExt;
+        let Some(mut discovery) = self.discovery.take() else {
+            return;
+        };
+        if let Some(mut task) = discovery.task.take() {
+            match (&mut task).now_or_never() {
+                None => discovery.task = Some(task),
+                Some(Ok(Ok(found))) => {
+                    let same = discovery.expires_at == Some(found.0.expires_at)
+                        && discovery.issued_at == found.0.issued_at;
+                    if !same {
+                        self.adopt_discovery(swarm, &mut discovery, Some(found));
+                    }
+                }
+                Some(Ok(Err(e))) => info!("Server list refresh failed: {:#}", e),
+                Some(Err(e)) => warn!("Server list refresh stopped: {}", e),
+            }
+        }
+        let unix = bootstrap::unix_now();
+        if discovery.expires_at.is_some_and(|expiry| expiry <= unix) {
+            warn!("Signed server list expired while running");
+            self.adopt_discovery(swarm, &mut discovery, None);
+        }
+        let now = Instant::now();
+        if discovery.due(now, unix, self.transport_route_usable()) {
+            discovery.schedule(now);
+            let source = discovery.source.clone();
+            let directory = self.config.data_dir.clone();
+            discovery.task = Some(tokio::spawn(async move {
+                bootstrap::discover(&source, &directory).await
+            }));
+        }
+        self.discovery = Some(discovery);
+    }
+
+    #[cfg(feature = "https-transport")]
+    fn adopt_discovery(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        discovery: &mut Discovery,
+        found: Option<Discovered>,
+    ) {
+        let result = (|| -> Result<bool> {
+            if let Some((manifest, _)) = &found {
+                self.check_manifest_version(manifest)?;
+            }
+            let routes = self.strict_routes(found.as_ref().map(|(m, _)| m), &discovery.source)?;
+            let expiry = routes.signed_expires_at.unwrap_or(bootstrap::unix_now() + 60);
+            self.https_authority.replace_signed(&routes.signed, expiry)?;
+            for address in &routes.explicit {
+                self.https_authority.authorize_explicit(address)?;
+            }
+            self.relay_recovery.replace_routes(swarm, routes.relays)?;
+            self.seed_recovery.replace(SeedRecovery::new(routes.candidates).paced());
+            self.mailbox_routes = routes.keepers;
+            self.register_mailbox_routes(swarm)?;
+            Ok(!routes.signed.is_empty())
+        })();
+        match result {
+            Ok(signed) => {
+                discovery.adopt(found.as_ref(), signed);
+                info!("Server list updated while running: {:?}", discovery.list);
+                self.bump_ui_revision();
+            }
+            Err(e) => {
+                warn!("Cannot apply refreshed server list: {:#}", e);
+                if found.is_none() {
+                    // The expired grants are already void; do not retry every tick.
+                    discovery.expires_at = None;
+                }
+            }
+        }
     }
 }
 
@@ -430,6 +715,131 @@ mod tests {
             .take(4)
             .all(|s| s.started.is_none() && s.failed_once));
         assert_eq!(many.seeds.iter().filter(|s| s.started.is_some()).count(), 4);
+    }
+
+    async fn isolated_node(config: Config) -> (tempfile::TempDir, P2PNode) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().into(),
+            disable_mdns: true,
+            ..config
+        };
+        let lock = ProfileLock::acquire(&config.data_dir).unwrap();
+        let node = P2PNode::new(
+            config,
+            Identity::generate(),
+            [0; 32],
+            crate::crypto::keyring::DekSource::Ephemeral,
+            lock,
+        )
+        .await
+        .unwrap();
+        (dir, node)
+    }
+
+    #[tokio::test]
+    async fn paced_seeds_never_burst_and_a_refreshed_list_keeps_backoff() {
+        let (_dir, mut node) = isolated_node(Config {
+            use_default_bootstraps: false,
+            ..Config::default()
+        })
+        .await;
+        node.start().await.unwrap();
+        let mut swarm = node.swarm.take().unwrap();
+        let routes: Vec<_> = (0..5)
+            .map(|_| {
+                (SeedTier::Signed, format!("/ip4/127.0.0.1/tcp/3/p2p/{}", PeerId::random()))
+            })
+            .collect();
+        let mut recovery = SeedRecovery::new(routes.clone()).paced();
+        let started =
+            |recovery: &SeedRecovery| recovery.seeds.iter().filter(|s| s.started.is_some()).count();
+        let now = Instant::now();
+        recovery.maintain(&mut swarm, now);
+        assert_eq!(started(&recovery), 1);
+        recovery.maintain(&mut swarm, now + Duration::from_secs(5));
+        recovery.maintain(&mut swarm, now + Duration::from_secs(10));
+        assert_eq!(started(&recovery), 2);
+        let first = recovery.seeds[0].peer;
+        recovery.failed(first, now);
+        let retry = recovery.seeds[0].next;
+        assert!(retry > now);
+        recovery.replace(SeedRecovery::new(vec![routes[4].clone(), routes[0].clone()]).paced());
+        assert_eq!(recovery.seeds.len(), 2);
+        let kept = recovery.seeds.iter().find(|s| s.peer == first).unwrap();
+        assert_eq!(kept.next, retry, "refresh reset the backoff");
+        assert_eq!(recovery.max_active, 2);
+    }
+
+    #[test]
+    fn server_list_is_refetched_only_when_expiring_or_without_any_route() {
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let mut discovery = Discovery::new(bootstrap::ManifestSource::Production);
+        discovery.list = ServerListSource::Signed;
+        discovery.issued_at = 0;
+        discovery.expires_at = Some(1_000_000);
+        // Valid and working: silent however long it runs.
+        assert!(!discovery.due(after(86_400), 500_000, true));
+        // The last tenth of the term: renew in time.
+        assert!(discovery.due(after(86_400), 950_000, true));
+        // Routes lost: wait out a grace period, then ask with growing pauses.
+        let mut discovery = Discovery::new(bootstrap::ManifestSource::Production);
+        discovery.expires_at = Some(1_000_000);
+        assert!(!discovery.due(after(0), 1, false));
+        assert!(!discovery.due(after(60), 1, false));
+        assert!(discovery.due(after(125), 1, false));
+        discovery.schedule(after(125));
+        assert!(!discovery.due(after(125 + 119), 1, false));
+        let first = discovery.next - after(125);
+        discovery.schedule(discovery.next);
+        let before = discovery.next;
+        discovery.schedule(before);
+        assert!(discovery.next - before > first, "no backoff");
+        for _ in 0..20 {
+            discovery.schedule(after(0));
+        }
+        assert!(discovery.next <= after(0) + DISCOVERY_RETRY_MAX.mul_f64(1.25));
+        assert!(!discovery.due(after(1), 1, true), "recovered routes stop refetching");
+    }
+
+    #[tokio::test]
+    async fn revoked_peer_is_dropped_from_configuration_and_cached_peers() {
+        let old = bootstrap::revocation::REVOKED_PEERS[0];
+        let address = format!("/ip4/45.9.40.37/tcp/4001/p2p/{old}");
+        let good = format!("/ip4/127.0.0.1/tcp/9/p2p/{}", PeerId::random());
+        let (_dir, mut node) = isolated_node(Config {
+            use_default_bootstraps: false,
+            bootstrap_nodes: vec![address.clone(), good.clone()],
+            relay_addrs: vec![address.clone()],
+            mailbox_keepers: vec![address.clone()],
+            ..Config::default()
+        })
+        .await;
+        assert_eq!(node.config.bootstrap_nodes, [good]);
+        assert!(node.config.relay_addrs.is_empty());
+        assert!(node.config.mailbox_keepers.is_empty());
+        let old: PeerId = old.parse().unwrap();
+        node.message_store
+            .as_ref()
+            .unwrap()
+            .peer_cache_upsert(
+                &old.to_bytes(),
+                "/ip4/45.9.40.37/tcp/4001",
+                "pex",
+                "outbound",
+                bootstrap::unix_now(),
+            )
+            .unwrap();
+        node.start().await.unwrap();
+        assert!(!node.seed_recovery.is_seed(old));
+        assert_eq!(node.seed_recovery.seeds.len(), 1);
+        assert!(node.trusted_mailbox_peers().unwrap().is_empty());
+        let mut swarm = node.swarm.take().unwrap();
+        let error = node
+            .dial_manual_route(&mut swarm, address.parse().unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("revoked"), "{error}");
     }
 
     #[test]

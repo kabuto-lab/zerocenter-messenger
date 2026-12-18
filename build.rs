@@ -8,6 +8,7 @@
 // capability validation. The function panics on configuration error,
 // which surfaces as a cargo build failure with a clear message.
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(mobile)");
     #[cfg(feature = "gui")]
     tauri_build::build();
 }

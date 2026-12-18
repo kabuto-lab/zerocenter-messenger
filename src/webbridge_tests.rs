@@ -2,6 +2,59 @@ use super::*;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{header::ORIGIN, HeaderValue};
 
+#[tokio::test]
+async fn group_api_waits_for_commit_and_propagates_storage_failure() {
+    for (method, params) in [
+        ("create_group", json!({"name":"team","members":[]})),
+        ("send_group_message", json!({"groupId":hex::encode([1;32]),"content":"test"})),
+        ("leave_group", json!({"groupId":hex::encode([1;32])})),
+    ] {
+        for committed in [false,true] {
+            let (commands, mut receiver) = mpsc::channel(1);
+            let params = params.clone();
+            let request = tokio::spawn(async move { handle_method(&commands, method, &params).await });
+            let command = tokio::time::timeout(Duration::from_secs(2),receiver.recv()).await.unwrap().unwrap();
+            assert!(!request.is_finished(), "enqueue alone must not acknowledge {method}");
+            let reply = match command {
+                NodeCommand::GroupCreateStored(_,_,reply) |
+                NodeCommand::GroupSendStored(_,_,reply) |
+                NodeCommand::GroupLeaveStored(_,reply) => reply,
+                _ => panic!("group API did not use a durable command"),
+            };
+            reply.send(if committed { Ok(()) } else { Err("synthetic storage failure".into()) }).unwrap();
+            let result = request.await.unwrap();
+            if committed { assert_eq!(result.unwrap(),Value::Null); }
+            else { assert_eq!(result.unwrap_err(),"synthetic storage failure"); }
+        }
+    }
+}
+
+#[tokio::test]
+async fn group_page_cursor_is_complete_and_forwarded_to_node() {
+    let (legacy_commands, mut legacy_receiver) = mpsc::channel(1);
+    let legacy_params = json!({"groupId":hex::encode([1;32])});
+    let legacy_request = tokio::spawn(async move {handle_method(&legacy_commands,"get_group_messages",&legacy_params).await});
+    match legacy_receiver.recv().await.unwrap() {
+        NodeCommand::QueryGroupMessages(_,reply) => { reply.send(vec![]).unwrap(); }
+        _ => panic!("legacy group API must retain its latest-500 command"),
+    }
+    assert_eq!(legacy_request.await.unwrap().unwrap(),json!([]));
+    let (commands, mut receiver) = mpsc::channel(1);
+    let params = json!({"groupId":hex::encode([1;32]),"beforeTimestamp":123});
+    assert!(handle_method(&commands,"get_group_message_page",&params).await.is_err());
+    assert!(receiver.try_recv().is_err());
+    let params = json!({"groupId":hex::encode([1;32]),"beforeTimestamp":123,"beforeId":456});
+    let request = tokio::spawn(async move {handle_method(&commands,"get_group_message_page",&params).await});
+    match receiver.recv().await.unwrap() {
+        NodeCommand::QueryGroupMessagePage(_,cursor,reply) => {
+            assert_eq!(cursor,Some((123,456)));
+            reply.send(Err("synthetic unreadable history".into())).unwrap();
+        }
+        _ => panic!("wrong history command"),
+    }
+    assert_eq!(request.await.unwrap().unwrap_err(),"synthetic unreadable history");
+}
+
 struct Bridge {
     url: String,
     commands: mpsc::Receiver<NodeCommand>,

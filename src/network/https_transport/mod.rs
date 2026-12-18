@@ -212,3 +212,146 @@ pub fn tls_for_node(
     }
     tls_client_with_lab_trust(lab_trust_ders)
 }
+
+/// Deadline for a whole discovery download, DNS and TLS included.
+pub const FETCH_DEADLINE_SECS: u64 = 10;
+
+/// Download small documents from one HTTPS origin through the *same* TLS client
+/// as the WSS carrier, so discovery and carrier show one fingerprint.
+///
+/// `documents` lists `(absolute path, maximum body size)`; the bodies come back in
+/// that order. One connection is reused while the server allows it. Only status
+/// 200 is accepted: redirects are errors, never followed. The connection is always
+/// direct, like the carrier itself; proxy settings are not consulted. Content is
+/// NOT authenticated here beyond TLS: callers still verify signatures.
+pub async fn fetch_https_documents(
+    host: &str,
+    port: u16,
+    documents: &[(&str, usize)],
+    extra_trust_ders: &[Vec<u8>],
+) -> std::io::Result<Vec<Vec<u8>>> {
+    tokio::time::timeout(
+        Duration::from_secs(FETCH_DEADLINE_SECS),
+        fetch_documents(host, port, documents, extra_trust_ders),
+    )
+    .await
+    .map_err(|elapsed| unavailable(elapsed))?
+}
+
+fn unavailable(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> std::io::Error {
+    use crate::network::transport_failure::{failure_io, TransportFailureKind};
+    failure_io(TransportFailureKind::IngressUnavailable, error)
+}
+
+type Sender = hyper::client::conn::http1::SendRequest<http_body_util::Empty<hyper::body::Bytes>>;
+
+async fn fetch_documents(
+    host: &str,
+    port: u16,
+    documents: &[(&str, usize)],
+    extra_trust_ders: &[Vec<u8>],
+) -> std::io::Result<Vec<Vec<u8>>> {
+    use http_body_util::BodyExt;
+    use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
+
+    let denied = |reason: &'static str| {
+        crate::network::transport_failure::failure_io(
+            crate::network::transport_failure::TransportFailureKind::PolicyDenied,
+            reason,
+        )
+    };
+    if !crate::network::admission::valid_dns_host(host) || port == 0 {
+        return Err(denied("invalid HTTPS discovery host"));
+    }
+    let tls = tls_client_with_lab_trust(extra_trust_ders).map_err(tls_failure)?;
+    let authority = match port {
+        443 => host.to_owned(),
+        port => format!("{host}:{port}"),
+    };
+    // Dropping the set aborts the connection driver, also on timeout or error.
+    let mut drivers = tokio::task::JoinSet::new();
+    let mut sender: Option<Sender> = None;
+    let mut bodies = Vec::with_capacity(documents.len());
+    for (path, limit) in documents {
+        if !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(denied("invalid HTTPS discovery path"));
+        }
+        // `ready` fails when the server closed the connection after a response.
+        let reusable = match sender.as_mut() {
+            Some(sender) => sender.ready().await.is_ok(),
+            None => false,
+        };
+        if !reusable {
+            sender = Some(open_https(host, port, &tls, &mut drivers).await?);
+        }
+        let Some(connection) = sender.as_mut() else {
+            return Err(unavailable("no HTTPS connection"));
+        };
+        let mut request = hyper::Request::get(*path)
+            .header(HOST, &authority)
+            .header(CONNECTION, "keep-alive");
+        if let Some(agent) = websocket::tls::client_user_agent() {
+            request = request.header(USER_AGENT, agent);
+        }
+        let request = request
+            .header(ACCEPT, "*/*")
+            .body(http_body_util::Empty::new())
+            .map_err(unavailable)?;
+        let mut response = connection.send_request(request).await.map_err(unavailable)?;
+        if response.status() != hyper::StatusCode::OK {
+            return Err(unavailable(format!("HTTP status {}", response.status())));
+        }
+        let mut body = Vec::new();
+        while let Some(frame) = response.frame().await {
+            if let Ok(data) = frame.map_err(unavailable)?.into_data() {
+                if data.len() > limit.saturating_sub(body.len()) {
+                    return Err(unavailable("HTTPS response too large"));
+                }
+                body.extend_from_slice(&data);
+            }
+        }
+        bodies.push(body);
+    }
+    Ok(bodies)
+}
+
+fn tls_failure(error: websocket::tls::Error) -> std::io::Error {
+    crate::network::transport_failure::failure_io(
+        crate::network::transport_failure::classify_transport_error(&error),
+        error,
+    )
+}
+
+async fn open_https(
+    host: &str,
+    port: u16,
+    tls: &websocket::tls::Config,
+    drivers: &mut tokio::task::JoinSet<()>,
+) -> std::io::Result<Sender> {
+    use libp2p::multiaddr::{Multiaddr, Protocol};
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+    // Same bounded system resolver and TCP settings as the carrier.
+    let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
+    let address = Multiaddr::empty()
+        .with(Protocol::Dns(host.to_owned().into()))
+        .with(Protocol::Tcp(port));
+    let stream = system_dns::SystemDns::new(tcp)
+        .dial(address)
+        .map_err(unavailable)?
+        .await?;
+    let stream = tls.connect(host, stream).await.map_err(tls_failure)?;
+    let io = hyper_util::rt::TokioIo::new(stream.compat());
+    let (sender, connection) = hyper::client::conn::http1::Builder::new()
+        .title_case_headers(true)
+        .max_buf_size(16 * 1024)
+        .handshake(io)
+        .await
+        .map_err(unavailable)?;
+    drivers.spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(sender)
+}

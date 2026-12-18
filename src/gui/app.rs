@@ -104,6 +104,7 @@ where
             cmd::delete_contact,
             cmd::get_groups,
             cmd::get_group_messages,
+            cmd::get_group_message_page,
             cmd::create_group,
             cmd::send_group_message,
             cmd::add_group_member,
@@ -483,11 +484,20 @@ mod cmd {
 
     #[tauri::command]
     pub async fn get_group_messages(
-        state: tauri::State<'_, AppState>,
-        group_id: String,
+        state: tauri::State<'_, AppState>, group_id: String,
     ) -> Result<Vec<crate::core::GroupMessageDto>, String> {
         let gid = parse_gid(&group_id)?;
         round_trip(&state, |reply| NodeCommand::QueryGroupMessages(gid, reply)).await
+    }
+
+    #[tauri::command]
+    pub async fn get_group_message_page(
+        state: tauri::State<'_, AppState>, group_id: String,
+        before_timestamp: Option<i64>, before_id: Option<i64>,
+    ) -> Result<Vec<crate::core::GroupMessageDto>, String> {
+        let gid = parse_gid(&group_id)?;
+        if before_timestamp.is_some() != before_id.is_some() { return Err("Incomplete history cursor".into()); }
+        round_trip(&state, |reply| NodeCommand::QueryGroupMessagePage(gid, before_timestamp.zip(before_id), reply)).await?
     }
 
     #[tauri::command]
@@ -498,11 +508,7 @@ mod cmd {
     ) -> Result<(), String> {
         let parsed: Result<Vec<PeerId>, _> = members.iter().map(|s| s.parse::<PeerId>()).collect();
         let parsed = parsed.map_err(|e| format!("invalid member peer id: {}", e))?;
-        state
-            .cmd_tx
-            .send(NodeCommand::GroupCreate(name, parsed))
-            .await
-            .map_err(err)
+        round_trip(&state, |reply| NodeCommand::GroupCreateStored(name, parsed, reply)).await?
     }
 
     #[tauri::command]
@@ -512,11 +518,7 @@ mod cmd {
         content: String,
     ) -> Result<(), String> {
         let gid = parse_gid(&group_id)?;
-        state
-            .cmd_tx
-            .send(NodeCommand::GroupSend(gid, content))
-            .await
-            .map_err(err)
+        round_trip(&state, |reply| NodeCommand::GroupSendStored(gid, content, reply)).await?
     }
 
     #[tauri::command]
@@ -559,10 +561,6 @@ mod cmd {
         group_id: String,
     ) -> Result<(), String> {
         let gid = parse_gid(&group_id)?;
-        state
-            .cmd_tx
-            .send(NodeCommand::GroupLeave(gid))
-            .await
-            .map_err(err)
+        round_trip(&state, |reply| NodeCommand::GroupLeaveStored(gid, reply)).await?
     }
 }

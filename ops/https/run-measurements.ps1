@@ -12,6 +12,13 @@ param(
     [switch]$SkipBuild,
     [switch]$QuietPhaseApproved,
     [switch]$CaptureBarrier,
+    # 'browser-tls' measures the pinned browser profile. -Nasm/-LibClang: directories,
+    # only when build/env.ps1 cannot find the tools itself.
+    [string]$Nasm,
+    [string]$LibClang,
+    [ValidateSet('https-transport','browser-tls')][string]$Features = 'https-transport',
+    # Repeat the same stage in run-1, run-2, ... and compare the traffic shapes.
+    [ValidateRange(1,10)][int]$Repeat = 1,
     [ValidateSet('wss','legacy')][string[]]$Modes = @('wss','legacy')
 )
 $ErrorActionPreference = 'Stop'
@@ -29,14 +36,14 @@ $oldLocation = Get-Location
 function Save-Json($Path, $Value) { $Value | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Path -Encoding utf8 }
 function Source-Manifest {
     # Explicit source roots exclude profiles, certificates, user data and keys.
-    $relative = @('Cargo.toml','Cargo.lock','build.rs') + @(rg --files src vendor tests ops/https)
+    $relative = @('Cargo.toml','Cargo.lock','build.rs') + @(git ls-files --cached --others --exclude-standard -- src vendor tests ops/https)
     @($relative | Sort-Object -Unique | ForEach-Object {
         $path = Join-Path $project $_
         if (Test-Path -LiteralPath $path -PathType Leaf) { @{ path = $_.Replace('\','/'); sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $path).Length } }
     })
 }
 function Run-Native([string]$Name, [string[]]$Arguments, [bool]$Barrier) {
-    $directory = Join-Path $EvidenceRoot $Name
+    $directory = Join-Path $RunRoot $Name
     [IO.Directory]::CreateDirectory($directory) | Out-Null
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $TestExecutable
@@ -107,11 +114,12 @@ function Run-Native([string]$Name, [string[]]$Arguments, [bool]$Barrier) {
 }
 try {
     Set-Location -LiteralPath $project
+    if (-not $SkipBuild) { . (Join-Path $project 'vendor/libp2p-websocket/build/env.ps1') -Nasm $Nasm -LibClang $LibClang -CompilerOnly:($Features -ne 'browser-tls') }
     $env:CARGO_BUILD_JOBS = '2'
     $env:CARGO_INCREMENTAL = '0'
     $sourceBefore = Source-Manifest
     Save-Json (Join-Path $EvidenceRoot 'source-before.json') $sourceBefore
-    $versions = @{ rustc = (& rustc --version --verbose | Out-String).Trim(); cargo = (& cargo --version | Out-String).Trim(); powershell = $PSVersionTable.PSVersion.ToString(); os = [Environment]::OSVersion.VersionString; logical_processors = [Environment]::ProcessorCount; git_head = (& git rev-parse HEAD | Out-String).Trim(); stage = $Stage; modes = $Modes; build_jobs = 2; incremental = 0; capture_scope = 'loopback synthetic only; no packet-to-record equivalence'; packet_capture_status = 'external; Windows pktmon loopback probe produced zero packets'; browser_reference = 'NOT_TESTED' }
+    $versions = @{ rustc = (& rustc --version --verbose | Out-String).Trim(); cargo = (& cargo --version | Out-String).Trim(); powershell = $PSVersionTable.PSVersion.ToString(); os = [Environment]::OSVersion.VersionString; logical_processors = [Environment]::ProcessorCount; git_head = (& git rev-parse HEAD | Out-String).Trim(); stage = $Stage; features = $Features; repeat = $Repeat; modes = $Modes; build_jobs = 2; incremental = 0; capture_scope = 'loopback synthetic only; no packet-to-record equivalence'; packet_capture_status = 'external; Windows pktmon loopback probe produced zero packets'; browser_reference = 'NOT_TESTED' }
     if (Test-Path -LiteralPath $NginxExe) {
         $versions.nginx_sha256 = (Get-FileHash -LiteralPath $NginxExe -Algorithm SHA256).Hash.ToLowerInvariant()
         # nginx -V writes to stderr; do not treat that as a terminating error.
@@ -119,7 +127,7 @@ try {
     }
     Save-Json (Join-Path $EvidenceRoot 'environment.json') $versions
     if (-not $SkipBuild) {
-        $buildArguments = @('test','--locked','--offline','--features','https-transport','--test','https_measurements','--no-run','--message-format=json')
+        $buildArguments = @('test','--locked','--offline','--features',$Features,'--test','https_measurements','--no-run','--message-format=json')
         Save-Json (Join-Path $EvidenceRoot 'build-command.json') @{ executable = 'cargo'; arguments = $buildArguments }
         # Cargo progress goes to stderr; keep Stop for our throws but not for native stderr.
         $prevEap = $ErrorActionPreference
@@ -136,14 +144,16 @@ try {
     if (-not $TestExecutable -or -not (Test-Path -LiteralPath $TestExecutable -PathType Leaf)) { throw 'Supply the exact previously built native executable for -SkipBuild.' }
     $TestExecutable = [IO.Path]::GetFullPath($TestExecutable)
     Save-Json (Join-Path $EvidenceRoot 'executable.json') @{ path = $TestExecutable; sha256 = (Get-FileHash -LiteralPath $TestExecutable -Algorithm SHA256).Hash.ToLowerInvariant(); reused_build = [bool]$SkipBuild }
+    $RunRoot = $EvidenceRoot
     Run-Native 'parser-and-bounds' @('--nocapture','--test-threads=1') $false
-    if ($Stage -ne 'Build') {
+    if ($Stage -ne 'Build') { foreach ($round in 1..$Repeat) {
+        if ($Repeat -gt 1) { $RunRoot = Join-Path $EvidenceRoot "run-$round"; [IO.Directory]::CreateDirectory($RunRoot) | Out-Null }
         foreach ($mode in $Modes) {
             $name = if ($Stage -eq 'Full') { "measure_${mode}_cold30_dm100_idle900" } else { "smoke_${mode}_measurement_fixture" }
             Run-Native $name @($name,'--exact','--ignored','--nocapture','--test-threads=1') ([bool]$CaptureBarrier -and $mode -eq 'wss')
         }
         Run-Native 'tls443_filter_rejects_raw_accepts_committed_wss_dm' @('tls443_filter_rejects_raw_accepts_committed_wss_dm','--exact','--ignored','--nocapture','--test-threads=1') $false
-    }
+    } }
     $sourceAfter = Source-Manifest
     Save-Json (Join-Path $EvidenceRoot 'source-after.json') $sourceAfter
     $beforeCanonical = $sourceBefore | ConvertTo-Json -Depth 4 -Compress
@@ -152,6 +162,19 @@ try {
     Save-Json (Join-Path $EvidenceRoot 'source-stability.json') @{ unchanged = $stable; claim = 'Only unchanged inputs qualify for a comparable full run.' }
     if (-not $stable) { throw 'Sources changed during the run; preserve evidence but do not label a stable baseline.' }
     Write-Host "Completed requested stage $Stage. Evidence: $EvidenceRoot"
+    if ($Stage -ne 'Build') {
+        $python = Get-Command python, py -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $python) { Write-Warning 'Python not found; run summarize-measurements.py yourself.'; return }
+        # Exit 2 only says "not a qualifying Full run"; the report is written anyway.
+        $runs = if ($Repeat -gt 1) { 1..$Repeat | ForEach-Object { Join-Path $EvidenceRoot "run-$_" } } else { $EvidenceRoot }
+        foreach ($run in $runs) {
+            if ($run -ne $EvidenceRoot) { Copy-Item -LiteralPath (Join-Path $EvidenceRoot 'source-stability.json') -Destination $run }
+            & $python.Source (Join-Path $PSScriptRoot 'summarize-measurements.py') $run
+            if ($LASTEXITCODE -notin 0, 2) { throw "Summary failed for $run" }
+        }
+        if ($Repeat -gt 1) { & $python.Source (Join-Path $PSScriptRoot 'summarize-measurements.py') --compare @runs --output (Join-Path $EvidenceRoot 'repeatability.md') }
+        $global:LASTEXITCODE = 0
+    }
 } finally {
     $env:CARGO_BUILD_JOBS = $oldJobs
     $env:CARGO_INCREMENTAL = $oldIncremental

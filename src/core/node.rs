@@ -83,6 +83,7 @@ mod https_discovery_tests;
 mod https_recovery_tests;
 #[path = "seed_recovery.rs"]
 mod seed_recovery;
+pub use seed_recovery::ServerListSource;
 #[path = "session_repair.rs"]
 mod session_repair;
 #[cfg(test)]
@@ -117,6 +118,7 @@ pub struct P2PNode {
     connections: HashMap<libp2p::swarm::ConnectionId, (PeerId, Multiaddr, bool)>,
     relay_recovery: relay_recovery::RelayRecovery,
     seed_recovery: seed_recovery::SeedRecovery,
+    discovery: Option<seed_recovery::Discovery>,
     /// In-memory ratchet sessions, one per remote peer. Loaded lazily
     /// from `MessageStore::load_session` on first use; saved back on
     /// every successful encrypt or decrypt.
@@ -276,6 +278,11 @@ pub enum NodeCommand {
     },
     /// Self-issued: leave the group.
     GroupLeave(crate::protocol::GroupId),
+    /// GUI/bridge commands acknowledge the durable commit, not channel enqueue.
+    GroupCreateStored(String, Vec<PeerId>, tokio::sync::oneshot::Sender<Result<(), String>>),
+    GroupSendStored(crate::protocol::GroupId, String, tokio::sync::oneshot::Sender<Result<(), String>>),
+    GroupLeaveStored(crate::protocol::GroupId, tokio::sync::oneshot::Sender<Result<(), String>>),
+
 
     // ---- GUI-shaped, structured reply ----
     /// Return the local PeerId as a base58 string.
@@ -310,6 +317,10 @@ pub enum NodeCommand {
     },
     /// Phase 5 GUI: return all local groups as GroupDto rows.
     QueryGroups(tokio::sync::oneshot::Sender<Vec<GroupDto>>),
+    QueryGroupMessagePage(
+        crate::protocol::GroupId, Option<(i64,i64)>,
+        tokio::sync::oneshot::Sender<Result<Vec<GroupMessageDto>, String>>,
+    ),
     /// Phase 5 GUI: return the message history for `group_id` (newest last).
     QueryGroupMessages(
         crate::protocol::GroupId,
@@ -337,6 +348,8 @@ pub struct MessageDto {
     pub content: String,
     pub timestamp: i64,
     pub is_own: bool,
+    /// Local queue state or receiver commit acknowledgement; never a read receipt.
+    pub delivery: Option<crate::storage::DeliverySnapshot>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -351,6 +364,9 @@ pub struct NodeStatusDto {
     pub strict_active: bool,
     pub transport_degraded: bool,
     pub transport_error: Option<crate::network::TransportFailureKind>,
+    /// Which server list HttpsOnly runs on, and until when a signed one is valid.
+    pub server_list: ServerListSource,
+    pub server_list_expires_at: Option<i64>,
     /// Monotonic counter of UI-relevant commits/events for revision-based resync.
     pub ui_revision: u64,
 }
@@ -405,6 +421,9 @@ impl P2PNode {
         );
         let mut config = config;
         config.data_dir = profile_lock.directory().to_path_buf();
+        for address in config.remove_revoked_peers() {
+            error!("Ignoring configured server {address}: its identity is revoked (compromised). Remove it from the settings or launch options.");
+        }
         Self::validate_https_ingress_identity(&config, identity.peer_id())?;
         // P07: rotate once after downtime before any prekey is advertised.
         identity.maintain_prekeys_at(&profile_lock, unix_seconds_now())?;
@@ -447,6 +466,7 @@ impl P2PNode {
             connections: HashMap::new(),
             relay_recovery,
             seed_recovery: seed_recovery::SeedRecovery::new(Vec::new()),
+            discovery: None,
             inflight_group_recovery: HashMap::new(),
             inflight_session_repair: HashMap::new(),
             sessions: HashMap::new(),
@@ -516,9 +536,11 @@ impl P2PNode {
             }
             self.https_authority = authority;
         }
-        self.relay_recovery = relay_recovery::RelayRecovery::new(prepared.relays)?;
+        let relay_recovery = relay_recovery::RelayRecovery::new(prepared.relays)?;
+        self.relay_recovery = if use_wss { relay_recovery.paced() } else { relay_recovery };
         self.mailbox_routes = prepared.keepers;
         self.seed_recovery = prepared.seeds;
+        self.discovery = prepared.discovery;
         self.trusted_mailbox_peers()?;
         info!("Starting P2P node...");
 
@@ -580,6 +602,7 @@ impl P2PNode {
                     },
                     self.https_authority.clone(),
                 ).map_err(anyhow::Error::from_boxed)?;
+            let transport = crate::network::bootstrap::revocation::guard_transport(transport);
             let behaviour = Behaviour::new(
                 &identity_for_behaviour,
                 relay_client,
@@ -686,10 +709,8 @@ impl P2PNode {
 
         // Register every endpoint of a trusted keeper; replica accounting still
         // deduplicates PeerId in the mailbox layer.
-        for (peer, address) in self.trusted_mailbox_routes()? {
-            swarm.add_peer_address(peer, address.clone());
-            swarm.behaviour_mut().kademlia.add_address(&peer, address);
-        }
+        self.register_mailbox_routes(&mut swarm)?;
+        self.retire_revoked_keeper_tasks();
 
         self.relay_recovery
             .maintain(&mut swarm, std::time::Instant::now());
@@ -711,6 +732,40 @@ impl P2PNode {
         }
 
         Ok(())
+    }
+
+    fn register_mailbox_routes(&self, swarm: &mut Swarm<Behaviour>) -> Result<()> {
+        for (peer, address) in self.trusted_mailbox_routes()? {
+            swarm.add_peer_address(peer, address.clone());
+            swarm.behaviour_mut().kademlia.add_address(&peer, address);
+        }
+        Ok(())
+    }
+
+    /// Downloads and acknowledgements still addressed to a revoked keeper can
+    /// never complete, yet they stay "due" and would fill the bounded work batch
+    /// ahead of the live keeper's tasks. Messages already downloaded are kept.
+    fn retire_revoked_keeper_tasks(&self) {
+        let Some(store) = &self.message_store else { return };
+        let revoked = |keeper: &[u8]| PeerId::from_bytes(keeper)
+            .is_ok_and(|peer| crate::network::bootstrap::revocation::is_revoked(&peer));
+        let own = self.peer_id().to_bytes();
+        let now = unix_seconds_now();
+        let mut retired = 0;
+        loop {
+            let acks = store.mailbox_due_acks(&own, now, 128).unwrap_or_default();
+            let fetches = store.mailbox_due_fetches(&own, now, 128).unwrap_or_default();
+            let done = acks.iter()
+                .filter(|task| revoked(&task.keeper) && store.mailbox_ack_stored(task).is_ok())
+                .count()
+                + fetches.iter()
+                .filter(|task| task.record.is_none() && revoked(&task.key.keeper)
+                    && store.mailbox_fetch_error(&task.key, "keeper_revoked", true).is_ok())
+                .count();
+            if done == 0 { break; }
+            retired += done;
+        }
+        if retired > 0 { info!("Dropped {} pending tasks for a revoked mailbox keeper", retired); }
     }
 
     fn build_legacy_swarm(
@@ -758,11 +813,13 @@ impl P2PNode {
                     });
 
                     let noise_cfg = noise::Config::new(kp)?;
-                    Ok(inner
+                    let transport = inner
                         .upgrade(Version::V1Lazy)
                         .authenticate(noise_cfg)
                         .multiplex(yamux::Config::default())
-                        .map(|(p, c), _| (p, StreamMuxerBox::new(c))))
+                        .map(|(p, c), _| (p, StreamMuxerBox::new(c)))
+                        .boxed();
+                    Ok(crate::network::bootstrap::revocation::guard_transport(transport))
                 },
             )?;
 
@@ -773,10 +830,12 @@ impl P2PNode {
             |kp| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
                 use libp2p::core::transport::OptionalTransport;
                 let transport = if https_ingress.is_some() {
-                    OptionalTransport::some(crate::network::https_transport::build_wss_noise_yamux(
-                        kp,
-                        libp2p::websocket::tls::Config::client(),
-                    )?)
+                    OptionalTransport::some(crate::network::bootstrap::revocation::guard_transport(
+                        crate::network::https_transport::build_wss_noise_yamux(
+                            kp,
+                            libp2p::websocket::tls::Config::client(),
+                        )?,
+                    ))
                 } else {
                     OptionalTransport::none()
                 };
@@ -935,6 +994,11 @@ impl P2PNode {
     /// (which previously failed there with "Swarm not initialized" and never
     /// dialed).
     fn dial_manual_route(&mut self, swarm: &mut Swarm<Behaviour>, address: Multiaddr) -> Result<()> {
+        // Typing an address is consent to connect, not to trust a leaked key.
+        if let Err(error) = crate::network::bootstrap::revocation::ensure_address_allowed(&address) {
+            self.note_transport_failure(crate::network::TransportFailureKind::PolicyDenied);
+            return Err(error.into());
+        }
         if let Err(error) = self.authorize_manual_route(&address) {
             self.note_transport_failure(crate::network::transport_failure::classify_transport_error(error.as_ref()));
             return Err(error);
@@ -1119,22 +1183,27 @@ impl P2PNode {
                                 strict_active: self.transport_started && self.config.transport_policy.requires_wss(),
                                 transport_degraded: self.config.transport_policy.requires_wss() && !self.transport_route_usable(),
                                 transport_error: self.transport_error,
+                                server_list: self.discovery.as_ref().map(|d| d.list).unwrap_or_default(),
+                                server_list_expires_at: self.discovery.as_ref().and_then(|d| d.expires_at),
                                 ui_revision: self.ui_revision.load(Ordering::SeqCst),
                             });
                         }
                         Some(NodeCommand::QueryMessagePage(peer, before, reply)) => {
-                            let result = self.message_store.as_ref()
-                                .ok_or_else(|| "Message store unavailable".to_string())
-                                .and_then(|s| s.get_conversation_before(&self.identity.peer_id().to_bytes(), &peer.to_bytes(), 60, before)
-                                    .map_err(|e| e.to_string()))
-                                .map(|rows| rows.into_iter().map(|m| MessageDto {
-                                    id: m.id,
-                                    expires_at: m.timestamp.saturating_add(m.ttl),
-                                    is_own: m.sender == self.identity.peer_id().to_bytes(),
-                                    sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
-                                    content: String::from_utf8_lossy(&m.ciphertext).into_owned(),
-                                    timestamp: m.timestamp,
-                                }).collect());
+                            let result = (|| -> Result<Vec<MessageDto>> {
+                                let store = self.message_store.as_ref()
+                                    .ok_or_else(|| anyhow::anyhow!("Message store unavailable"))?;
+                                let own = self.identity.peer_id().to_bytes();
+                                store.get_conversation_before(&own, &peer.to_bytes(), 60, before)?
+                                    .into_iter().map(|m| Ok(MessageDto {
+                                        id: m.id,
+                                        delivery: store.delivery_for_history(m.id)?,
+                                        expires_at: m.timestamp.saturating_add(m.ttl),
+                                        is_own: m.sender == own,
+                                        sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
+                                        content: String::from_utf8_lossy(&m.ciphertext).into_owned(),
+                                        timestamp: m.timestamp,
+                                    })).collect()
+                            })().map_err(|error| error.to_string());
                             let _ = reply.send(result);
                         }
                         Some(NodeCommand::ListPeers) => {
@@ -1202,7 +1271,7 @@ impl P2PNode {
                                             let me = self.identity.peer_id().to_bytes();
                                             let latest_message = s.get_conversation(&me, &pid_bytes, 1).ok()
                                                 .and_then(|rows| rows.into_iter().next()).map(|m| MessageDto {
-                                                    id: m.id, is_own: m.sender == me,
+                                                    id: m.id, is_own: m.sender == me, delivery: None,
                                                     expires_at: m.timestamp.saturating_add(m.ttl),
                                                     sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
                                                     content: String::from_utf8_lossy(&m.ciphertext).into_owned(), timestamp: m.timestamp,
@@ -1232,6 +1301,7 @@ impl P2PNode {
                                             .unwrap_or_else(|_| "?".to_string());
                                         MessageDto {
                                             id: m.id,
+                                            delivery: None,
                                             expires_at: m.timestamp.saturating_add(m.ttl),
                                             sender,
                                             content: String::from_utf8_lossy(&m.ciphertext)
@@ -1328,6 +1398,21 @@ impl P2PNode {
                             self.handle_group_create(&mut swarm, name, members);
                             self.bump_ui_revision();
                         }
+                        Some(NodeCommand::GroupCreateStored(name, members, reply)) => {
+                            let result = self.durable_group_create(&mut swarm, name, members).map_err(|e| e.to_string());
+                            if result.is_ok() { self.bump_ui_revision(); }
+                            let _ = reply.send(result);
+                        }
+                        Some(NodeCommand::GroupSendStored(group, content, reply)) => {
+                            let result = self.durable_group_send(&mut swarm, group, &content).map_err(|e| e.to_string());
+                            if result.is_ok() { self.bump_ui_revision(); }
+                            let _ = reply.send(result);
+                        }
+                        Some(NodeCommand::GroupLeaveStored(group, reply)) => {
+                            let result = self.durable_group_leave(&mut swarm, group).map_err(|e| e.to_string());
+                            if result.is_ok() { self.bump_ui_revision(); }
+                            let _ = reply.send(result);
+                        }
                         Some(NodeCommand::GroupList) => {
                             self.handle_group_list();
                         }
@@ -1356,6 +1441,10 @@ impl P2PNode {
                             let dtos = self.query_groups();
                             let _ = reply.send(dtos);
                         }
+                        Some(NodeCommand::QueryGroupMessagePage(group_id, before, reply)) => {
+                            let result = self.query_group_page(&group_id, 60, before).map_err(|e| e.to_string());
+                            let _ = reply.send(result);
+                        }
                         Some(NodeCommand::QueryGroupMessages(group_id, reply)) => {
                             let dtos = self.query_group_messages(&group_id);
                             let _ = reply.send(dtos);
@@ -1374,6 +1463,7 @@ impl P2PNode {
                     }
                 }
                 _ = keeper_tick.tick() => {
+                    self.retire_revoked_keeper_tasks();
                     if let Some(store)=&self.message_store {
                         if let Err(e)=store.mailbox_cleanup(unix_seconds_now()) {warn!("Offline expiry cleanup failed: {}",e);}
                     }
@@ -1424,6 +1514,8 @@ impl P2PNode {
                     self.maintain_session_repairs(&mut swarm);
                     self.retry_pending_connections(&mut swarm);
                     self.seed_recovery.maintain(&mut swarm, std::time::Instant::now());
+                    #[cfg(feature = "https-transport")]
+                    self.maintain_discovery(&mut swarm);
                     let peers: Vec<_> = swarm.connected_peers().copied().collect();
                     for peer in peers {
                         self.drain_outbox_for(&mut swarm, peer);
@@ -1495,6 +1587,14 @@ impl P2PNode {
                                 self.relay_recovery.listener_failed(listener_id, std::time::Instant::now());
                                 swarm.remove_listener(listener_id);
                             }
+                        }
+                        // The transport guard refuses revoked peers on direct
+                        // links; a circuit through a healthy relay ends here.
+                        SwarmEvent::ConnectionEstablished { peer_id, .. }
+                            if crate::network::bootstrap::revocation::is_revoked(&peer_id) =>
+                        {
+                            warn!("Closing connection to revoked peer {}", peer_id);
+                            let _ = swarm.disconnect_peer_id(peer_id);
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
                             info!("Connected to: {} via {:?}", peer_id, endpoint);
@@ -3889,7 +3989,7 @@ impl P2PNode {
         group_id: crate::protocol::GroupId,
         plaintext: &str,
     ) {
-        self.durable_group_send(swarm, group_id, plaintext);
+        if let Err(error) = self.durable_group_send(swarm, group_id, plaintext) { warn!("Group send was not committed: {}", error); }
     }
 
     /// Encrypt `body` with the 1:1 DR session to `peer` and send it as
@@ -4037,7 +4137,7 @@ impl P2PNode {
         name: String,
         members: Vec<PeerId>,
     ) {
-        self.durable_group_create(swarm, name, members);
+        if let Err(error) = self.durable_group_create(swarm, name, members) { warn!("Group creation was not committed: {}", error); }
     }
 
     /// Print all local groups with member counts.
@@ -4121,30 +4221,17 @@ impl P2PNode {
 
     /// GUI-shaped read: return the local message history for `group_id`.
     fn query_group_messages(&self, group_id: &crate::protocol::GroupId) -> Vec<GroupMessageDto> {
-        let Some(store) = self.message_store.as_ref() else {
-            return Vec::new();
-        };
-        let me_bytes = self.identity.peer_id().to_bytes();
-        match store.group_messages_get(group_id) {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|m| {
-                    let is_own = m.sender == me_bytes;
-                    let sender = PeerId::from_bytes(&m.sender)
-                        .map(|p| p.to_base58())
-                        .unwrap_or_else(|_| "?".to_string());
-                    GroupMessageDto {
-                        id: m.id,
-                        expires_at: m.timestamp.saturating_add(m.ttl),
-                        sender,
-                        content: String::from_utf8_lossy(&m.plaintext).into_owned(),
-                        timestamp: m.timestamp,
-                        is_own,
-                    }
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        self.query_group_page(group_id, 500, None).unwrap_or_default()
+    }
+
+    fn query_group_page(&self, group_id: &crate::protocol::GroupId, limit: usize, before: Option<(i64,i64)>) -> Result<Vec<GroupMessageDto>> {
+        let store = self.message_store.as_ref().ok_or_else(|| anyhow::anyhow!("message store unavailable"))?;
+        let me = self.identity.peer_id().to_bytes();
+        Ok(store.group_messages_before(group_id, limit, before)?.into_iter().map(|m| GroupMessageDto {
+            id: m.id, expires_at: m.timestamp.saturating_add(m.ttl), is_own: m.sender == me,
+            sender: PeerId::from_bytes(&m.sender).map(|p| p.to_base58()).unwrap_or_default(),
+            content: String::from_utf8_lossy(&m.plaintext).into_owned(), timestamp: m.timestamp,
+        }).collect())
     }
 
     /// Founder-side member add. Bumps the local epoch, builds a
@@ -4185,7 +4272,7 @@ impl P2PNode {
         swarm: &mut Swarm<Behaviour>,
         group_id: crate::protocol::GroupId,
     ) {
-        self.durable_group_leave(swarm, group_id);
+        if let Err(error) = self.durable_group_leave(swarm, group_id) { warn!("Group leave was not committed: {}", error); }
     }
 
     // ────────────────── Phase 5 membership rotation (task #6) ──────────────────
@@ -4648,9 +4735,11 @@ impl P2PNode {
                 None
             }
         };
-        // Best-effort top-up; failures are logged inside.
+        // A quota refusal must not keep generating/signing keys under a flood.
+        if popped.is_some() {
         if let Err(e) = self.replenish_otpk_pool() {
             warn!("Failed to replenish OTPK pool: {}", e);
+        }
         }
         popped
     }
@@ -4837,8 +4926,13 @@ fn check_and_update_otpk_gate(
     now: i64,
     cooldown_secs: i64,
 ) -> bool {
+    const MAX_TRACKED_PEERS: usize = 4096;
+    if !recent.contains_key(&peer) && recent.len() >= MAX_TRACKED_PEERS {
+        recent.retain(|_, last| now.saturating_sub(*last) < cooldown_secs);
+        if recent.len() >= MAX_TRACKED_PEERS { return false; }
+    }
     let allow = match recent.get(&peer) {
-        Some(&last) if now - last < cooldown_secs => false,
+        Some(&last) if now.saturating_sub(last) < cooldown_secs => false,
         _ => true,
     };
     if allow {
@@ -6179,6 +6273,19 @@ mod otpk_gate_tests {
         assert!(check_and_update_otpk_gate(&mut recent, p2, 1_001, 60));
         assert_eq!(recent.get(&p1), Some(&1_000));
         assert_eq!(recent.get(&p2), Some(&1_001));
+    }
+
+    #[test]
+    fn sybil_gate_is_bounded_and_recovers_after_cooldown() {
+        let mut recent = HashMap::new();
+        for _ in 0..4096 {
+            assert!(check_and_update_otpk_gate(&mut recent, PeerId::random(), 1000, 60));
+        }
+        let next = PeerId::random();
+        assert!(!check_and_update_otpk_gate(&mut recent, next, 1001, 60));
+        assert_eq!(recent.len(), 4096);
+        assert!(check_and_update_otpk_gate(&mut recent, next, 1060, 60));
+        assert_eq!(recent.len(), 1);
     }
 }
 
