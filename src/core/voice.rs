@@ -636,7 +636,7 @@ impl P2PNode {
             .next_part(peer, part.file_id, parts, now)
             .is_some()
         {
-            self.transmit(swarm, peer, part.clone(), wire, now);
+            self.transmit(swarm, peer, *part, wire, now);
         }
         Ok(())
     }
@@ -867,7 +867,7 @@ impl P2PNode {
             )?;
             let rpc = VoiceRpc {
                 peer,
-                part: part.clone(),
+                part,
                 job_id: job.id,
                 op: KeeperOp::Store,
             };

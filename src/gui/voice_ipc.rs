@@ -130,7 +130,7 @@ pub(crate) fn base64_decode(text: &str, max: usize) -> Result<Vec<u8>, String> {
     if text.len() > base64_len(max) {
         return Err("Размер голосового вне допустимых пределов.".into());
     }
-    if text.len() % 4 != 0 {
+    if !text.len().is_multiple_of(4) {
         return Err(bad());
     }
     let digits = text.strip_suffix("==").or(text.strip_suffix('=')).unwrap_or(text);

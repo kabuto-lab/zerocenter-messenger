@@ -227,7 +227,7 @@ mod cmd {
     //! awaits the reply.
 
     use super::*;
-    use super::super::voice_ipc::{base64_decode, check_size, parse_voice_id, VoiceMeta};
+    use crate::voice_ipc::{base64_decode, check_size, parse_voice_id, VoiceMeta};
     use crate::core::voice_api::VoiceSend;
     use crate::protocol::voice::MAX_VOICE_BYTES;
     use tauri::http::HeaderMap;

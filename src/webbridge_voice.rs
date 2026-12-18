@@ -6,7 +6,7 @@
 //! name its uploads, and a disconnect frees them. Any mistake drops the upload;
 //! the page starts again with the same `client_id`, which the node deduplicates.
 
-use super::voice_ipc::{base64_decode, base64_len, check_size, parse_client_id, VoiceMeta};
+use crate::voice_ipc::{base64_decode, base64_len, check_size, parse_client_id, VoiceMeta};
 use super::MAX_REQUEST_BYTES;
 use crate::core::voice_api::VoiceSend;
 use crate::protocol::voice::MAX_VOICE_BYTES;
@@ -18,7 +18,7 @@ use tokio::time::Instant;
 /// Audio bytes in every part except the last.
 pub(super) const PART_BYTES: usize = 45_000;
 // Room for the base64 of one part plus the JSON around it.
-const _: () = assert!(PART_BYTES % 3 == 0 && base64_len(PART_BYTES) + 1024 <= MAX_REQUEST_BYTES);
+const _: () = assert!(PART_BYTES.is_multiple_of(3) && base64_len(PART_BYTES) + 1024 <= MAX_REQUEST_BYTES);
 
 pub(super) const MAX_UPLOADS: usize = 4;
 /// Declared sizes of all unfinished uploads together.

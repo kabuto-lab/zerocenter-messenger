@@ -315,7 +315,7 @@ impl MessageStore {
         let used: i64 = tx.query_row("SELECT coalesce(sum(size),0) FROM voice_files", [], |r| {
             r.get(0)
         })?;
-        Ok(used as u64 + extra <= wire::MAX_STORED_BYTES as u64)
+        Ok(used as u64 + extra <= wire::MAX_STORED_BYTES)
     }
 
     #[allow(clippy::too_many_arguments)]

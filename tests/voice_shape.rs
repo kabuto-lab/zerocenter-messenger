@@ -11,6 +11,7 @@
 //! alongside. Assertions use sizes and lower bounds of pauses only.
 #![cfg(feature = "https-transport")]
 #[path = "support/https_measurements_capture.rs"]
+#[allow(dead_code)] // HC09 uses the rest of it
 mod capture;
 #[path = "support/client_hello.rs"]
 mod client_hello;
@@ -37,12 +38,17 @@ use tokio::{
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::{layer::SubscriberExt, Layer};
 use ME55_messenger::{
-    core::{voice_pacing::*, MessageDto, NodeStatusDto},
+    core::{
+        voice_api::{VoiceChat, VoiceDeliveryState, VoiceSend},
+        voice_pacing::*,
+        MessageDto, NodeStatusDto,
+    },
     crypto::{keyring::DekSource, megolm::SenderChain},
     network::{https_transport::DEFAULT_WSS_PATH, DirectMessageRequest, TransportPolicy},
     protocol::{
         group::{build_group_ad_v2, GroupMessageEnvelope},
         mailbox::*,
+        voice::VoiceCodec,
         EncryptedPayload, EnvelopeV2, ProtocolMessage,
     },
     storage::{DeliveryState, KeeperStore},
@@ -779,6 +785,36 @@ async fn recording(alice: &Node, bob: &Node, shape: &Shape, bytes: usize) -> Vec
     }
 }
 
+/// A real recording through the node: its own parts, encryption and pauses.
+async fn real_recording(alice: &Node, bob: &Node, seconds: usize, bytes: usize) {
+    let mut file = random(bytes);
+    file[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]); // WebM
+    let voice = VoiceSend {
+        chat: VoiceChat::Direct(bob.peer),
+        client_id: random(16).try_into().unwrap(),
+        codec: VoiceCodec::OpusWebm,
+        duration_ms: seconds as u32 * 1000,
+        bytes: file.clone(),
+    };
+    let id = alice
+        .ask(|tx| NodeCommand::SendVoiceStored(voice, tx))
+        .await
+        .unwrap();
+    wait(NETWORK, "the recording", || async {
+        let rows = alice.messages(bob.peer).await;
+        let voice = rows.into_iter().find(|row| row.id == id)?.voice?;
+        let delivery = voice.delivery?;
+        assert_ne!(delivery.state, VoiceDeliveryState::Failed);
+        (delivery.state == VoiceDeliveryState::Acknowledged).then_some(())
+    })
+    .await;
+    let rows = bob.messages(alice.peer).await;
+    let voice = rows.into_iter().filter_map(|row| row.voice).next_back();
+    let id = voice.unwrap().voice_id.parse().unwrap();
+    let blob = bob.ask(|tx| NodeCommand::QueryVoiceBlob(id, tx)).await;
+    assert!(blob.unwrap().bytes == file, "the recording has changed");
+}
+
 /// Text, voice of 30 s / 2 min / 5 min, and an HTTPS upload of the same audio
 /// through one nginx and one capture point. Writes events.jsonl and summary.json.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -832,6 +868,19 @@ async fn measure_voice_text_and_upload() {
             );
             sleep(Duration::from_secs(1)).await;
         }
+        let phase = format!("voice_{name}_node");
+        let parts = VOICE.split(bytes).unwrap();
+        evidence.phase(&phase);
+        real_recording(&alice, &bob, seconds, bytes).await;
+        evidence.phase("between");
+        messages += 1;
+        report.insert(
+            phase,
+            json!({"audio_bytes": bytes, "parts": parts.len(),
+                "wire_bytes": parts.iter().map(|p| p.rung.wire).sum::<usize>(),
+                "model_bytes": parts.iter().map(|p| p.rung.live).sum::<usize>()}),
+        );
+        sleep(Duration::from_secs(1)).await;
         let client = reqwest::Client::builder()
             .no_proxy()
             .http1_only()

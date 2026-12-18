@@ -581,3 +581,269 @@ async fn the_largest_recording_is_stored_and_read_well_within_five_seconds() {
     eprintln!("1 MiB: store {stored:?}, repeat {repeated:?}, read {read:?}");
     assert!(stored.max(repeated).max(read) < Duration::from_secs(2));
 }
+
+// ---------------------------------------------------------------- update of a
+// real profile. The fixtures come from the last commit before voice messages:
+//   git worktree add <old> 1afeb86
+//   copy tests/support/schema10_profiles.rs to <old>/tests/
+//   in <old>: ME55_SCHEMA10_DIR=<empty dir> cargo test --test schema10_profiles -- --ignored --exact make
+// Then here, with ME55_SCHEMA10_DIR and ME55_OLD_PEER_EXE (the test program
+// built above): cargo test --test voice_e2e -- --ignored updated_
+// The fixtures themselves are only copied, never opened.
+
+fn schema10(profile: &str) -> tempfile::TempDir {
+    let root = std::env::var_os("ME55_SCHEMA10_DIR").expect("set ME55_SCHEMA10_DIR");
+    let copy = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(std::path::Path::new(&root).join(profile)).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+    }
+    copy
+}
+
+fn files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|file| file.unwrap())
+        .map(|file| {
+            let name = file.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(file.path()).unwrap())
+        })
+        .collect()
+}
+
+type Table = (Vec<String>, Vec<Vec<rusqlite::types::Value>>);
+
+/// Every row of every table, read without changing the file.
+fn tables(dir: &std::path::Path) -> std::collections::BTreeMap<String, Table> {
+    let db = rusqlite::Connection::open(dir.join("messages.db")).unwrap();
+    let names: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut select = db.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+            let columns: Vec<String> = select.column_names().iter().map(|c| c.to_string()).collect();
+            let rows = select
+                .query_map([], |r| (0..columns.len()).map(|i| r.get(i)).collect())
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (name, (columns, rows))
+        })
+        .collect()
+}
+
+impl Node {
+    async fn updated(dir: tempfile::TempDir) -> Self {
+        let mut node = Self {
+            dir,
+            identity: Identity::generate(), // replaced by the one in the profile
+            keeper: false,
+            keepers: vec![],
+            old: false,
+            port: 0,
+            tx: mpsc::channel(1).0,
+            events: mpsc::channel(1).1,
+            task: tokio::spawn(async {}),
+        };
+        node.restart().await;
+        node
+    }
+    async fn texts(&self, peer: PeerId) -> Vec<String> {
+        let rows = self.messages(peer).await;
+        rows.into_iter().map(|m| m.content).collect()
+    }
+    async fn group_texts(&self, group: GroupId) -> Vec<String> {
+        let rows = self
+            .ask(|tx| NodeCommand::QueryGroupMessagePage(group, None, tx))
+            .await
+            .unwrap();
+        rows.into_iter().map(|m| m.content).collect()
+    }
+    async fn group(&self) -> GroupId {
+        let mut groups = self.ask(NodeCommand::QueryGroups).await;
+        assert_eq!(groups.len(), 1);
+        assert_eq!((groups[0].name.as_str(), groups[0].member_count), ("Старая группа", 3));
+        hex::decode(groups.remove(0).group_id).unwrap().try_into().unwrap()
+    }
+}
+
+fn times(texts: &[String], text: &str) -> usize {
+    texts.iter().filter(|t| t.as_str() == text).count()
+}
+
+#[test]
+#[ignore = "needs profiles of the previous release: set ME55_SCHEMA10_DIR"]
+fn updated_schema_10_keeps_every_row_and_a_wrong_key_changes_nothing() {
+    use ME55_messenger::storage::MessageStore;
+    for profile in ["alice", "bob", "carol"] {
+        let dir = schema10(profile);
+        let path = dir.path();
+        for fingerprint in [true, false] {
+            if !fingerprint {
+                // A database from before the key fingerprint: the data itself proves the key.
+                let db = rusqlite::Connection::open(path.join("messages.db")).unwrap();
+                db.execute("DELETE FROM dek_fingerprint", []).unwrap();
+            }
+            let before = files(path);
+            for source in [DekSource::Keyring, DekSource::AndroidKeystore, DekSource::PlainFile] {
+                assert!(MessageStore::open_with_source(path, [78; 32], source).is_err());
+            }
+            assert!(files(path) == before, "{profile}: a wrong key changed the profile");
+        }
+
+        let dir = schema10(profile);
+        let path = dir.path();
+        let before = tables(path);
+        assert!(!before.contains_key("voice_files"));
+        drop(MessageStore::open_with_source(path, [77; 32], DekSource::PlainFile).unwrap());
+        let after = tables(path);
+        let mut rows = 0;
+        for (name, (columns, old)) in &before {
+            let (new_columns, new) = &after[name];
+            assert_eq!(&new_columns[..columns.len()], &columns[..], "{profile}.{name}");
+            if name == "sqlite_sequence" {
+                assert!(old.iter().all(|row| new.contains(row)), "{profile}: ids start over");
+                continue;
+            }
+            let new: Vec<_> = new.iter().map(|row| row[..columns.len()].to_vec()).collect();
+            assert!(&new == old, "{profile}.{name} changed");
+            rows += old.len();
+        }
+        let db = rusqlite::Connection::open(path.join("messages.db")).unwrap();
+        let one = |query: &str| db.query_row(query, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(one("SELECT cast(user_version AS TEXT) FROM pragma_user_version"), "11");
+        assert_eq!(one("PRAGMA integrity_check"), "ok");
+        assert_eq!(one("SELECT cast(count(*) AS TEXT) FROM pragma_foreign_key_check"), "0");
+        drop(db);
+        // The second start finds nothing to do.
+        drop(MessageStore::open_with_source(path, [77; 32], DekSource::PlainFile).unwrap());
+        assert!(tables(path) == after, "{profile}: the update ran twice");
+        eprintln!("{profile}: {} tables, {rows} rows unchanged", before.len());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs profiles of the previous release: set ME55_SCHEMA10_DIR"]
+async fn updated_profiles_deliver_their_queue_and_exchange_voice() {
+    let alice = Node::updated(schema10("alice")).await;
+    let bob = Node::updated(schema10("bob")).await;
+    let carol = Node::updated(schema10("carol")).await;
+    let group = alice.group().await;
+    assert_eq!(bob.group().await, group);
+    for text in ["привет, Боб", "Боб на связи", "из очереди 1", "из очереди 2"] {
+        assert_eq!(times(&alice.texts(bob.peer()).await, text), 1, "{text}");
+    }
+    for text in ["в группе от Алисы", "в группе от Кэрол", "группа из очереди"] {
+        assert_eq!(times(&alice.group_texts(group).await, text), 1, "{text}");
+    }
+    assert_eq!(bob.texts(alice.peer()).await.len(), 2);
+
+    // The queue written by the old release arrives once, over the old sessions.
+    let sessions = count(&alice, "SELECT count(*) FROM ratchet_sessions");
+    assert_eq!(sessions, 2);
+    alice.connect(&bob).await;
+    alice.connect(&carol).await;
+    let started = Instant::now();
+    while count(&alice, "SELECT count(*) FROM outbox") > 1 {
+        assert!(started.elapsed() < Duration::from_secs(60), "the queue did not drain");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let received = bob.texts(alice.peer()).await;
+    assert_eq!(received.len(), 4, "{received:?}");
+    assert_eq!(times(&received, "из очереди 1") + times(&received, "из очереди 2"), 2);
+    assert_eq!(times(&bob.group_texts(group).await, "группа из очереди"), 1);
+
+    let file = recording(89_146 + 5000);
+    let chat = VoiceChat::Direct(bob.peer());
+    alice.send_voice(chat, 1, &file).await;
+    bob.received(VoiceChat::Direct(alice.peer()), 60, &file).await;
+    alice.until(chat, 10, |d| d.state == State::Acknowledged).await;
+    let back = recording(4000);
+    bob.send_voice(VoiceChat::Group(group), 2, &back).await;
+    alice.received(VoiceChat::Group(group), 60, &back).await;
+    alice.send_text(bob.peer(), "после обновления").await;
+    bob.send_text(alice.peer(), "ответ после обновления").await;
+    let started = Instant::now();
+    while times(&alice.texts(bob.peer()).await, "ответ после обновления") == 0
+        || times(&bob.texts(alice.peer()).await, "после обновления") == 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "texts stopped");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count(&alice, "SELECT count(*) FROM ratchet_sessions"), sessions);
+}
+
+/// Alice has updated, Bob still runs the previous release as its own program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs the previous release: set ME55_SCHEMA10_DIR and ME55_OLD_PEER_EXE"]
+async fn updated_client_and_the_previous_release_understand_each_other() {
+    let exe = std::env::var_os("ME55_OLD_PEER_EXE").expect("set ME55_OLD_PEER_EXE");
+    let old = |test: &str, dir: &std::path::Path| {
+        let mut command = std::process::Command::new(&exe);
+        command.args([test, "--ignored", "--exact"]);
+        command.env("ME55_SCHEMA10_DIR", dir);
+        command
+    };
+    let mut alice = Node::updated(schema10("alice")).await;
+    let profile = schema10("bob");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("bob");
+    std::fs::rename(profile.path(), &dir).unwrap();
+    let mut process = old("serve", &dir).spawn().unwrap();
+    let address: Multiaddr = timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(address) = std::fs::read_to_string(dir.with_extension("address")) {
+                return address.parse().unwrap();
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the previous release did not start");
+    let Some(Protocol::P2p(bob)) = address.iter().last() else {
+        panic!("no peer id")
+    };
+    alice.tx.send(NodeCommand::Connect(address)).await.unwrap();
+
+    let file = recording(89_146 + 100);
+    let chat = VoiceChat::Direct(bob);
+    alice.send_voice(chat, 1, &file).await;
+    let waiting = alice.until(chat, 60, |d| d.state == State::NeedsUpdate).await;
+    assert_eq!(waiting.sent_parts, 0);
+    alice.send_text(bob, "после голосового").await;
+    // Everything but the message to a stranger is confirmed by the old client.
+    let started = Instant::now();
+    while count(&alice, "SELECT count(*) FROM outbox") > 1 {
+        assert!(started.elapsed() < Duration::from_secs(60), "the old client refused something");
+        sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(dir.with_extension("stop"), "").unwrap();
+    assert!(process.wait().unwrap().success());
+
+    // Bob updates too: his history is whole, the recording arrives by itself.
+    std::fs::rename(&dir, profile.path()).unwrap();
+    let mut bob = Node::updated(profile).await;
+    let texts = bob.texts(alice.peer()).await;
+    assert_eq!(texts.iter().filter(|t| t.contains(STUB)).count(), 1, "{texts:?}");
+    for text in ["из очереди 1", "из очереди 2", "после голосового"] {
+        assert_eq!(times(&texts, text), 1, "{texts:?}");
+    }
+    assert_eq!(texts.len(), 6, "{texts:?}");
+    alice.connect(&bob).await;
+    bob.received(VoiceChat::Direct(alice.peer()), 60, &file).await;
+
+    // There is no way back: the old release refuses the profile, and leaves it alone.
+    bob.stop().await;
+    alice.stop().await;
+    let before = files(bob.dir.path());
+    let refused = old("refuses_the_updated_profile", bob.dir.path()).status().unwrap();
+    assert!(refused.success());
+    assert!(files(bob.dir.path()) == before);
+}

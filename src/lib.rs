@@ -13,6 +13,11 @@ pub(crate) mod serde_helpers;
 #[cfg(feature = "gui")]
 pub mod gui;
 
+// Checks of voice parameters, one copy for both carriers of the commands.
+#[cfg(any(feature = "gui", feature = "webbridge"))]
+#[path = "gui/voice_ipc.rs"]
+pub(crate) mod voice_ipc;
+
 // WebSocket command bridge. Gated on the `webbridge` feature. Mirrors the
 // Tauri `invoke` command surface over a localhost WebSocket so a plain
 // WebView frontend (Ubuntu Touch click package, any browser) can drive the

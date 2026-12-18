@@ -46,13 +46,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use crate::core::{GuiEvent, NodeCommand};
+use crate::voice_ipc;
 
 #[path = "webbridge_auth.rs"]
 mod auth;
 use auth::BridgeAuth;
 
-#[path = "gui/voice_ipc.rs"]
-mod voice_ipc;
 #[path = "webbridge_voice.rs"]
 mod voice;
 use voice::Uploads;

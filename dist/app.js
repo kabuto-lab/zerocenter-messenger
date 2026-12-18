@@ -100,9 +100,10 @@ function renderInbox(){
     :`<header class="inbox-heading"><h1>${sections[state.section]}</h1>${state.section==='profile'?'':button('plus',state.section==='groups'?'create-group':'add-contact',state.section==='groups'?'Создать группу':'Добавить контакт')}</header>${state.section==='profile'?'<div class="profile-aside"><h2>Ваше пространство.</h2><p>Контактный код и настройки этого устройства.</p><button class="primary wide" data-action="profile-open">Открыть профиль</button></div>':`<label class="search-wrap">${icon('search')}<input id="list-search" type="search" placeholder="Найти разговор" aria-label="Поиск в списке" value="${esc(state.query)}"></label><div class="chat-list" id="chat-list"></div>`}<div class="inbox-foot">${connectionButton()}</div>`;
   renderRows();
 }
-const resendRequiredCodes=new Set(['protocol_upgrade_requires_resend','session_replaced_requires_resend','expired_prekey','unknown_prekey_generation','pq_policy_requires_resend']);
+const resendRequiredCodes=new Set(['protocol_upgrade_requires_resend','session_replaced_requires_resend','expired_prekey','unknown_prekey_generation','pq_policy_requires_resend','invalid_content']);
 // One line for our own recording, direct or group. The node sums up all recipients
 // in voice.delivery; there is no "read" or "listened" state.
+const leftGroup=(delivery,group)=>group&&delivery.error_code==='membership_changed';
 function voiceStatus(voice,group){
   const delivery=voice.delivery,count=value=>Number.isSafeInteger(value)&&value>0?value:0;
   const total=count(delivery.total_parts),sent=Math.min(total,count(delivery.sent_parts));
@@ -113,7 +114,7 @@ function voiceStatus(voice,group){
     needs_update:group?'Нужна новая версия у участников':'Нужна новая версия у собеседника',
     sending:total?`Передано ${sent} из ${total}`:'Отправляется',
     in_mailbox:'В хранилище',acknowledged:partly||'Доставлено',
-    failed:resendRequiredCodes.has(delivery.error_code)?'Нужна новая отправка':'Ошибка отправки',expired:'Срок отправки истёк',
+    failed:leftGroup(delivery,group)?'Получателя или вас больше нет в группе':resendRequiredCodes.has(delivery.error_code)?'Нужна новая отправка':'Ошибка отправки',expired:'Срок отправки истёк',
   }[delivery.state]||'Сохранено на устройстве';
   return delivery.state!=='acknowledged'&&partly&&delivered?`${partly} · ${label[0].toLocaleLowerCase()}${label.slice(1)}`:label;
 }
@@ -122,7 +123,7 @@ function voiceDelivery(message,group){
   const title=delivery.state==='acknowledged'?'Запись сохранена на устройстве получателя. Это не отметка о прослушивании.':`Состояние отправки. Отсутствие подтверждения не доказывает, что голосовое не получено.${delivery.error_code?` Код: ${delivery.error_code}`:''}`;
   const retry=!failed?'':resendRequiredCodes.has(delivery.error_code)
     ?`<button class="secondary" data-voice-action="resend" data-history-id="${esc(message.id)}">Вернуть запись для отправки</button>`
-    :`<button class="secondary" data-action="retry-voice" data-voice-key="${esc(voice_id)}">Повторить отправку</button>`;
+    :`<button class="secondary" data-action="retry-voice" data-voice-key="${esc(voice_id)}">${leftGroup(delivery,group)?'Повторить, если участника вернули':'Повторить отправку'}</button>`;
   return`<span class="status-label" title="${esc(title)}">${icon(delivery.state==='acknowledged'?'check':'clock')}<span data-voice-status="">${esc(voiceStatus(message.voice,group))}</span></span>${retry}`;
 }
 // The node still holds the recording: only its key goes back, the bytes stay the same.
