@@ -45,7 +45,7 @@ fn control_group(ctrl: &GroupControl) -> &GroupId {
 }
 
 impl MessageStore {
-    fn group_message_until_in(
+    pub(super) fn group_message_until_in(
         &self,
         tx: &Connection,
         group: &GroupId,
@@ -483,32 +483,11 @@ impl MessageStore {
             None
         } else {
             let envelope = GroupMessageEnvelope::from_bytes(input.content)?;
-            let members = self.group_members(&envelope.group_id)?;
-            ensure!(
-                members.iter().any(|m| m == input.sender)
-                    && members.iter().any(|m| m == input.recipient),
-                "group message sender/recipient is not a member"
-            );
-            let blob = self
-                .their_sender_key_load(&envelope.group_id, input.sender)?
-                .ok_or_else(|| anyhow::anyhow!("group sender key is missing"))?;
-            let mut receiver = ReceiverChain::from_json(&blob)?;
-            let plaintext = receiver.decrypt_v2(
-                &envelope.msg,
-                &crate::protocol::group::build_group_ad_v2(
-                    &envelope.group_id,
-                    input.sender,
-                    envelope.epoch,
-                    envelope.generation,
-                    &envelope.verify_pub,
-                ),
-            )?;
+            let plaintext = self.group_open_in(&tx, &envelope, input.sender, input.recipient)?;
             ensure!(
                 !plaintext.is_empty() && plaintext.len() <= 16_000,
                 "invalid group message size"
             );
-            self.their_sender_key_save(&envelope.group_id, input.sender, &receiver.to_json()?)?;
-            self.advance_group_index_in(&tx, &envelope, input.sender, receiver.next_index())?;
             self.group_message_until_in(
                 &tx,
                 &envelope.group_id,
@@ -531,6 +510,109 @@ impl MessageStore {
         })
     }
 
+    /// Our sender chain for the current epoch, with its key on the way to every
+    /// member. `voice_parts`: how many voice indexes the caller is about to use.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn group_sender_in(
+        &self,
+        tx: &Connection,
+        group: &GroupId,
+        me: &[u8],
+        members: &[Vec<u8>],
+        keypair: &Keypair,
+        expires_at: i64,
+        voice_parts: i64,
+    ) -> Result<(SenderChain, u64)> {
+        let stored = match self.my_sender_key_load(group)? {
+            Some(_) if self.voice_rotation_due(tx, group, voice_parts)? => None,
+            stored => stored,
+        };
+        let chain = match stored {
+            Some(blob) => SenderChain::from_json(&blob)?,
+            None => {
+                self.group_rotate_sender_in_transaction(tx, group, me)?;
+                let chain = SenderChain::from_json(
+                    &self
+                        .my_sender_key_load(group)?
+                        .ok_or_else(|| anyhow::anyhow!("missing rotated sender"))?,
+                )?;
+                self.queue_bundle_in(tx, group, me, members, keypair, expires_at)?;
+                chain
+            }
+        };
+        let epoch = self
+            .group_get(group)?
+            .ok_or_else(|| anyhow::anyhow!("unknown group"))?
+            .epoch;
+        let distributed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM group_bundle_epoch WHERE group_id=?1 AND epoch=?2 AND gen=?3)",
+            params![&group[..],epoch as i64,chain.gen() as i64],|r|r.get(0))?;
+        if !distributed {
+            self.queue_bundle_in(tx, group, me, members, keypair, expires_at)?;
+        }
+        Ok((chain, epoch))
+    }
+
+    pub(super) fn group_seal(
+        chain: &mut SenderChain,
+        group: &GroupId,
+        me: &[u8],
+        epoch: u64,
+        content: &[u8],
+    ) -> Result<GroupMessageEnvelope> {
+        let bundle = chain.current_bundle();
+        ensure!(bundle.index < u32::MAX, "group chain index exhausted");
+        let msg = chain.encrypt_v2(
+            content,
+            &crate::protocol::group::build_group_ad_v2(
+                group,
+                me,
+                epoch,
+                bundle.gen,
+                &bundle.verify_pub,
+            ),
+        );
+        Ok(GroupMessageEnvelope {
+            ver: 2,
+            epoch,
+            generation: bundle.gen,
+            verify_pub: bundle.verify_pub,
+            group_id: *group,
+            msg,
+        })
+    }
+
+    /// Decrypt one message of a member and advance its chain in `tx`.
+    pub(super) fn group_open_in(
+        &self,
+        tx: &Connection,
+        envelope: &GroupMessageEnvelope,
+        sender: &[u8],
+        recipient: &[u8],
+    ) -> Result<Vec<u8>> {
+        let members = self.group_members(&envelope.group_id)?;
+        ensure!(
+            members.iter().any(|m| m == sender) && members.iter().any(|m| m == recipient),
+            "group message sender/recipient is not a member"
+        );
+        let blob = self
+            .their_sender_key_load(&envelope.group_id, sender)?
+            .ok_or_else(|| anyhow::anyhow!("group sender key is missing"))?;
+        let mut receiver = ReceiverChain::from_json(&blob)?;
+        let plaintext = receiver.decrypt_v2(
+            &envelope.msg,
+            &crate::protocol::group::build_group_ad_v2(
+                &envelope.group_id,
+                sender,
+                envelope.epoch,
+                envelope.generation,
+                &envelope.verify_pub,
+            ),
+        )?;
+        self.their_sender_key_save(&envelope.group_id, sender, &receiver.to_json()?)?;
+        self.advance_group_index_in(tx, envelope, sender, receiver.next_index())?;
+        Ok(plaintext)
+    }
+
     pub fn queue_group_message(
         &self,
         group: &GroupId,
@@ -548,49 +630,9 @@ impl MessageStore {
         let tx = self.conn.unchecked_transaction()?;
         let members = self.group_members(group)?;
         ensure!(members.iter().any(|m| m == me), "not a group member");
-        let mut chain = match self.my_sender_key_load(group)? {
-            Some(blob) => SenderChain::from_json(&blob)?,
-            None => {
-                self.group_rotate_sender_in_transaction(&tx, group, me)?;
-                let chain = SenderChain::from_json(
-                    &self
-                        .my_sender_key_load(group)?
-                        .ok_or_else(|| anyhow::anyhow!("missing rotated sender"))?,
-                )?;
-                self.queue_bundle_in(&tx, group, me, &members, keypair, expires_at)?;
-                chain
-            }
-        };
-        let epoch = self
-            .group_get(group)?
-            .ok_or_else(|| anyhow::anyhow!("unknown group"))?
-            .epoch;
-        let bundle = chain.current_bundle();
-        let distributed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM group_bundle_epoch WHERE group_id=?1 AND epoch=?2 AND gen=?3)",
-            params![&group[..],epoch as i64,bundle.gen as i64],|r|r.get(0))?;
-        if !distributed {
-            self.queue_bundle_in(&tx, group, me, &members, keypair, expires_at)?;
-        }
-        ensure!(bundle.index < u32::MAX, "group chain index exhausted");
-        let msg = chain.encrypt_v2(
-            content,
-            &crate::protocol::group::build_group_ad_v2(
-                group,
-                me,
-                epoch,
-                bundle.gen,
-                &bundle.verify_pub,
-            ),
-        );
-        let body = GroupMessageEnvelope {
-            ver: 2,
-            epoch,
-            generation: bundle.gen,
-            verify_pub: bundle.verify_pub,
-            group_id: *group,
-            msg,
-        }
-        .to_bytes()?;
+        let (mut chain, epoch) =
+            self.group_sender_in(&tx, group, me, &members, keypair, expires_at, 0)?;
+        let body = Self::group_seal(&mut chain, group, me, epoch, content)?.to_bytes()?;
         self.my_sender_key_save(group, &chain.to_json()?)?;
         let history_id = self.group_message_until_in(&tx, group, me, content, expires_at)?;
         for peer in members.iter().filter(|peer| peer.as_slice() != me) {

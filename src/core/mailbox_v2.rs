@@ -14,6 +14,9 @@ pub(super) enum MailboxWork {
     List,
     Fetch(crate::storage::FetchKey),
     Ack(crate::storage::AckTask),
+    /// Any keeper request of the voice scheduler, see `voice.rs`.
+    Voice(super::voice::VoiceRpc),
+    VoiceFetch(crate::storage::FetchKey),
 }
 
 impl P2PNode {
@@ -162,10 +165,17 @@ impl P2PNode {
             return;
         };
         let now = unix_seconds_now();
-        if response
+        let valid = response
             .verify(&pending.request, &peer.to_bytes(), now)
-            .is_err()
-        {
+            .is_ok();
+        if let MailboxWork::Voice(rpc) = pending.work {
+            self.voice_keeper_answer(peer, rpc, valid.then_some(response.body));
+            return;
+        }
+        if matches!(pending.work, MailboxWork::VoiceFetch(_)) {
+            self.voice_fetch_finished();
+        }
+        if !valid {
             return;
         }
         let Some(store) = &self.message_store else {
@@ -219,9 +229,15 @@ impl P2PNode {
             } => {
                 self.accept_mailbox_response(swarm, peer, request_id, response);
                 self.maintain_mailbox_receiver(swarm);
+                // A new page may list voice records.
+                self.voice.wake_now();
             }
-            request_response::Event::OutboundFailure { request_id, .. } => {
-                self.inflight_mailbox.remove(&request_id);
+            request_response::Event::OutboundFailure { peer, request_id, .. } => {
+                match self.inflight_mailbox.remove(&request_id).map(|rpc| rpc.work) {
+                    Some(MailboxWork::Voice(rpc)) => self.voice_keeper_answer(peer, rpc, None),
+                    Some(MailboxWork::VoiceFetch(_)) => self.voice_fetch_finished(),
+                    _ => {}
+                }
             }
             event => self.handle_mailbox_request(swarm, event),
         }

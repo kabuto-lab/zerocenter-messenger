@@ -13,6 +13,7 @@ mod session_repair;
 pub(crate) mod tcp_recovery;
 pub mod transport_failure;
 pub mod transport_policy;
+mod voice;
 
 pub use behaviour::{
     Behaviour, BehaviourEvent, DirectMessageRequest, DirectMessageResponse, MlKemPrekey,
@@ -21,3 +22,4 @@ pub use behaviour::{
 pub use scramble::{parse_obfs_key, scramble_handshake, MaybeScrambled, ScrambleStream};
 pub use transport_failure::TransportFailureKind;
 pub use transport_policy::TransportPolicy;
+pub use voice::VoiceWire;

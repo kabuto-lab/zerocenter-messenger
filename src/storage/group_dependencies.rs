@@ -289,8 +289,9 @@ impl MessageStore {
     /// Unknown deltas are authenticated by the outer DR and checked again once
     /// the founder is proven. They never mutate roster/history while buffered.
     pub fn group_dependency(&self, input: &GroupReceived<'_>) -> Result<Option<GroupDependency>> {
+        use crate::protocol::voice::{decode_group_body, KIND_VOICE_GROUP};
         ensure!(
-            (1..=2).contains(&input.kind) && input.content.len() <= 256 * 1024,
+            matches!(input.kind, 1 | 2 | KIND_VOICE_GROUP) && input.content.len() <= 256 * 1024,
             "invalid group content"
         );
         let (group, epoch, key) = if input.kind == 1 {
@@ -362,7 +363,11 @@ impl MessageStore {
                 }
             }
         } else {
-            let env = GroupMessageEnvelope::from_bytes(input.content)?;
+            let env = if input.kind == KIND_VOICE_GROUP {
+                decode_group_body(input.content)?
+            } else {
+                GroupMessageEnvelope::from_bytes(input.content)?
+            };
             ensure!(
                 env.ver == 2
                     && env.msg.index < u32::MAX

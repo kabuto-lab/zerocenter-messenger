@@ -103,6 +103,25 @@ impl MessageStore {
             },
         )
     }
+    /// SHA-256 of a prepared wire, without reading the wire itself.
+    pub fn outbox_wire_digest(&self, id: i64) -> Result<Option<[u8; 32]>> {
+        let meta: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT establishment_suite FROM outbox WHERE id=?1 AND is_wire_bytes=1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(meta) = meta else { return Ok(None) };
+        let record: SuiteRecord = serde_json::from_slice(&self.decrypt_at_rest(&meta)?)?;
+        anyhow::ensure!(
+            record.scope == 0 && record.row == id,
+            "prepared suite binding mismatch"
+        );
+        Ok(Some(record.wire_sha256))
+    }
     pub fn outbox_suite_for_wire(&self, id: i64, wire: &[u8]) -> Result<Suite> {
         let suite = self.outbox_suite(id)?;
         let stored: Vec<u8> = self.conn.query_row(

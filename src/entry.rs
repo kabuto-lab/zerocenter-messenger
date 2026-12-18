@@ -157,6 +157,7 @@ pub async fn run() -> Result<()> {
             }
             cli.https_lab_ports && cfg!(feature = "https-lab")
         },
+        voice_lab_disabled: false,
         https_lab_trust_ders: Vec::new(),
         https_lab_server_cert_key: None,
         https_ingress_listen: cli.https_ingress_listen.clone(),

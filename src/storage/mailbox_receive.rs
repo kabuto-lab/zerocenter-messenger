@@ -237,8 +237,9 @@ impl MessageStore {
             count < MAX_FETCH_TASKS && bytes + blob.len() as i64 <= MAX_FETCH_BYTES,
             "mailbox fetch quota exceeded"
         );
-        tx.execute("INSERT INTO mailbox_fetch(keeper_tag,db_epoch,sequence,record_tag,expires_at,state,body) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![keeper,&epoch[..],entry.sequence as i64,tag,entry.expires_at,if entry.expires_at>now {"pending"}else{"rejected"},blob])?;
+        tx.execute("INSERT INTO mailbox_fetch(keeper_tag,db_epoch,sequence,record_tag,expires_at,state,body,bulk,sender_tag) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![keeper,&epoch[..],entry.sequence as i64,tag,entry.expires_at,if entry.expires_at>now {"pending"}else{"rejected"},blob,
+                crate::protocol::voice::TIERS.iter().any(|tier|tier.wire==entry.wire_len as usize),self.voice_sender_tag(&entry.sender)])?;
         Ok(())
     }
 }
