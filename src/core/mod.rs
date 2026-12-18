@@ -4,6 +4,7 @@ mod profile;
 pub mod identity;
 pub mod runtime_owner;
 pub mod transport_settings;
+pub mod voice_pacing;
 
 pub use config::Config;
 pub use node::{
