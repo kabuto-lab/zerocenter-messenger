@@ -693,3 +693,4 @@ async function init(){
 }
 const poll=setInterval(()=>{if(!document.hidden&&!$('#sheet').open)void sync();},10000);
 void init();
+document.head?.append(Object.assign(document.createElement('script'),{src:'voice.js',onload:()=>window.ME55Voice?.mount({state,invoke,currentChat,chatByKey,sync,toast,icon})}));
