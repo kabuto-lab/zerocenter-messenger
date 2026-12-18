@@ -78,6 +78,11 @@ pub async fn serve(
                         "event": "group-msg-received",
                         "payload": { "group_id": group_id, "sender": sender }
                     }),
+                    GuiEvent::VoiceProgress { client_id, voice_id, sent_parts, total_parts } => json!({
+                        "event": "voice-send-progress",
+                        "payload": { "client_id": client_id, "voice_id": voice_id,
+                            "sent_parts": sent_parts, "total_parts": total_parts }
+                    }),
                 };
                 // Err just means no clients are connected yet; drop it.
                 let _ = evt_tx.send(msg.to_string());

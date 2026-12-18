@@ -146,6 +146,8 @@ fn ensure_coordinator() -> anyhow::Result<&'static NodeCoordinator> {
             GuiEvent::GroupMessageReceived { .. } => {
                 crate::gui::android_notify::post_message_notification("ME55", "New group message");
             }
+            // Progress of our own recording is not a notification.
+            GuiEvent::VoiceProgress { .. } => {}
         }
     });
 

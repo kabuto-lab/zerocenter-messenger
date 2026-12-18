@@ -148,6 +148,17 @@ where
                                     }),
                                 );
                             }
+                            GuiEvent::VoiceProgress { client_id, voice_id, sent_parts, total_parts } => {
+                                let _ = handle.emit(
+                                    "voice-send-progress",
+                                    serde_json::json!({
+                                        "client_id": client_id,
+                                        "voice_id": voice_id,
+                                        "sent_parts": sent_parts,
+                                        "total_parts": total_parts,
+                                    }),
+                                );
+                            }
                         }
                     }
                 });

@@ -181,6 +181,8 @@ pub struct P2PNode {
     _profile_lock: ProfileLock,
 }
 
+const VOICE_UNAVAILABLE: &str = "Голосовые сообщения пока недоступны";
+
 /// Events the node pushes to a connected GUI frontend. Currently only
 /// inbound-DM notifications; structured as an enum so adding future
 /// event kinds (connection state, prekey-fetch outcomes, ...) stays
@@ -196,6 +198,9 @@ pub enum GuiEvent {
     /// translates this into a `"group-msg-received"` event — see the
     /// task #7 GUI commit for the forwarder wiring.
     GroupMessageReceived { group_id: String, sender: String },
+    /// A part of our own recording was handed over. `client_id` is 32 hex
+    /// digits, `voice_id` the local key from [`super::voice_api::VoiceDto`].
+    VoiceProgress { client_id: String, voice_id: String, sent_parts: u32, total_parts: u32 },
 }
 
 /// Inputs that travel only on the first message of a fresh session:
@@ -302,6 +307,14 @@ pub enum NodeCommand {
         tokio::sync::oneshot::Sender<Result<Option<crate::storage::DeliverySnapshot>, String>>,
     ),
     RetryDm(i64, tokio::sync::oneshot::Sender<Result<(), String>>),
+    /// Success (history row id) means the recording and its delivery intent have
+    /// committed locally, like [`Self::SendStored`]; the network is not awaited.
+    SendVoiceStored(super::voice_api::VoiceSend, tokio::sync::oneshot::Sender<Result<i64, String>>),
+    /// Read one complete recording by its local key.
+    QueryVoiceBlob(i64, tokio::sync::oneshot::Sender<Result<super::voice_api::VoiceBlob, String>>),
+    /// Retry failed recipients of our own recording (direct or group) with the
+    /// same stored bytes.
+    RetryVoice(i64, tokio::sync::oneshot::Sender<Result<(), String>>),
     /// Manually add a contact with an optional alias. Reply is
     /// `Ok(())` on success or `Err(string)` on failure.
     AddContact {
@@ -350,6 +363,7 @@ pub struct MessageDto {
     pub is_own: bool,
     /// Local queue state or receiver commit acknowledgement; never a read receipt.
     pub delivery: Option<crate::storage::DeliverySnapshot>,
+    pub voice: Option<super::voice_api::VoiceDto>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -398,6 +412,7 @@ pub struct GroupMessageDto {
     pub content: String,
     pub timestamp: i64,
     pub is_own: bool,
+    pub voice: Option<super::voice_api::VoiceDto>,
 }
 
 impl P2PNode {
@@ -1160,6 +1175,16 @@ impl P2PNode {
                                 .and_then(|s| s.delivery_for_history(history_id).map_err(|e| e.to_string()));
                             let _ = reply.send(result);
                         }
+                        // Voice interface stub: replaced by the core stream (V4).
+                        Some(NodeCommand::SendVoiceStored(_, reply)) => {
+                            let _ = reply.send(Err(VOICE_UNAVAILABLE.into()));
+                        }
+                        Some(NodeCommand::QueryVoiceBlob(_, reply)) => {
+                            let _ = reply.send(Err(VOICE_UNAVAILABLE.into()));
+                        }
+                        Some(NodeCommand::RetryVoice(_, reply)) => {
+                            let _ = reply.send(Err(VOICE_UNAVAILABLE.into()));
+                        }
                         Some(NodeCommand::RetryDm(history_id, reply)) => {
                             let result = self.message_store.as_ref()
                                 .ok_or_else(|| anyhow::anyhow!("Message store unavailable"))
@@ -1197,6 +1222,7 @@ impl P2PNode {
                                     .into_iter().map(|m| Ok(MessageDto {
                                         id: m.id,
                                         delivery: store.delivery_for_history(m.id)?,
+                                        voice: None,
                                         expires_at: m.timestamp.saturating_add(m.ttl),
                                         is_own: m.sender == own,
                                         sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
@@ -1271,7 +1297,7 @@ impl P2PNode {
                                             let me = self.identity.peer_id().to_bytes();
                                             let latest_message = s.get_conversation(&me, &pid_bytes, 1).ok()
                                                 .and_then(|rows| rows.into_iter().next()).map(|m| MessageDto {
-                                                    id: m.id, is_own: m.sender == me, delivery: None,
+                                                    id: m.id, is_own: m.sender == me, delivery: None, voice: None,
                                                     expires_at: m.timestamp.saturating_add(m.ttl),
                                                     sender: PeerId::from_bytes(&m.sender).map(|p| p.to_string()).unwrap_or_default(),
                                                     content: String::from_utf8_lossy(&m.ciphertext).into_owned(), timestamp: m.timestamp,
@@ -1302,6 +1328,7 @@ impl P2PNode {
                                         MessageDto {
                                             id: m.id,
                                             delivery: None,
+                                            voice: None,
                                             expires_at: m.timestamp.saturating_add(m.ttl),
                                             sender,
                                             content: String::from_utf8_lossy(&m.ciphertext)
@@ -4231,6 +4258,7 @@ impl P2PNode {
             id: m.id, expires_at: m.timestamp.saturating_add(m.ttl), is_own: m.sender == me,
             sender: PeerId::from_bytes(&m.sender).map(|p| p.to_base58()).unwrap_or_default(),
             content: String::from_utf8_lossy(&m.plaintext).into_owned(), timestamp: m.timestamp,
+            voice: None,
         }).collect())
     }
 
