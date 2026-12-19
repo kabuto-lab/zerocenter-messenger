@@ -274,7 +274,7 @@ impl Node {
     /// The last progress event is that of the whole delivery. The node stores a
     /// state first and reports it at the end of its next voice round, so a query
     /// may be answered in between.
-    async fn reported_whole(&mut self, total: u32) {
+    async fn reported_whole(&mut self, total: u32) -> Vec<(u32, u32)> {
         let mut seen = Vec::new();
         let started = Instant::now();
         while !seen.contains(&(total, total)) {
@@ -283,6 +283,7 @@ impl Node {
             seen.extend(progress(&self.drain_events()));
         }
         assert_eq!(seen.last(), Some(&(total, total)), "{seen:?}");
+        seen
     }
 }
 impl Drop for Node {
@@ -365,9 +366,8 @@ async fn a_recording_reaches_an_online_contact_and_texts_do_not_wait_for_it() {
         .await;
     eprintln!("text during a 5-part recording: {text_delay:?}");
 
-    let sent = progress(&alice.drain_events());
+    let sent = alice.reported_whole(5).await;
     assert!(sent.windows(2).all(|w| w[0].0 <= w[1].0), "{sent:?}");
-    assert_eq!(sent.last(), Some(&(5, 5)));
     // Bob hears about the text and the whole recording, not about its parts.
     let received = bob.drain_events();
     let count = received
