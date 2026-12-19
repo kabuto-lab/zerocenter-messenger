@@ -752,6 +752,13 @@ fn fill_pending(node: &P2PNode) {
     }
 }
 
+const KEPT: Answer = Answer::Deferred { retry_after: 5 };
+/// The session of a node with a peer, in memory and on disk.
+fn session(node: &P2PNode, peer: PeerId) -> (Option<String>, Option<Vec<u8>>) {
+    let memory = node.sessions.get(&peer).map(|s| s.to_json().unwrap());
+    (memory, store(node).load_session(&peer.to_bytes()).unwrap())
+}
+
 /// Finding 2: the recipient has no room for the recording that opens the
 /// session. The session opens all the same, in both directions.
 #[tokio::test]
@@ -771,10 +778,19 @@ async fn a_recipient_without_room_for_the_recording_still_opens_the_session() {
         let (_, first) = part_and_wire(&mut a, bp, &target, 0);
         let (_, second) = part_and_wire(&mut a, bp, &target, 1);
         let text = a.try_encrypt_offline(bp, "after voice").unwrap();
-        for _ in 0..2 {
-            assert_eq!(receive(&mut b, ap, &first), Answer::rejected());
+        // The session and the part are kept together, the one-time key is spent.
+        assert_eq!(receive(&mut b, ap, &first), KEPT);
+        assert_eq!(store(&b).kept_openings_for_test().0, 1);
+        // The same bytes are known before decryption, and nothing is written.
+        for restarted in [false, true] {
+            if restarted {
+                b.sessions.clear();
+            }
+            let (session, changes) = (session(&b, ap), store(&b).changes_for_test());
+            assert_eq!(receive(&mut b, ap, &first), KEPT);
+            assert_eq!(store(&b).changes_for_test(), changes);
+            assert_eq!(self::session(&b, ap), session);
         }
-        b.sessions.clear(); // A restart in between.
         assert!(receive(&mut b, ap, &text).is_applied(), "otpk {with_otpk}");
         assert_eq!(history(&b, ap), [b"after voice".to_vec()]);
         let reply = b.try_encrypt_offline(ap, "reply").unwrap();
@@ -782,6 +798,8 @@ async fn a_recipient_without_room_for_the_recording_still_opens_the_session() {
         // Room again: the same bytes complete the recording.
         store(&b).drop_unfinished_voice_for_test();
         assert!(receive(&mut b, ap, &first).is_applied());
+        assert_eq!(store(&b).kept_openings_for_test(), (0, 0));
+        assert!(receive(&mut b, ap, &first).is_applied(), "lost answer");
         assert!(receive(&mut b, ap, &second).is_applied());
         assert_eq!(recordings(&b, ap), 1);
     }
@@ -808,10 +826,23 @@ async fn texts_wait_for_an_unanswered_session_opening_without_spending_attempts(
     assert_eq!((row(&a).0, row(&a).2), (id, false), "encrypted too early");
     let state = store(&a).delivery_for_outbox(id).unwrap().unwrap();
     assert_eq!(state.attempts, 0);
-    // The answer, whatever it is, ends the wait.
-    a.live_answer(&hello, Answer::rejected()).unwrap();
-    a.drain_outbox_for(&mut swarm, bp);
+    // `RetryLater` says nothing about the session. Only several in a row let the
+    // text go, which then counts its own attempts.
+    for round in 1..=3 {
+        assert!(!row(&a).2, "{round}");
+        let parts = vec![PartState::default(); usize::from(target.info.total())];
+        let now = Instant::now();
+        a.voice.next_part(bp, target.file_id, parts, now);
+        a.live_answer(&hello, Answer::rejected()).unwrap();
+        assert_eq!(a.texts_wait_for_opening(bp, true), round < 3);
+        assert!(!store(&a)
+            .voice_opening_answered(hello.part.outbox_id)
+            .unwrap());
+        a.drain_outbox_for(&mut swarm, bp);
+    }
     assert!(row(&a).2, "the text is prepared");
+    // Nothing shows that the recipient has the session: it may be replaced.
+    assert!(a.forget_unconfirmed_opening(bp));
 }
 
 /// Finding 2: the recipient went back to a version without voice before the
@@ -954,6 +985,13 @@ async fn parts_encrypted_anew_get_the_room_of_their_old_copies() {
     keeper.trusted_by(&mut a);
     keeper.trusted_by(&mut b);
     let target = queue(&a, bp, 1, &recording(wire::MAX_VOICE_BYTES));
+    // Receipts that are due take rounds of their own, whatever the machine's
+    // speed: twelve rounds are then too few for twelve parts.
+    keeper.upload(&mut a, 6);
+    store(&a).voice_receipts_due_for_test();
+    keeper.upload(&mut a, 6);
+    let sent = delivery(&a, &target).sent_parts;
+    assert!((9..12).contains(&sent), "{sent}");
     keeper.upload(&mut a, 12);
     assert_eq!(delivery(&a, &target).state, VoiceDeliveryState::InMailbox);
     for index in 0..12 {
@@ -1222,4 +1260,243 @@ async fn a_forbidden_opening_takes_its_session_along_unless_it_was_sent() {
             assert!(receive(&mut b, ap, &text).is_applied());
         }
     }
+}
+
+/// Not even room for the part itself: the session stays, texts pass, and the
+/// sender encrypts the part again instead of believing that it has arrived.
+#[tokio::test]
+async fn an_opening_without_any_room_is_encrypted_again_and_never_looks_delivered() {
+    let (_ad, mut a) = node().await;
+    let (_bd, mut b) = node().await;
+    cache_prekey(&a, &b.identity);
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    fill_pending(&b);
+    store(&b).fill_kept_openings_for_test(true);
+    let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+    let (hello, first) = part_and_wire(&mut a, bp, &target, 0);
+    let answer = receive(&mut b, ap, &first);
+    assert_eq!(answer, rejected(RejectionReason::SessionReplaced));
+    let changes = store(&b).changes_for_test();
+    assert_eq!(receive(&mut b, ap, &first), answer, "a lost answer");
+    assert_eq!(store(&b).changes_for_test(), changes);
+    a.live_answer(&hello, answer).unwrap();
+    assert!(!a.texts_wait_for_opening(bp, true));
+    let text = a.try_encrypt_offline(bp, "text").unwrap();
+    assert!(receive(&mut b, ap, &text).is_applied());
+    store(&a).voice_reset_stale().unwrap();
+    let state = delivery(&a, &target);
+    assert_eq!(
+        (state.state, state.sent_parts, state.error_code),
+        (VoiceDeliveryState::Sending, 0, None)
+    );
+    let (_, again) = part_and_wire(&mut a, bp, &target, 0);
+    assert!(again != first);
+    assert_eq!(receive(&mut b, ap, &again), Answer::rejected(), "busy");
+    store(&b).drop_unfinished_voice_for_test();
+    assert!(receive(&mut b, ap, &again).is_applied());
+    let (_, second) = part_and_wire(&mut a, bp, &target, 1);
+    assert!(receive(&mut b, ap, &second).is_applied());
+    assert_eq!(recordings(&b, ap), 1);
+}
+
+/// Both sides open a session by voice at the same time, and neither has room.
+#[tokio::test]
+async fn refused_openings_of_both_sides_at_once_lose_nothing() {
+    let (_ad, mut a) = node().await;
+    let (_bd, mut b) = node().await;
+    cache_prekey(&a, &b.identity);
+    cache_prekey(&b, &a.identity);
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    let file = recording(100);
+    let wires = [(&mut a, bp), (&mut b, ap)].map(|(node, peer)| {
+        // Both parts of a pending recording, so that it can be refused.
+        let target = queue(node, peer, 1, &recording(PART_DATA + file.len()));
+        [0, 1].map(|index| part_and_wire(node, peer, &target, index).1)
+    });
+    for node in [&a, &b] {
+        // Contacts fill what strangers may not take.
+        for sender in 4..8 {
+            let id = [sender; 32];
+            store(node).add_contact(&id, &id, Some("Friend")).unwrap();
+        }
+        fill_pending(node);
+    }
+    let own = [session(&a, bp), session(&b, ap)];
+    assert_eq!(receive(&mut b, ap, &wires[0][0]), KEPT);
+    assert_eq!(receive(&mut a, bp, &wires[1][0]), KEPT);
+    // The one that wins the tie-break goes on with its own session.
+    let kept = [session(&a, bp) == own[0], session(&b, ap) == own[1]];
+    assert_eq!(
+        kept,
+        [ap.to_bytes() < bp.to_bytes(), bp.to_bytes() < ap.to_bytes()]
+    );
+    assert_eq!((recordings(&a, bp), recordings(&b, ap)), (1, 1));
+    for node in [&mut a, &mut b] {
+        node.sessions.clear();
+        store(node).drop_unfinished_voice_for_test();
+    }
+    let [from_a, from_b] = &wires;
+    for (to_b, to_a) in from_a.iter().zip(from_b) {
+        assert!(receive(&mut b, ap, to_b).is_applied());
+        assert!(receive(&mut a, bp, to_a).is_applied());
+    }
+    // The own recording and that of the other side.
+    assert_eq!((recordings(&a, bp), recordings(&b, ap)), (2, 2));
+    for _ in 0..2 {
+        let text = a.try_encrypt_offline(bp, "from a").unwrap();
+        assert!(receive(&mut b, ap, &text).is_applied());
+        let text = b.try_encrypt_offline(ap, "from b").unwrap();
+        assert!(receive(&mut a, bp, &text).is_applied());
+    }
+}
+
+/// A write that fails anywhere leaves neither half a session on disk nor another
+/// one in memory, and the same bytes open it later.
+#[tokio::test]
+async fn a_failed_write_of_a_refused_opening_changes_nothing() {
+    for table in [
+        "voice_kept_openings",
+        "ratchet_sessions",
+        "session_anchors",
+        "prekey_generation_floor",
+    ] {
+        let (_ad, mut a) = node().await;
+        let (_bd, mut b) = node().await;
+        cache_prekey(&a, &b.identity);
+        let (ap, bp) = (a.peer_id(), b.peer_id());
+        let otpk = b.pop_one_otpk_bundle().unwrap();
+        cache_otpk(&mut a, &b.identity.clone(), otpk);
+        fill_pending(&b);
+        let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+        let (_, first) = part_and_wire(&mut a, bp, &target, 0);
+        let keys = store(&b).otpks_for_test();
+        store(&b).fail_inserts_for_test(table, true);
+        assert_eq!(receive(&mut b, ap, &first), Answer::rejected(), "{table}");
+        assert_eq!(session(&b, ap), (None, None), "{table}");
+        assert_eq!(store(&b).kept_openings_for_test().0, 0, "{table}");
+        assert_eq!(store(&b).otpks_for_test(), keys, "{table}");
+        store(&b).fail_inserts_for_test(table, false);
+        assert_eq!(receive(&mut b, ap, &first), KEPT, "{table}");
+        assert_eq!(store(&b).otpks_for_test(), keys - 1, "{table}");
+        let (memory, disk) = session(&b, ap);
+        assert!(memory.map(String::into_bytes) == disk && disk.is_some());
+    }
+}
+
+/// The opening is not the first message of its chain.
+#[tokio::test]
+async fn a_refused_opening_with_a_gap_before_it_keeps_the_session() {
+    let (_ad, mut a) = node().await;
+    let (_bd, mut b) = node().await;
+    cache_prekey(&a, &b.identity);
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    fill_pending(&b);
+    let file = recording(PART_DATA + 50);
+    let info = VoiceInfo::for_file([1; 16], VoiceCodec::OpusWebm, 1, &file).unwrap();
+    let frame = info.encode_part(&file, 0).unwrap();
+    let key = a.cached_prekey(&bp).unwrap();
+    let hello = a.build_x3dh_hello(bp, key).unwrap();
+    a.sessions
+        .get_mut(&bp)
+        .unwrap()
+        .encrypt(b"lost", b"")
+        .unwrap();
+    let until = unix_seconds_now() + 600;
+    let (wire, _) = a
+        .ratchet_encrypt_and_wrap_bytes_expiring(
+            bp,
+            &frame,
+            Some(hello),
+            wire::KIND_VOICE_DM,
+            until,
+        )
+        .unwrap();
+    let (_, payload) = b.open_incoming(&wire).unwrap();
+    assert!(payload.n == 1 && payload.x3dh_eph.is_some());
+    assert_eq!(receive(&mut b, ap, &wire), KEPT);
+    assert_eq!(receive(&mut b, ap, &wire), KEPT);
+    assert!(a.persist_session(&bp));
+    let text = a.try_encrypt_offline(bp, "text").unwrap();
+    assert!(receive(&mut b, ap, &text).is_applied());
+    store(&b).drop_unfinished_voice_for_test();
+    assert!(receive(&mut b, ap, &wire).is_applied());
+}
+
+/// An opening whose content is refused for good, at once or after it waited.
+#[tokio::test]
+async fn a_worthless_opening_is_refused_by_its_tag_and_keeps_the_session() {
+    for waited in [false, true] {
+        let (_ad, mut a) = node().await;
+        let (_bd, mut b) = node().await;
+        cache_prekey(&a, &b.identity);
+        let (ap, bp) = (a.peer_id(), b.peer_id());
+        let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+        let (hello, wire) = part_and_wire(&mut a, bp, &target, 0);
+        if waited {
+            fill_pending(&b);
+            assert_eq!(receive(&mut b, ap, &wire), KEPT);
+            store(&b).delete_contact(&ap.to_bytes()).unwrap();
+            assert_eq!(store(&b).kept_openings_for_test(), (0, 0));
+        } else {
+            // Another recording already has this name.
+            let file = recording(PART_DATA + 99);
+            let info = VoiceInfo::for_file([1; 16], VoiceCodec::OpusWebm, 1, &file).unwrap();
+            let part = VoiceReceived {
+                sender: &ap.to_bytes(),
+                recipient: &bp.to_bytes(),
+                payload: b"other",
+                content: &info.encode_part(&file, 0).unwrap(),
+                kind: wire::KIND_VOICE_DM,
+                state: None,
+                otpk_id: None,
+                expires_at: unix_seconds_now() + 600,
+            };
+            store(&b)
+                .commit_received_voice(part, b.identity.keypair())
+                .unwrap();
+        }
+        let refused = rejected(RejectionReason::InvalidContent);
+        assert_eq!(receive(&mut b, ap, &wire), refused, "waited {waited}");
+        let changes = store(&b).changes_for_test();
+        assert_eq!(receive(&mut b, ap, &wire), refused);
+        assert_eq!(store(&b).changes_for_test(), changes);
+        a.live_answer(&hello, refused).unwrap();
+        assert_eq!(delivery(&a, &target).state, VoiceDeliveryState::Failed);
+        if !waited {
+            let text = a.try_encrypt_offline(bp, "text").unwrap();
+            assert!(receive(&mut b, ap, &text).is_applied());
+        }
+    }
+}
+
+/// The opening comes from a keeper while there is no room. It is acknowledged
+/// only after the recording has taken the part.
+#[tokio::test]
+async fn a_refused_opening_from_a_keeper_is_acknowledged_after_it_is_stored() {
+    let (_ad, mut a) = node().await;
+    let (_bd, mut b) = node().await;
+    cache_prekey(&a, &b.identity);
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    let keeper = Keeper::new();
+    keeper.trusted_by(&mut b);
+    fill_pending(&b);
+    let target = queue(&a, bp, 1, &recording(PART_DATA + 50));
+    for index in 0..2 {
+        let (_, wire) = part_and_wire(&mut a, bp, &target, index);
+        assert!(matches!(keeper.put(&a, wire), ResponseBody::Stored { .. }));
+    }
+    let text = a.try_encrypt_offline(bp, "text").unwrap();
+    keeper.list(&b);
+    keeper.download(&mut b, 3);
+    assert_eq!(store(&b).kept_openings_for_test().0, 1);
+    let me = bp.to_bytes();
+    let acks = store(&b).mailbox_due_acks(&me, unix_seconds_now(), 9);
+    let acks = acks.unwrap();
+    assert!(acks.is_empty(), "false receipt");
+    assert!(receive(&mut b, ap, &text).is_applied());
+    store(&b).drop_unfinished_voice_for_test();
+    store(&b).voice_retry_fetches_for_test();
+    keeper.download(&mut b, 4);
+    assert_eq!(recordings(&b, ap), 1);
+    assert_eq!(store(&b).kept_openings_for_test(), (0, 0));
 }

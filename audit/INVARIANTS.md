@@ -718,6 +718,10 @@ missing-state recovery are not implemented by P03. Old v3 group receivers do not
 produce the new group commit ACK; updated senders retain pending/failure rather
 than claiming delivery. DHT keeper durability and physical Android remain open.
 
+A refused voice part that opens the session is the one case in which the outer DR
+advances without its content being applied: the content is kept in the same commit
+or the sender encrypts it again (§43).
+
 Voice in a group (kind 4) does not go through `group_fanout`. The sender checks
 membership in every scheduling round, and the key or invitation queued for a
 member must be confirmed (or held by a keeper, on the keeper route) first. A
@@ -1001,8 +1005,8 @@ from taking what the others need: received audio leaves 64 MiB for our own; one
 sender has 96 MiB, a stranger 8 MiB, strangers together 64 MiB and 8 unfinished
 recordings. A stranger is a sender we have neither named, nor written to, nor met
 in a group where we wrote; being written to changes nothing. Beyond a limit the
-answer is RetryLater and nothing changes but, for a session opening, the session
-(below). 32 refusals are remembered per sender.
+answer is RetryLater and nothing changes; a part that opens a session is kept
+apart (below). 32 refusals are remembered per sender.
 
 Downloaded but unaccepted keeper records take at most 4 MiB, a quarter of that per
 sender, apart from the quota of texts. The sender with the fewest downloads goes
@@ -1030,12 +1034,24 @@ the peer could not open any later message without it; the same holds when its
 recording fails for good or its group changes.
 
 **Session openings.** A voice part may open the session. (1) The recipient keeps
-an authenticated session even if it refuses the recording, for now or for good:
-session and one-time prekey commit together, and the message key stays in the
-bounded cache of skipped keys, so the same bytes still open. (2) Until the
+an authenticated session even if it refuses the recording, for now or for good.
+The ordinary ratchet step, the one-time prekey, the reply prekey and the opened
+part commit in one transaction; memory follows that commit and nothing else. The
+part waits under the at-rest AEAD until its envelope expires, outside the 256 MiB:
+4 MiB in all, 2 MiB for strangers, two parts per sender. Its answer is `Deferred`.
+The same bytes are known by their receipt tag before any decryption; they store
+the waiting part if there is room now, and otherwise write nothing. Without room
+to wait only the tag stays, and the answer `SessionReplaced` makes the sender
+encrypt the part again in the session it has just opened. Content refused for
+good leaves the tag and gets `InvalidContent`. At most 1024 tags without content
+are kept, those of strangers go first. None of these answers is an ACK, so the
+sender never sees "delivered" before the recording has the part. A keeper record
+is acknowledged only then. (2) Until the
 recipient answers, or, if it is away, until a keeper has the part, our texts for
 it are neither encrypted nor sent; a RetryLater meanwhile costs them no attempt.
-Any answer to the opening is remembered on disk; a confirmed later message or
+RetryLater does not prove that the recipient has the session, for it may have
+failed to store it; after three in a row texts stop waiting. Any other answer to
+the opening is remembered on disk; a confirmed later message or
 anything received in the session confirms the opening as well. (3) If the
 recipient turns out not to support voice, or reports an outdated prekey, an
 opening without any such sign is dropped together with its session, and the next

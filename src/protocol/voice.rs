@@ -45,6 +45,12 @@ pub const MAX_STORED_PER_STRANGER: u64 = 8 * 1024 * 1024;
 pub const MAX_STORED_STRANGERS: u64 = 64 * 1024 * 1024;
 pub const MAX_PENDING_STRANGERS: usize = 8;
 
+/// Parts that open a session and have to wait for room, kept apart from the
+/// recordings: in all, of strangers, and how many of one sender.
+pub const MAX_KEPT_OPENINGS: u64 = 4 * 1024 * 1024;
+pub const MAX_KEPT_STRANGERS: u64 = 2 * 1024 * 1024;
+pub const MAX_KEPT_PER_SENDER: usize = 2;
+
 /// What our voice may take of a keeper, for one recipient and in all. Its
 /// quotas are 2 and 4 MiB; the rest stays free for our texts.
 pub const MAX_KEEPER_PER_RECIPIENT: u64 = 3 * 512 * 1024;

@@ -330,37 +330,6 @@ impl RatchetState {
         Ok(plaintext)
     }
 
-    /// [`Self::decrypt`], but the key of this message stays in the cache of
-    /// skipped keys, so the same bytes can be opened once more. For a session
-    /// opening whose content cannot be stored yet: the session goes on, the
-    /// content comes again. Same derivation, same bound on the cache.
-    pub(crate) fn decrypt_keeping_key(
-        &mut self,
-        msg: &RatchetMessage,
-        associated_data: &[u8],
-    ) -> Result<Vec<u8>, RatchetError> {
-        let Header { dh, pn, n } = msg.header;
-        let mut kept = self.clone();
-        if !kept.skipped.iter().any(|s| s.dh_pub == dh && s.n == n) {
-            if kept
-                .dhr
-                .as_ref()
-                .is_none_or(|known| *known.as_bytes() != dh)
-            {
-                kept.skip_message_keys(pn)?;
-                kept.dh_ratchet_step(PublicKey::from(dh));
-            }
-            let next = n.checked_add(1).ok_or(RatchetError::TooManySkipped)?;
-            kept.skip_message_keys(next)?;
-        }
-        let plaintext = kept
-            .clone()
-            .try_skipped(msg, associated_data)?
-            .ok_or(RatchetError::MessageKeyMissing)?;
-        *self = kept;
-        Ok(plaintext)
-    }
-
     fn decrypt_candidate(
         &mut self,
         msg: &RatchetMessage,
@@ -798,33 +767,6 @@ mod tests {
         let ct = alice.encrypt(b"hi bob", AD).unwrap();
         let pt = bob.decrypt(&ct, AD).unwrap();
         assert_eq!(pt, b"hi bob");
-    }
-
-    #[test]
-    fn an_opening_kept_for_later_leaves_a_working_session() {
-        let (mut alice, mut bob) = pair();
-        let packets: Vec<_> = (0..3u8)
-            .map(|i| alice.encrypt(&[i], b"ad").unwrap())
-            .collect();
-        let before = bob.to_json().unwrap();
-        assert!(bob.decrypt_keeping_key(&packets[0], b"other").is_err());
-        let mut forged = packets[0].clone();
-        forged.ciphertext[0] ^= 1;
-        assert!(bob.decrypt_keeping_key(&forged, b"ad").is_err());
-        assert!(bob.to_json().unwrap() == before, "a failure changed state");
-        assert_eq!(bob.decrypt_keeping_key(&packets[0], b"ad").unwrap(), [0]);
-        assert!(bob.has_received());
-        let after = bob.to_json().unwrap();
-        assert_eq!(bob.decrypt_keeping_key(&packets[0], b"ad").unwrap(), [0]);
-        assert!(bob.to_json().unwrap() == after, "a repeat changed state");
-        // Later messages and answers do not wait for it.
-        assert_eq!(bob.decrypt(&packets[2], b"ad").unwrap(), [2]);
-        let reply = bob.encrypt(b"reply", b"ad").unwrap();
-        assert_eq!(alice.decrypt(&reply, b"ad").unwrap(), b"reply");
-        assert_eq!(bob.decrypt(&packets[0], b"ad").unwrap(), [0]);
-        assert!(bob.decrypt(&packets[0], b"ad").is_err(), "opened for good");
-        assert!(bob.decrypt_keeping_key(&packets[0], b"ad").is_err());
-        assert_eq!(bob.decrypt(&packets[1], b"ad").unwrap(), [1]);
     }
 
     #[test]

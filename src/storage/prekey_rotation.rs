@@ -20,8 +20,19 @@ impl MessageStore {
         reference: &crate::protocol::prekey::SignedPrekeyRef,
         authored_at: i64,
     ) -> Result<()> {
-        reference.verify(&libp2p::PeerId::from_bytes(peer)?, authored_at)?;
         let tx = self.conn.unchecked_transaction()?;
+        self.remember_return_prekey_in(&tx, peer, reference, authored_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn remember_return_prekey_in(
+        &self,
+        tx: &rusqlite::Connection,
+        peer: &[u8],
+        reference: &crate::protocol::prekey::SignedPrekeyRef,
+        authored_at: i64,
+    ) -> Result<()> {
+        reference.verify(&libp2p::PeerId::from_bytes(peer)?, authored_at)?;
         let Some(mut anchor) = self.session_anchor(peer)? else {
             return Ok(());
         };
@@ -61,7 +72,6 @@ impl MessageStore {
                 self.encrypt_at_rest(&serde_json::to_vec(&anchor)?)
             ],
         )?;
-        tx.commit()?;
         Ok(())
     }
     pub fn return_prekey(

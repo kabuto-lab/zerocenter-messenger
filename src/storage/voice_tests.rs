@@ -1322,3 +1322,67 @@ fn the_plan_of_a_round_is_bounded_per_recipient() {
     let ids: Vec<u8> = rest.iter().map(|t| t.info.voice_id[0]).collect();
     assert!((16..20).all(|id| ids.contains(&id)), "{ids:?}");
 }
+
+/// Refused session openings wait in a place of their own with shares of it.
+#[test]
+fn the_room_for_refused_openings_has_shares_and_marks_do_not_pile_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let content = vec![7; 90_000];
+    let keep = |sender: &[u8], payload: &[u8], refused| {
+        let part = VoiceReceived {
+            sender,
+            recipient: b"me",
+            payload,
+            content: &content,
+            kind: KIND_VOICE_DM,
+            state: Some(ReceiveState::Active(b"state")),
+            otpk_id: None,
+            expires_at: week(),
+        };
+        store.voice_keep_opening(part, refused, None).unwrap()
+    };
+    let waits = |kept: KeptOpening| matches!(kept, KeptOpening::Waiting { .. });
+    // One sender has two places.
+    assert!(waits(keep(b"s", b"0", false)));
+    assert!(waits(keep(b"s", b"1", false)));
+    assert_eq!(keep(b"s", b"2", false), KeptOpening::Dropped);
+    let found = store.voice_kept_opening(b"s", b"me", b"1").unwrap();
+    assert!(matches!(found, Some(KeptOpening::Waiting { content: c, .. }) if c == content));
+    let found = store.voice_kept_opening(b"s", b"me", b"2").unwrap();
+    assert_eq!(found, Some(KeptOpening::Dropped));
+    assert_eq!(store.voice_kept_opening(b"t", b"me", b"1").unwrap(), None);
+    // Strangers together get half of the room, a known contact the rest.
+    let strangers = (0..40u8).filter(|i| waits(keep(&[b'a', *i], b"x", false)));
+    assert_eq!(strangers.count(), 2 * 1024 * 1024 / 90_000 - 2);
+    let mut known = 0;
+    for i in 0..40u8 {
+        let sender = [b'k', i];
+        store.add_contact(&sender, &sender, Some("Friend")).unwrap();
+        known += usize::from(waits(keep(&sender, b"x", false)));
+    }
+    let all = store.kept_openings_for_test();
+    assert_eq!(all.0 as usize, 4 * 1024 * 1024 / 90_000);
+    assert!(all.1 <= 4 * 1024 * 1024 && known >= 2 * 1024 * 1024 / 90_000);
+    // Every session is committed all the same.
+    assert!(store.load_session(&[b'a', 39]).unwrap().is_some());
+    // Marks are bounded, and those of strangers go first.
+    for i in 0..1100u32 {
+        keep(b"flood", &i.to_be_bytes(), true);
+    }
+    assert!(count(&store, "voice_kept_openings") as usize <= 1024 + all.0 as usize);
+    let friend = store.voice_kept_opening(&[b'k', 39], b"me", b"x").unwrap();
+    assert_eq!(friend, Some(KeptOpening::Dropped));
+    // Nothing is in the clear, and nothing outlives its envelope.
+    let body: Vec<u8> = store
+        .conn
+        .query_row(
+            "SELECT body FROM voice_kept_openings WHERE state='waiting' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!body.windows(16).any(|w| w == [7; 16]));
+    store.voice_cleanup(week() + 1).unwrap();
+    assert_eq!(count(&store, "voice_kept_openings"), 0);
+}

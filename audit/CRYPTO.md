@@ -377,7 +377,7 @@ blob = u8(AT_REST_VERSION = 1)
 - `ratchet_sessions.state_blob` — serialized RatchetState (contains current chain keys + root key + skipped MKs).
 - `my_otpks.x25519_priv` — one-time prekey private bytes.
 - `outbox.ciphertext` — unprepared outgoing plaintexts or prepared immutable wire bytes.
-- `voice_files.body`, `voice_chunks.body`, `voice_chunks.group_body`, `voice_targets.body` (schema v11) — description, chat and sender of a recording, its frames with audio, the group ciphertext of each frame, the recipient PeerId. The same v1 blob format and empty AAD; see INVARIANTS §43 for how a row swap is detected. `voice_keeper_use.body` — recipient and drop id of a record of ours that a keeper still holds.
+- `voice_files.body`, `voice_chunks.body`, `voice_chunks.group_body`, `voice_targets.body` (schema v11) — description, chat and sender of a recording, its frames with audio, the group ciphertext of each frame, the recipient PeerId. The same v1 blob format and empty AAD; see INVARIANTS §43 for how a row swap is detected. `voice_kept_openings.body` — receipt tag and opened part of a refused session opening, until its envelope expires. `voice_keeper_use.body` — recipient and drop id of a record of ours that a keeper still holds.
 
 ### 10.4 What's NOT encrypted at rest
 
@@ -1122,11 +1122,14 @@ soon as no text of the old generation is unconfirmed, and always before the
 count passes 900. The check also runs before a text (`voice_rotation_due`).
 
 **A refused session opening.** A part may carry the X3DH hello of §7. If the
-recipient cannot store its content now, it still commits the session
-(`RatchetState::decrypt_keeping_key`): the same derivation, but the message key
-moves to the cache of skipped keys (§8, same bound) instead of being spent, so
-the identical ciphertext opens once more. The one-time prekey is consumed in the
-same transaction. A failed authentication changes nothing.
+recipient cannot store its content now, it still commits the session. The ratchet
+itself is not touched: the ordinary decryption spends the message key, and the
+opened part is stored in `voice_kept_openings` under the at-rest AEAD (§11) in
+the transaction that saves the session, the reply prekey and the consumed one-time
+prekey. Its row is named by the receipt tag of §10.5 (HMAC under the DEK, same
+domain), which the body repeats, so that a swapped row is an error. The identical
+ciphertext is recognised by that tag and never decrypted again. A failed
+authentication changes nothing. Limits and answers: INVARIANTS §43.
 
 **What an observer sees.** A keeper and the recipient's network see `kind` (it
 was never encrypted), one of three sizes and the number of parts, hence an

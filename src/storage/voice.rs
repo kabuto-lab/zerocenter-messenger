@@ -16,7 +16,7 @@ use crate::protocol::voice::{
     self as wire, VoiceAssembly, VoiceInfo, VoicePart, KIND_VOICE_DM, KIND_VOICE_GROUP,
 };
 use crate::protocol::GroupId;
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use libp2p::identity::Keypair;
 
 /// Voice indexes in one sender-chain generation after which the chain is
@@ -34,6 +34,8 @@ const MAILBOX_FULL: &str = "mailbox_full";
 /// Refused recordings remembered per sender, so a repeated part gets the same
 /// answer instead of starting a new assembly.
 const MAX_REJECTED_PER_SENDER: i64 = 32;
+/// Refused session openings remembered without their content.
+const MAX_OPENING_MARKS: i64 = 1024;
 /// Downloaded but not yet accepted voice records. The rest of the mailbox
 /// fetch quota stays free for text.
 pub(super) const MAX_HELD_FETCH_BYTES: i64 = 4 * 1024 * 1024;
@@ -109,6 +111,7 @@ pub struct VoiceProgress {
     pub total_parts: u32,
 }
 
+#[derive(Clone, Copy)]
 pub struct VoiceReceived<'a> {
     pub sender: &'a [u8],
     pub recipient: &'a [u8],
@@ -119,6 +122,22 @@ pub struct VoiceReceived<'a> {
     pub state: Option<ReceiveState<'a>>,
     pub otpk_id: Option<i64>,
     pub expires_at: i64,
+}
+
+/// A part that opened a session and was refused, by its receipt tag. The session
+/// is committed, the key of the part is spent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeptOpening {
+    /// Its content waits here for room.
+    Waiting {
+        kind: u8,
+        content: Vec<u8>,
+        expires_at: i64,
+    },
+    /// No room even for that: the sender has to encrypt the part again.
+    Dropped,
+    /// Refused for good.
+    Refused,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -245,6 +264,13 @@ impl MessageStore {
                 answered INTEGER NOT NULL DEFAULT 0 CHECK(answered IN (0,1)),
                 sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN (0,1)),
                 UNIQUE(file_id,peer_tag,idx));
+             CREATE TABLE IF NOT EXISTS voice_kept_openings (
+                receipt_tag BLOB PRIMARY KEY, sender_tag BLOB NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('waiting','dropped','refused')),
+                kind INTEGER NOT NULL CHECK(kind IN (3,4)),
+                stranger INTEGER NOT NULL CHECK(stranger IN (0,1)),
+                size INTEGER NOT NULL CHECK(size>=0),
+                expires_at INTEGER NOT NULL, body BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS voice_caps (
                 peer_tag BLOB PRIMARY KEY, supported INTEGER NOT NULL CHECK(supported IN (0,1)),
                 checked_at INTEGER NOT NULL);
@@ -1371,18 +1397,136 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Commit the session of an opening whose recording was refused.
-    pub fn keep_refused_opening(
+    /// A part opened a session, but its recording is refused, for now or for
+    /// good. Commit the session, the one-time prekey, the reply prekey and the
+    /// part together: no later message repeats the opening, and its key is spent.
+    pub fn voice_keep_opening(
         &self,
-        peer: &[u8],
-        state: ReceiveState<'_>,
-        otpk_id: Option<i64>,
-        expires_at: i64,
+        input: VoiceReceived<'_>,
+        refused: bool,
         reply_prekey: Option<(&crate::protocol::prekey::SignedPrekeyRef, i64)>,
-    ) -> Result<()> {
+    ) -> Result<KeptOpening> {
+        let now = chrono_time();
+        ensure!(input.expires_at > now, "voice part expired before commit");
+        let state = input.state.context("an opening without a session")?;
+        let sender_tag = self.voice_sender_tag(input.sender);
+        let size = input.content.len() as i64;
         let tx = self.conn.unchecked_transaction()?;
-        self.save_receive_state_in(&tx, peer, state, expires_at)?;
-        if let Some(id) = otpk_id {
+        let stranger = !self.voice_knows(&tx, input.recipient, input.sender)?;
+        let fits: bool = tx.query_row(
+            "SELECT coalesce(sum(size),0)+?2<=?3
+                AND (?4=0 OR coalesce(sum(CASE WHEN stranger=1 THEN size ELSE 0 END),0)+?2<=?5)
+                AND count(CASE WHEN sender_tag=?1 THEN 1 END)<?6
+             FROM voice_kept_openings WHERE state='waiting' AND expires_at>?7",
+            params![
+                sender_tag,
+                size,
+                wire::MAX_KEPT_OPENINGS as i64,
+                stranger,
+                wire::MAX_KEPT_STRANGERS as i64,
+                wire::MAX_KEPT_PER_SENDER as i64,
+                now
+            ],
+            |r| r.get(0),
+        )?;
+        let (name, content) = match (refused, fits) {
+            (true, _) => ("refused", &[][..]),
+            (false, true) => ("waiting", input.content),
+            (false, false) => ("dropped", &[][..]),
+        };
+        let tag = self.dm_receipt_tag(input.sender, input.recipient, input.payload);
+        let body = self.encrypt_at_rest(&[&tag[..], content].concat());
+        tx.execute(
+            "INSERT INTO voice_kept_openings(receipt_tag,sender_tag,state,kind,stranger,size,expires_at,body)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                tag,
+                sender_tag,
+                name,
+                input.kind,
+                stranger,
+                content.len() as i64,
+                input.expires_at,
+                body
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM voice_kept_openings WHERE state!='waiting' AND receipt_tag NOT IN
+                (SELECT receipt_tag FROM voice_kept_openings WHERE state!='waiting'
+                 ORDER BY stranger,expires_at DESC,receipt_tag LIMIT ?1)",
+            [MAX_OPENING_MARKS],
+        )?;
+        self.save_receive_state_in(&tx, input.sender, state, input.expires_at)?;
+        self.voice_spend_otpk_in(&tx, input.otpk_id)?;
+        if let Some((reference, authored_at)) = reply_prekey {
+            self.remember_return_prekey_in(&tx, input.sender, reference, authored_at)?;
+        }
+        tx.commit()?;
+        Ok(match name {
+            "refused" => KeptOpening::Refused,
+            "dropped" => KeptOpening::Dropped,
+            _ => KeptOpening::Waiting {
+                kind: input.kind,
+                content: content.to_vec(),
+                expires_at: input.expires_at,
+            },
+        })
+    }
+
+    /// Such a part by the identity of its bytes, before anything is decrypted.
+    pub fn voice_kept_opening(
+        &self,
+        sender: &[u8],
+        recipient: &[u8],
+        payload: &[u8],
+    ) -> Result<Option<KeptOpening>> {
+        let tag = self.dm_receipt_tag(sender, recipient, payload);
+        let row: Option<(String, u8, i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT state,kind,expires_at,body FROM voice_kept_openings
+                 WHERE receipt_tag=?1 AND expires_at>?2",
+                params![tag, chrono_time()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((state, kind, expires_at, blob)) = row else {
+            return Ok(None);
+        };
+        let body = self.decrypt_at_rest(&blob)?;
+        let content = body
+            .strip_prefix(&tag[..])
+            .context("voice opening row binding mismatch")?;
+        Ok(Some(match &state[..] {
+            "waiting" => KeptOpening::Waiting {
+                kind,
+                content: content.to_vec(),
+                expires_at,
+            },
+            "dropped" => KeptOpening::Dropped,
+            _ => KeptOpening::Refused,
+        }))
+    }
+
+    /// The content that waited turned out to be worthless.
+    pub fn voice_refuse_opening(
+        &self,
+        sender: &[u8],
+        recipient: &[u8],
+        payload: &[u8],
+    ) -> Result<()> {
+        self.voice_refuse_opening_in(&self.conn, &self.dm_receipt_tag(sender, recipient, payload))
+    }
+    fn voice_refuse_opening_in(&self, tx: &Connection, tag: &[u8]) -> Result<()> {
+        tx.execute(
+            "UPDATE voice_kept_openings SET state='refused',size=0,body=?2 WHERE receipt_tag=?1",
+            params![tag, self.encrypt_at_rest(tag)],
+        )?;
+        Ok(())
+    }
+
+    fn voice_spend_otpk_in(&self, tx: &Connection, id: Option<i64>) -> Result<()> {
+        if let Some(id) = id {
             ensure!(
                 tx.execute(
                     "DELETE FROM my_otpks WHERE id=?1 AND consumed_at IS NULL",
@@ -1390,10 +1534,6 @@ impl MessageStore {
                 )? == 1,
                 "voice bootstrap OTPK already consumed"
             );
-        }
-        tx.commit()?;
-        if let Some((reference, authored_at)) = reply_prekey {
-            self.remember_return_prekey(peer, reference, authored_at)?;
         }
         Ok(())
     }
@@ -1799,15 +1939,12 @@ impl MessageStore {
         if let Some(state) = input.state {
             self.save_receive_state_in(&tx, input.sender, state, input.expires_at)?;
         }
-        if let Some(id) = input.otpk_id {
-            ensure!(
-                tx.execute(
-                    "DELETE FROM my_otpks WHERE id=?1 AND consumed_at IS NULL",
-                    [id]
-                )? == 1,
-                "voice bootstrap OTPK already consumed"
-            );
-        }
+        self.voice_spend_otpk_in(&tx, input.otpk_id)?;
+        // The content of a session opening that had to wait for room.
+        tx.execute(
+            "DELETE FROM voice_kept_openings WHERE receipt_tag=?1",
+            [self.dm_receipt_tag(input.sender, input.recipient, input.payload)],
+        )?;
         tx.execute(
             "INSERT INTO contacts(peer_id,public_key,alias,created_at) VALUES(?1,?1,NULL,?2)
              ON CONFLICT(peer_id) DO NOTHING",
@@ -2024,6 +2161,15 @@ impl MessageStore {
         for id in unfinished {
             self.voice_refuse_in(tx, id, peer)?;
         }
+        let waiting = tx
+            .prepare(
+                "SELECT receipt_tag FROM voice_kept_openings WHERE state='waiting' AND kind=?1 AND sender_tag=?2",
+            )?
+            .query_map(params![KIND_VOICE_DM, self.voice_sender_tag(peer)], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<Vec<u8>>>>()?;
+        for tag in waiting {
+            self.voice_refuse_opening_in(tx, &tag)?;
+        }
         Ok(())
     }
 
@@ -2032,6 +2178,10 @@ impl MessageStore {
             .execute("DELETE FROM voice_files WHERE expires_at<=?1", [now])?;
         self.conn
             .execute("DELETE FROM voice_keeper_use WHERE expires_at<=?1", [now])?;
+        self.conn.execute(
+            "DELETE FROM voice_kept_openings WHERE expires_at<=?1",
+            [now],
+        )?;
         Ok(())
     }
 
@@ -2055,9 +2205,51 @@ impl MessageStore {
         let sql = "UPDATE mailbox_fetch SET attempts=9,next_attempt=next_attempt+999 WHERE state='deferred'";
         self.conn.execute(sql, []).unwrap();
     }
+    /// As if the first pause before asking for receipts had passed.
+    pub fn voice_receipts_due_for_test(&self) {
+        let sql = "UPDATE mailbox_jobs SET next_attempt=0 WHERE source_kind=0";
+        self.conn.execute(sql, []).unwrap();
+    }
     pub fn voice_ask_again_for_test(&self) {
         let sql = "UPDATE voice_keeper_use SET next_ask=0";
         self.conn.execute(sql, []).unwrap();
+    }
+    /// Rows written since the store was opened.
+    pub fn changes_for_test(&self) -> i64 {
+        let sql = "SELECT total_changes()";
+        self.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+    /// Contents of refused session openings: how many, and their bytes.
+    pub fn kept_openings_for_test(&self) -> (i64, i64) {
+        let sql =
+            "SELECT count(*),coalesce(sum(size),0) FROM voice_kept_openings WHERE state='waiting'";
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        self.conn.query_row(sql, [], row).unwrap()
+    }
+    /// Take all the room for them, or give it back.
+    pub fn fill_kept_openings_for_test(&self, full: bool) {
+        let sql = if full {
+            "INSERT INTO voice_kept_openings VALUES(x'00',x'00','waiting',3,0,4194304,1<<60,x'')"
+        } else {
+            "DELETE FROM voice_kept_openings WHERE receipt_tag=x'00'"
+        };
+        assert_eq!(self.conn.execute(sql, []).unwrap(), 1);
+    }
+    pub fn voice_retry_fetches_for_test(&self) {
+        let sql = "UPDATE mailbox_fetch SET next_attempt=0";
+        self.conn.execute(sql, []).unwrap();
+    }
+    pub fn fail_inserts_for_test(&self, table: &str, fail: bool) {
+        let sql = if fail {
+            format!("CREATE TRIGGER fail_write BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'injected'); END;")
+        } else {
+            "DROP TRIGGER fail_write".into()
+        };
+        self.conn.execute_batch(&sql).unwrap();
+    }
+    pub fn otpks_for_test(&self) -> i64 {
+        let sql = "SELECT count(*) FROM my_otpks WHERE consumed_at IS NULL";
+        self.conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
     pub fn drop_unfinished_voice_for_test(&self) {
         let sql = "DELETE FROM voice_files WHERE state='partial'";

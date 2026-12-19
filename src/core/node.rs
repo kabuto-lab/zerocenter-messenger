@@ -2446,7 +2446,10 @@ impl P2PNode {
                     reason: crate::network::RejectionReason::RetryLater,
                 } => match store.voice_pending_hello(&peer.to_bytes()) {
                     // The voice part that opens the session is still on its way.
-                    Ok(Some(hello)) if !store.voice_opening_answered(hello.outbox_id).unwrap_or(true) => {
+                    Ok(Some(hello))
+                        if !self.voice.opening_is_refused(hello.outbox_id)
+                            && !store.voice_opening_answered(hello.outbox_id).unwrap_or(true) =>
+                    {
                         store.delivery_postpone(row_id)
                     }
                     _ => store.delivery_failed_attempt(row_id, "recipient_rejected"),
@@ -3054,6 +3057,12 @@ impl P2PNode {
             };
         }
 
+        if voice {
+            if let Some(answer) = self.repeated_opening(swarm, verified_sender, &payload) {
+                return answer;
+            }
+        }
+
         // A losing simultaneous-init burst is independent of the winning active
         // session, including after restart/eviction of either state.
         if let Some(store) = &self.message_store {
@@ -3089,6 +3098,7 @@ impl P2PNode {
                         None,
                         expires_at,
                         Some(branch),
+                        false,
                     )
                 }
                 Ok(_) => {}
@@ -3340,10 +3350,11 @@ impl P2PNode {
         // tie-break winner's real session, which we restore immediately after
         // the one decrypt call on EVERY exit path (success or failure).
         let saved_session = self.sessions.insert(peer, session);
-        self.voice.opening_kept = false;
         let decrypted_ok = self.decrypt_first_message(swarm, peer, payload, keep, expires_at);
-        // Set for a recording that is refused although it opens the session.
-        let opened = decrypted_ok.is_durable() || std::mem::take(&mut self.voice.opening_kept);
+        // A recording may be refused for good although the session it opens is
+        // committed and installed.
+        let opened = decrypted_ok.is_durable()
+            || self.sessions.get(&peer).is_some_and(|s| s.has_received());
 
         if !keep || !opened {
             // Throwaway responder session: the message was displayed (or not);
@@ -3570,6 +3581,7 @@ impl P2PNode {
             payload.otpk_id,
             expires_at,
             None,
+            /* bootstrap = */ true,
         )
     }
 
@@ -3580,7 +3592,7 @@ impl P2PNode {
         payload: &EncryptedPayload,
         expires_at: i64,
     ) -> DirectMessageResponse {
-        self.decrypt_received_content(swarm, peer, payload, true, None, expires_at, None)
+        self.decrypt_received_content(swarm, peer, payload, true, None, expires_at, None, false)
     }
 
     fn has_committed_dm(&self, peer: PeerId, payload: &EncryptedPayload) -> Result<bool> {
@@ -3608,6 +3620,7 @@ impl P2PNode {
         otpk_id: Option<i64>,
         expires_at: i64,
         mut branch: Option<crate::crypto::ratchet::ReceiveOnlyChain>,
+        bootstrap: bool,
     ) -> DirectMessageResponse {
         let last_kind = if self.voice_enabled() { crate::protocol::voice::KIND_VOICE_GROUP } else { 2 };
         if expires_at <= unix_seconds_now() || payload.kind > last_kind {
@@ -3621,7 +3634,6 @@ impl P2PNode {
             }
             Ok(false) => {}
         }
-        let from_branch = branch.is_some();
         let mut candidate = if branch.is_none() {
             self.sessions.get(&peer).cloned()
         } else {
@@ -3703,13 +3715,7 @@ impl P2PNode {
             };
         }
         if payload.kind >= crate::protocol::voice::KIND_VOICE_DM {
-            let answer = self.commit_voice_part(swarm, peer, payload, &plaintext, candidate, branch, keep, otpk_id, expires_at);
-            if !answer.is_durable() && payload.x3dh_eph.is_some() && !from_branch {
-                // The content has to wait or is refused. The session it opens
-                // must not: no later message repeats the opening.
-                self.keep_refused_opening(peer, payload, &ratchet_msg, &ad, keep, otpk_id, expires_at);
-            }
-            return answer;
+            return self.commit_voice_part(swarm, peer, payload, &plaintext, candidate, branch, keep, otpk_id, expires_at, bootstrap);
         }
         let mut group_event = None;
         let mut deferred = false;
@@ -4636,6 +4642,7 @@ impl P2PNode {
                                 None,
                                 entry.expires_at,
                                 Some(branch),
+                                false,
                             );
                             continue;
                         }

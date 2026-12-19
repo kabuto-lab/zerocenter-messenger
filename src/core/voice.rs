@@ -14,7 +14,9 @@ use crate::protocol::mailbox::{
     DropLocator, MailboxRequest, RejectCode, RequestBody, ResponseBody,
 };
 use crate::protocol::voice as wire;
-use crate::storage::{ReceiveState, VoiceCommit, VoicePartRow, VoiceReceived, VoiceTarget};
+use crate::storage::{
+    KeptOpening, ReceiveState, VoiceCommit, VoicePartRow, VoiceReceived, VoiceTarget,
+};
 use libp2p::swarm::ConnectionId;
 use std::time::Instant;
 
@@ -96,8 +98,9 @@ pub(super) struct VoiceRuntime {
     wake: Instant,
     /// Requests each keeper still grants us, as we count them.
     allowance: HashMap<PeerId, (f64, Instant)>,
-    /// Result of [`P2PNode::keep_refused_opening`] for its caller.
-    pub(super) opening_kept: bool,
+    /// Session openings, by outbox row, that their recipient could not take
+    /// several times. Texts do not wait for them any longer.
+    refused_openings: HashSet<i64>,
 }
 
 impl VoiceRuntime {
@@ -116,8 +119,11 @@ impl VoiceRuntime {
             turn: 0,
             wake: now,
             allowance: HashMap::new(),
-            opening_kept: false,
+            refused_openings: HashSet::new(),
         }
+    }
+    pub(super) fn opening_is_refused(&self, outbox_id: i64) -> bool {
+        self.refused_openings.contains(&outbox_id)
     }
     pub(super) fn wake(&self) -> Instant {
         self.wake
@@ -839,7 +845,10 @@ impl P2PNode {
             return false;
         }
         match self.unanswered_opening(peer) {
-            Ok(Some((_, stored))) => !stored || (connected && !self.voice.gave_up_live(&peer)),
+            Ok(Some((part, stored))) => {
+                !self.voice.opening_is_refused(part.outbox_id)
+                    && (!stored || (connected && !self.voice.gave_up_live(&peer)))
+            }
             Ok(None) => false,
             Err(e) => {
                 warn!("Cannot read the session opening for {}: {}", peer, e);
@@ -880,54 +889,78 @@ impl P2PNode {
         }
     }
 
-    /// Keep the session of an authenticated opening whose recording was refused
-    /// for now or for good. Its key stays: the same part may come again.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn keep_refused_opening(
+    /// The bytes of a session opening that was refused before. Its key is spent:
+    /// they are known by their receipt tag, and nothing is decrypted or written
+    /// unless the content that waits here can be stored now.
+    pub(super) fn repeated_opening(
         &mut self,
+        swarm: &mut Swarm<Behaviour>,
         peer: PeerId,
         payload: &EncryptedPayload,
-        message: &crate::crypto::ratchet::RatchetMessage,
-        ad: &[u8],
-        active: bool,
-        otpk_id: Option<i64>,
-        expires_at: i64,
-    ) {
-        use crate::crypto::ratchet::ReceiveOnlyChain;
-        let kept = (|| -> Result<RatchetState> {
-            let mut session = self
-                .sessions
-                .get(&peer)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no session"))?;
-            session.decrypt_keeping_key(message, ad)?;
-            let state = if active {
-                session.to_json()?.into_bytes()
-            } else {
-                ReceiveOnlyChain::from_authenticated_bootstrap(&session, &message.header)?
-                    .to_json()?
-            };
-            let reference = payload.x3dh_identity.as_ref().zip(payload.authored_at);
-            self.voice_store()?.keep_refused_opening(
-                &peer.to_bytes(),
-                if active {
-                    ReceiveState::Active(&state)
-                } else {
-                    ReceiveState::Branch(&state)
-                },
-                otpk_id,
-                expires_at,
-                reference,
-            )?;
-            Ok(session)
+    ) -> Option<DirectMessageResponse> {
+        let (sender, me) = (peer.to_bytes(), self.peer_id().to_bytes());
+        let result = (|| -> Result<Option<(Vec<u8>, KeptOpening)>> {
+            let payload = wire::receipt_payload(payload)?;
+            let kept = self
+                .voice_store()?
+                .voice_kept_opening(&sender, &me, &payload)?;
+            Ok(kept.map(|kept| (payload, kept)))
         })();
-        match kept {
-            Ok(session) if active => {
-                self.sessions.insert(peer, session);
-                self.voice.opening_kept = true;
+        let (payload, kept) = match result {
+            Ok(found) => found?,
+            Err(e) => {
+                warn!("Cannot read the session opened by {}: {}", peer, e);
+                return Some(DirectMessageResponse::rejected());
             }
-            Ok(_) => {}
-            Err(e) => warn!("Cannot keep the session opened by {}: {}", peer, e),
+        };
+        let KeptOpening::Waiting {
+            kind,
+            content,
+            expires_at,
+        } = &kept
+        else {
+            return Some(Self::kept_answer(&kept));
+        };
+        let commit = self.voice_store().and_then(|store| {
+            let commit = store.commit_received_voice(
+                VoiceReceived {
+                    sender: &sender,
+                    recipient: &me,
+                    payload: &payload,
+                    content,
+                    kind: *kind,
+                    state: None,
+                    otpk_id: None,
+                    expires_at: *expires_at,
+                },
+                self.identity.keypair(),
+            )?;
+            if commit == VoiceCommit::Invalid {
+                store.voice_refuse_opening(&sender, &me, &payload)?;
+            }
+            Ok(commit)
+        });
+        Some(match commit {
+            Ok(VoiceCommit::Busy) => {
+                self.maintain_group_recovery(swarm);
+                Self::kept_answer(&kept)
+            }
+            commit => self.voice_commit_answer(swarm, peer, commit),
+        })
+    }
+
+    /// `Deferred`: the session and the part are ours, the recording is not
+    /// stored yet. Unlike `RetryLater` it proves to the sender that the session
+    /// exists. `SessionReplaced`: encrypt the part again.
+    fn kept_answer(kept: &KeptOpening) -> DirectMessageResponse {
+        match kept {
+            KeptOpening::Waiting { .. } => DirectMessageResponse::Deferred { retry_after: 5 },
+            KeptOpening::Dropped => DirectMessageResponse::Rejected {
+                reason: RejectionReason::SessionReplaced,
+            },
+            KeptOpening::Refused => DirectMessageResponse::Rejected {
+                reason: RejectionReason::InvalidContent,
+            },
         }
     }
 
@@ -995,6 +1028,8 @@ impl P2PNode {
     fn live_answer(&mut self, sent: &LivePart, response: DirectMessageResponse) -> Result<()> {
         let LivePart { peer, part } = sent;
         let bytes = peer.to_bytes();
+        self.voice.refused_openings.remove(&part.outbox_id);
+        let deferred = matches!(response, DirectMessageResponse::Deferred { .. });
         let reason = match response {
             DirectMessageResponse::Applied => {
                 let stored = self.voice_store()?.acknowledge_outbox_dm(part.outbox_id);
@@ -1007,7 +1042,8 @@ impl P2PNode {
             DirectMessageResponse::Deferred { .. } => RejectionReason::RetryLater,
             DirectMessageResponse::Rejected { reason } => reason,
         };
-        if self.voice_store()?.voice_pending_hello(&bytes)? == Some(*part) {
+        let opening = self.voice_store()?.voice_pending_hello(&bytes)? == Some(*part);
+        if opening {
             match reason {
                 // Our opening was read, but leads nowhere. The next message, or
                 // the same part with a newer key, opens another session.
@@ -1035,10 +1071,14 @@ impl P2PNode {
                         return Ok(());
                     }
                 }
-                // These follow decryption: the recipient has the session.
-                RejectionReason::InvalidContent | RejectionReason::NotAuthorized => {
+                // These follow the commit of the session: the recipient has it.
+                RejectionReason::InvalidContent
+                | RejectionReason::NotAuthorized
+                | RejectionReason::SessionReplaced => {
                     self.voice_store()?.voice_opening_arrived(part.outbox_id)?
                 }
+                // Says nothing: the recipient may have failed to store anything.
+                RejectionReason::RetryLater | RejectionReason::Expired if !deferred => {}
                 _ => self
                     .voice_store()?
                     .voice_note_opening_answer(part.outbox_id)?,
@@ -1050,6 +1090,9 @@ impl P2PNode {
             RejectionReason::RetryLater | RejectionReason::Expired => {
                 if repeated {
                     self.voice.hold(*peer, part.file_id);
+                    if opening && !deferred {
+                        self.voice.refused_openings.insert(part.outbox_id);
+                    }
                 }
                 Ok(())
             }
@@ -1494,37 +1537,69 @@ impl P2PNode {
         keep: bool,
         otpk_id: Option<i64>,
         expires_at: i64,
+        bootstrap: bool,
     ) -> DirectMessageResponse {
+        let mut kept = None;
         let commit = (|| -> Result<VoiceCommit> {
             let state = match (&branch, &candidate) {
                 (Some(branch), _) => branch.to_json()?,
                 (None, Some(session)) => session.to_json()?.into_bytes(),
                 (None, None) => anyhow::bail!("no session for a voice part"),
             };
-            self.voice_store()?.commit_received_voice(
-                VoiceReceived {
-                    sender: &peer.to_bytes(),
-                    recipient: &self.peer_id().to_bytes(),
-                    payload: &wire::receipt_payload(payload)?,
-                    content: plaintext,
-                    kind: payload.kind,
-                    state: Some(if branch.is_some() {
-                        ReceiveState::Branch(&state)
-                    } else {
-                        ReceiveState::Active(&state)
-                    }),
-                    otpk_id,
-                    expires_at,
-                },
-                self.identity.keypair(),
-            )
+            let (sender, recipient) = (peer.to_bytes(), self.peer_id().to_bytes());
+            let received = VoiceReceived {
+                sender: &sender,
+                recipient: &recipient,
+                payload: &wire::receipt_payload(payload)?,
+                content: plaintext,
+                kind: payload.kind,
+                state: Some(if branch.is_some() {
+                    ReceiveState::Branch(&state)
+                } else {
+                    ReceiveState::Active(&state)
+                }),
+                otpk_id,
+                expires_at,
+            };
+            let store = self.voice_store()?;
+            let commit = store.commit_received_voice(received, self.identity.keypair())?;
+            let refused = match &commit {
+                VoiceCommit::Invalid => true,
+                VoiceCommit::Busy | VoiceCommit::NotAuthorized => false,
+                VoiceCommit::Stored { .. } | VoiceCommit::Duplicate => return Ok(commit),
+            };
+            if bootstrap {
+                // The recording has to wait or is refused, its session is not.
+                let reply = payload.x3dh_identity.as_ref().zip(payload.authored_at);
+                kept = Some(store.voice_keep_opening(received, refused, reply)?);
+            }
+            Ok(commit)
         })();
+        // Memory follows every commit of the session at once.
+        let saved = kept.is_some() || matches!(commit, Ok(VoiceCommit::Stored { .. }));
+        if let (true, true, Some(session)) = (saved, keep, candidate) {
+            self.sessions.insert(peer, session);
+        }
+        match kept {
+            Some(kept) if matches!(commit, Ok(VoiceCommit::Busy)) => {
+                self.maintain_group_recovery(swarm);
+                Self::kept_answer(&kept)
+            }
+            // Perhaps not a member yet: the part has to be able to come again.
+            Some(KeptOpening::Dropped) => Self::kept_answer(&KeptOpening::Dropped),
+            _ => self.voice_commit_answer(swarm, peer, commit),
+        }
+    }
+
+    fn voice_commit_answer(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        peer: PeerId,
+        commit: Result<VoiceCommit>,
+    ) -> DirectMessageResponse {
         match commit {
             Ok(VoiceCommit::Duplicate) => DirectMessageResponse::Applied,
             Ok(VoiceCommit::Stored { ready, group }) => {
-                if let (true, Some(session)) = (keep, candidate) {
-                    self.sessions.insert(peer, session);
-                }
                 self.voice.supports.insert(peer, true);
                 if ready {
                     self.emit_gui(match group {
