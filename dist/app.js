@@ -17,7 +17,7 @@ const state = {
   reduced:preferences.get('motion','system')==='reduced',drafts:new Map(),histories:new Map(),
   pending:new Set(),sendErrors:new Map(),reads:{},searchConversation:'',viewGeneration:0,loadSequence:new Map(),
   uiRevision:0,
-  runtime:null,transport:null,transportBusy:false,transportEpoch:0,transportRequest:0,transportMinGeneration:0,
+  runtime:null,transport:null,transportBusy:false,transportWaiting:false,transportEpoch:0,transportRequest:0,transportMinGeneration:0,
 };
 const app=$('#app');
 let toastTimer,returnFocus,syncing=null,syncAgain=false;
@@ -57,8 +57,10 @@ function runtimeProblem(error){
   return text||'Узел недоступен';
 }
 function connectionReady(){return !state.booting&&!state.error&&!!state.status&&!state.status.transport_degraded&&(state.status.transport_policy!=='https_only'||state.status.strict_active)&&state.status.connected_peers>0;}
+function transportLocked(){return state.transportBusy||state.transportWaiting;}
 function connectionText(){
   if(state.transportBusy)return'Применяем способ соединения…';
+  if(state.transportWaiting)return'Переключаем способ соединения…';
   if(state.booting)return'Подключение к узлу…';
   if(state.error)return shortError(state.error);
   if(state.status?.transport_policy==='https_only')return state.status.transport_degraded?'Через веб: соединение недоступно':state.status.strict_active?'Через веб: соединение доступно':'Через веб: подключение…';
@@ -468,7 +470,7 @@ async function snapshotOnce(){
   if(state.selected&&!currentChat()){state.selected=null;state.detail=false;state.viewGeneration++;app.classList.remove('detail');renderConversation();}
   // Update list/status only: a snapshot must not replace the textarea/caret.
   if(!$('#chat-list')&&state.section!=='profile')renderInbox();else renderRows();
-  const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
+  refreshConnectionUi();
   if(state.selected&&state.section!=='profile'){
     const key=state.selected,generation=state.viewGeneration;
     try{await loadThread(key);}catch(e){if(key===state.selected&&generation===state.viewGeneration){state.historyError=String(e.message||e);renderMessages();}}
@@ -506,7 +508,7 @@ function sync(){
           const ensureErr=await ensureNodeReady();
           if(ensureErr&&attempt>=3){
             state.booting=false;state.status=null;state.error=ensureErr;
-            renderRows();const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
+            renderRows();refreshConnectionUi();
             break;
           }
         }
@@ -522,7 +524,7 @@ function sync(){
         }
         const hint=await runtimeHint();
         state.booting=false;state.status=null;state.error=hint||String(e.message||e);
-        renderRows();const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
+        renderRows();refreshConnectionUi();
         break;
       }
     }
@@ -542,19 +544,41 @@ function transportDetails(){
   const phase=state.runtime?.phase;
   const runtimeText={starting:'Запускается',running:'Работает',stopping:'Останавливается',stopped:'Остановлен',failed:'Не удалось запустить',desktop:'Работает'}[phase]||'Проверяем состояние';
   const active=status?policyName(status.transport_policy):'Пока не подтверждён';
-  const problem=phase==='failed'?`<p class="form-error" role="status">${esc(runtimeProblem(state.error||state.runtime?.error_code||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
+  const switching=transportLocked();
+  const problem=switching?`<p class="explanation" role="status">Переключаем на «${esc(policyName(state.transport?.settings?.policy))}». Обычно это занимает до ${TRANSPORT_WAIT_SECONDS} секунд, выбор пока закрыт.</p>`:phase==='failed'?`<p class="form-error" role="status">${esc(runtimeProblem(state.error||state.runtime?.error_code||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
   const routes=(status?.listen_addresses||[]).filter(address=>String(address).includes('/p2p-circuit'));
-  return`<div class="detail-row"><span>Узел на устройстве</span><strong>${esc(runtimeText)}</strong></div><div class="detail-row"><span>Текущий способ соединения</span><strong>${esc(active)}</strong></div><div class="detail-row"><span>Доступных relay</span><strong>${status?.relay_reservations??'—'}</strong></div>${problem}${status?.transport_policy==='https_only'&&status.transport_degraded?'<p class="explanation">Очередь сообщений сохранена. Повторим подключение «Через веб» без автоматического перехода на «Прямое».</p>':''}${routes.length?`<details class="theme-file"><summary>Активные relay-маршруты</summary>${routes.map(route=>`<div class="id-code">${esc(route)}</div>`).join('')}</details>`:''}`;
+  return`<div class="detail-row"><span>Узел на устройстве</span><strong>${esc(runtimeText)}</strong></div><div class="detail-row"><span>Текущий способ соединения</span><strong>${esc(active)}</strong></div><div class="detail-row"><span>Доступных relay</span><strong>${status?.relay_reservations??'—'}</strong></div>${problem}${!switching&&status?.transport_policy==='https_only'&&status.transport_degraded?'<p class="explanation">Очередь сообщений сохранена. Повторим подключение «Через веб» без автоматического перехода на «Прямое».</p>':''}${routes.length?`<details class="theme-file"><summary>Активные relay-маршруты</summary>${routes.map(route=>`<div class="id-code">${esc(route)}</div>`).join('')}</details>`:''}`;
 }
+const TRANSPORT_WAIT_SECONDS=25;
 function refreshConnectionUi(){
   const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
-  const effective=$('#transport-effective');if(effective)effective.innerHTML=transportDetails();
+  const effective=$('#transport-effective'),details=effective&&transportDetails();
+  // Rewriting equal text would close an opened list and repeat the announcement.
+  if(effective&&effective.shownDetails!==details){effective.shownDetails=details;effective.innerHTML=details;}
+  const locked=transportLocked()||!state.transport?.can_change;
+  const fields=$('#transport-fields'),save=$('#transport-save'),retry=$('#transport-retry');
+  if(fields)fields.disabled=locked;
+  if(save){save.disabled=locked;save.textContent=transportLocked()?'Переключаем…':'Сохранить и переподключить';}
+  if(retry)retry.disabled=transportLocked();
+}
+// The command returns when the node restarts; the route comes up seconds later.
+// Keep the switch closed until then, but never longer than the limit: a dead
+// network must not take away the way back to the other mode.
+async function waitForTransport(){
+  const deadline=Date.now()+TRANSPORT_WAIT_SECONDS*1000;
+  try{
+    for(let i=0;i<TRANSPORT_WAIT_SECONDS;i++){
+      await sync();
+      if(state.error||connectionReady()&&state.status.relay_reservations>0||Date.now()>=deadline)break;
+      await new Promise(r=>setTimeout(r,1000));
+    }
+  }finally{state.transportWaiting=false;refreshConnectionUi();}
 }
 function renderTransportSheet(){
   const view=state.transport;if(!view)return;
   const settings=view.settings,locked=!view.can_change;
   const fields=[['bootstraps','Адреса для поиска сети'],['relays','Relay для передачи сообщений'],['mailbox_keepers','Хранители временных сообщений']];
-  showSheet('Способ соединения',`<div id="transport-effective" aria-live="polite">${transportDetails()}</div>${view.load_error?`<p class="form-error" role="alert">${esc(view.load_error)}</p><p class="explanation">Существующая настройка не изменена. Выберите режим и явно сохраните новую настройку, чтобы заменить повреждённый файл.</p>`:''}<form id="transport-form"><fieldset class="transport-options" ${locked||state.transportBusy?'disabled':''}><legend>${view.load_error?'Новая настройка':'Сохранённый выбор'}</legend><label class="member-choice"><span>Прямое</span><input type="radio" name="policy" value="legacy" ${!view.load_error&&settings.policy==='legacy'?'checked':''}></label><label class="member-choice"><span>Через веб</span><input type="radio" name="policy" value="https_only" ${!view.load_error&&settings.policy==='https_only'?'checked':''} ${view.https_supported?'':'disabled'}></label>${view.https_supported?'':'<p class="explanation">В этой сборке режим «Через веб» недоступен.</p>'}<details class="theme-file"><summary>Адреса серверов</summary><p class="explanation">Оставьте поля пустыми для встроенного поиска сети. Если вам выдали адреса серверов, вставьте каждый в отдельную строку. Для режима «Через веб» нужен полный WSS-адрес с ID узла.</p>${fields.map(([key,label])=>`<label class="field">${label}<textarea name="${key}" rows="3" maxlength="65536" spellcheck="false" autocomplete="off">${esc((settings[key]||[]).join('\n'))}</textarea></label>`).join('')}</details></fieldset>${locked?`<p class="explanation">${esc(view.locked_reason||'Способ соединения задан при запуске приложения.')}</p>`:''}<p class="form-error" role="alert"></p><button type="submit" class="primary wide" ${locked||state.transportBusy?'disabled':''}>Сохранить и переподключить</button></form><p class="explanation">Настройка действует на этом устройстве, в том числе после перезапуска. Профиль и очередь сообщений сохраняются.</p><button class="secondary wide" data-action="retry-transport" ${state.transportBusy?'disabled':''}>Повторить подключение</button>`);
+  showSheet('Способ соединения',`<div id="transport-effective" aria-live="polite">${transportDetails()}</div>${view.load_error?`<p class="form-error" role="alert">${esc(view.load_error)}</p><p class="explanation">Существующая настройка не изменена. Выберите режим и явно сохраните новую настройку, чтобы заменить повреждённый файл.</p>`:''}<form id="transport-form"><fieldset id="transport-fields" class="transport-options" ${locked||transportLocked()?'disabled':''}><legend>${view.load_error?'Новая настройка':'Сохранённый выбор'}</legend><label class="member-choice"><span>Прямое</span><input type="radio" name="policy" value="legacy" ${!view.load_error&&settings.policy==='legacy'?'checked':''}></label><label class="member-choice"><span>Через веб</span><input type="radio" name="policy" value="https_only" ${!view.load_error&&settings.policy==='https_only'?'checked':''} ${view.https_supported?'':'disabled'}></label>${view.https_supported?'':'<p class="explanation">В этой сборке режим «Через веб» недоступен.</p>'}<details class="theme-file"><summary>Адреса серверов</summary><p class="explanation">Оставьте поля пустыми для встроенного поиска сети. Если вам выдали адреса серверов, вставьте каждый в отдельную строку. Для режима «Через веб» нужен полный WSS-адрес с ID узла.</p>${fields.map(([key,label])=>`<label class="field">${label}<textarea name="${key}" rows="3" maxlength="65536" spellcheck="false" autocomplete="off">${esc((settings[key]||[]).join('\n'))}</textarea></label>`).join('')}</details></fieldset>${locked?`<p class="explanation">${esc(view.locked_reason||'Способ соединения задан при запуске приложения.')}</p>`:''}<p class="form-error" role="alert"></p><button id="transport-save" type="submit" class="primary wide" ${locked||transportLocked()?'disabled':''}>${transportLocked()?'Переключаем…':'Сохранить и переподключить'}</button></form><p class="explanation">Настройка действует на этом устройстве, в том числе после перезапуска. Профиль и очередь сообщений сохраняются.</p><button id="transport-retry" class="secondary wide" data-action="retry-transport" ${transportLocked()?'disabled':''}>Повторить подключение</button>`);
 }
 async function openTransportSettings(){
   const request=++state.transportRequest;
@@ -568,7 +592,7 @@ async function openTransportSettings(){
   }
 }
 async function applyTransportSettings(form,data){
-  if(state.transportBusy)return;
+  if(transportLocked())return;
   if(!state.transport?.can_change)throw new Error(state.transport?.locked_reason||'Настройка задана при запуске приложения.');
   const settings={...state.transport.settings,policy:String(data.get('policy')||'')};
   if(!['https_only','legacy'].includes(settings.policy))throw new Error('Выберите способ соединения.');
@@ -580,24 +604,24 @@ async function applyTransportSettings(form,data){
   try{
     const view=await invoke('set_transport_settings',{settings});
     state.transport=view;state.runtime=view.runtime;state.transportRequest++;
-    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';
+    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';state.transportWaiting=true;
   }finally{
     state.transportEpoch++;state.transportBusy=false;
-    if(fields?.isConnected)fields.disabled=!state.transport?.can_change;
+    if(fields?.isConnected)fields.disabled=state.transportWaiting||!state.transport?.can_change;
     refreshConnectionUi();
   }
   if(transportSheetVisible())renderTransportSheet();
-  await sync();refreshConnectionUi();
+  await waitForTransport();
 }
 async function retryTransport(){
-  if(state.transportBusy)return;
+  if(transportLocked())return;
   const nextGeneration=(Number(state.runtime?.generation)||0)+1;
   saveDraft();state.transportBusy=true;state.transportEpoch++;refreshConnectionUi();
   try{
     await invoke('retry_transport');
-    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';
+    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';state.transportWaiting=true;
   }finally{state.transportEpoch++;state.transportBusy=false;refreshConnectionUi();}
-  await sync();refreshConnectionUi();
+  await waitForTransport();
 }
 function contactSheet(){
   showSheet('Новый контакт',`<p>Попросите человека открыть «Мой контактный код» в профиле и передать вам его ID.</p><form id="contact-form"><label class="field">Имя<input name="alias" maxlength="60" placeholder="Как зовут человека" autofocus autocomplete="off"></label><label class="field">Контактный ID<input name="peer" maxlength="180" required spellcheck="false" autocomplete="off" placeholder="12D3KooW…"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Добавить контакт</button></form>`);
@@ -728,6 +752,6 @@ async function init(){
   try{if(window.__TAURI__?.event?.listen)for(const event of['dm-received','group-msg-received'])unlisteners.push(await window.__TAURI__.event.listen(event,()=>void sync()));}catch{/* Snapshot remains usable without push. */}
   await sync();
 }
-const poll=setInterval(()=>{if(!document.hidden&&!$('#sheet').open)void sync();},10000);
+const poll=setInterval(()=>{if(!document.hidden&&(!$('#sheet').open||transportSheetVisible()))void sync();},10000);
 void init();
 document.head?.append(Object.assign(document.createElement('script'),{src:'voice.js',onload:()=>window.ME55VoiceUI?.mount({state,invoke,currentChat,chatByKey,sync,toast,icon,preferences,voiceStatus})}));

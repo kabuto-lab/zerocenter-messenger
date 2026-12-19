@@ -122,7 +122,7 @@ if(require.main===module)(async()=>{
   });
   await test('CLI lock blocks IPC mutation and explains the reason',async()=>{
     const h=await harness();h.setView(view('https_only',{can_change:false,locked_reason:'Задано параметром --transport.'}));
-    await h.run('openTransportSettings()');assert.match(h.html(),/fieldset class="transport-options" disabled/);assert.match(h.html(),/--transport/);
+    await h.run('openTransportSettings()');assert.match(h.html(),/class="transport-options" disabled/);assert.match(h.html(),/--transport/);
     const {form,error}=h.form();h.context.form=form;await h.run('submitForm(form)');
     assert.match(error.textContent,/--transport/);assert.equal(h.calls.filter(c=>c.command==='set_transport_settings').length,0);
   });
@@ -159,6 +159,48 @@ if(require.main===module)(async()=>{
     gate.resolve(view('https_only',{runtime:clone(h.runtime)}));await saving;
     assert.equal(h.state().status.transport_policy,'https_only');assert.equal(h.state().drafts.get('d:friend'),'unsent draft');
     assert.equal([...h.storage.keys()].some(key=>key.includes('transport')),false);
+  });
+  await test('switch stays closed until the new route is up; repeated clicks send one command',async()=>{
+    const h=await harness();await h.run('openTransportSettings()');
+    const route=deferred();let polls=0;
+    h.handlers.set_transport_settings=({settings})=>{h.runtime.generation=2;const next=view(settings.policy,{runtime:clone(h.runtime)});h.setView(next);return next;};
+    h.handlers.get_node_status=()=>{
+      if(++polls===1)return status({transport_policy:'https_only',strict_active:true,transport_degraded:true,transport_error:'ingress_unavailable'});
+      if(polls===2)return status({transport_policy:'https_only',strict_active:true}); // connected, no relay channel yet
+      return route.promise;
+    };
+    const {form}=h.form();h.context.form=form;const saving=h.run('submitForm(form)');
+    while(polls<3)await new Promise(r=>setTimeout(r,1));
+    const sent=()=>h.calls.filter(c=>['set_transport_settings','retry_transport'].includes(c.command)).length;
+    assert.equal(h.run('transportLocked()'),true);assert.equal(h.run('connectionText()'),'Переключаем способ соединения…');
+    for(const id of['fields','save','retry'])assert.equal(h.elements.get('#transport-'+id).disabled,true,id);
+    const shown=h.elements.get('#transport-effective').innerHTML;
+    assert.match(shown,/Переключаем на «Через веб»/);assert.doesNotMatch(shown,/недоступен/);
+    for(let i=0;i<10;i++){const again=h.form({policy:'legacy'});h.context.again=again.form;await h.run('submitForm(again)');await h.run('retryTransport()');}
+    assert.equal(sent(),1);
+    await h.run('openTransportSettings()');assert.match(h.html(),/id="transport-fields" class="transport-options" disabled/); // closing and reopening is no way around
+    assert.match(h.html(),/id="transport-save"[^>]*disabled>Переключаем…/);
+    route.resolve(status({transport_policy:'https_only',strict_active:true,relay_reservations:1}));await saving;
+    assert.equal(h.run('transportLocked()'),false);
+    for(const id of['fields','save','retry'])assert.equal(h.elements.get('#transport-'+id).disabled,false,id);
+    assert.equal(h.elements.get('#transport-save').textContent,'Сохранить и переподключить');
+  });
+  await test('a route that never comes up, or a failed node, opens the switch again and shows the reason',async()=>{
+    for(const broken of[false,true]){
+      const h=await harness();await h.run('openTransportSettings()');
+      h.handlers.set_transport_settings=({settings})=>{h.runtime.generation=2;if(broken)Object.assign(h.runtime,{phase:'failed',error_code:'node_failed'});return view(settings.policy,{runtime:clone(h.runtime)});};
+      let polls=0;h.handlers.get_node_status=()=>{polls++;if(broken)throw new Error('node command reply closed (node unavailable)');return status({transport_policy:'https_only',strict_active:true,transport_degraded:true,transport_error:'ingress_unavailable'});};
+      const {form}=h.form();h.context.form=form;await h.run('submitForm(form)');
+      assert.equal(h.run('transportLocked()'),false);assert.equal(h.elements.get('#transport-fields').disabled,false);
+      assert.match(h.elements.get('#transport-effective').innerHTML,broken?/Не удалось запустить узел/:/недоступен/);
+      if(!broken)assert.equal(polls,25);
+    }
+  });
+  await test('an open connection sheet follows the real state',async()=>{
+    const h=await harness();h.setStatus(status({transport_policy:'https_only',strict_active:true,transport_degraded:true,transport_error:'ingress_unavailable'}));
+    await h.run('sync()');await h.run('openTransportSettings()');assert.match(h.html(),/недоступен/);
+    h.setStatus(status({transport_policy:'https_only',strict_active:true,relay_reservations:1}));await h.run('sync()');
+    assert.doesNotMatch(h.elements.get('#transport-effective').innerHTML,/недоступен/);
   });
   await test('validation failure retains edits, effective policy and draft',async()=>{
     const h=await harness();await h.run('openTransportSettings()');h.state().drafts.set('d:friend','draft');
