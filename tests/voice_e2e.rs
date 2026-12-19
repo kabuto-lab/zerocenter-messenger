@@ -271,6 +271,19 @@ impl Node {
     fn drain_events(&mut self) -> Vec<GuiEvent> {
         std::iter::from_fn(|| self.events.try_recv().ok()).collect()
     }
+    /// The last progress event is that of the whole delivery. The node stores a
+    /// state first and reports it at the end of its next voice round, so a query
+    /// may be answered in between.
+    async fn reported_whole(&mut self, total: u32) {
+        let mut seen = Vec::new();
+        let started = Instant::now();
+        while !seen.contains(&(total, total)) {
+            assert!(started.elapsed() < Duration::from_secs(10), "{seen:?}");
+            sleep(Duration::from_millis(20)).await;
+            seen.extend(progress(&self.drain_events()));
+        }
+        assert_eq!(seen.last(), Some(&(total, total)), "{seen:?}");
+    }
 }
 impl Drop for Node {
     fn drop(&mut self) {
@@ -378,7 +391,7 @@ async fn an_offline_contact_gets_the_recording_from_a_keeper() {
     alice.send_voice(chat, 1, &file).await;
     let stored = alice.until(chat, 60, |d| d.state == State::InMailbox).await;
     assert_eq!((stored.sent_parts, stored.delivered_to), (3, 0));
-    assert_eq!(progress(&alice.drain_events()).last(), Some(&(3, 3)));
+    alice.reported_whole(3).await;
     // No second copy for the same keeper while nobody picks it up.
     let puts = count(&keeper, "SELECT count(*) FROM keeper_records");
     alice.stop().await;
@@ -528,7 +541,7 @@ async fn a_group_of_three_with_one_member_offline_gets_the_same_recording() {
         .until(chat, 90, |d| d.sent_parts == d.total_parts)
         .await;
     assert_eq!((mailbox.recipients, mailbox.total_parts), (2, 6));
-    assert_eq!(progress(&alice.drain_events()).last(), Some(&(6, 6)));
+    alice.reported_whole(6).await;
     carol.restart().await;
     carol.received(chat, 90, &file).await;
     let done = alice
