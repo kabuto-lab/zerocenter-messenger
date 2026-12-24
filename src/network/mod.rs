@@ -2,6 +2,7 @@ pub mod admission;
 mod behaviour;
 pub mod bootstrap;
 mod group_recovery;
+mod jitter_ping;
 #[cfg(feature = "https-transport")]
 pub mod https_transport;
 pub mod mailbox;
@@ -15,6 +16,7 @@ pub mod transport_failure;
 pub mod transport_policy;
 mod voice;
 
+pub(crate) use behaviour::mailbox_behaviour;
 pub use behaviour::{
     Behaviour, BehaviourEvent, DirectMessageRequest, DirectMessageResponse, MlKemPrekey,
     OneTimePrekey, PrekeyRequest, PrekeyResponse, RejectionReason,

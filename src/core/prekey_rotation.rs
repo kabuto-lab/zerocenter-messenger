@@ -5,6 +5,13 @@ use anyhow::ensure;
 
 impl P2PNode {
     pub(super) fn verify_envelope_sender(&self, message: &ProtocolMessage) -> Result<PeerId> {
+        self.verify_envelope_author(message).map(|(peer, _)| peer)
+    }
+    /// The sender, and whether it signed the envelope (deniable ones it did not).
+    pub(super) fn verify_envelope_author(
+        &self,
+        message: &ProtocolMessage,
+    ) -> Result<(PeerId, bool)> {
         let now = unix_seconds_now();
         ensure!(
             message.ttl > 0
@@ -15,7 +22,7 @@ impl P2PNode {
             "invalid envelope lifetime"
         );
         if !message.is_sealed() {
-            return Ok(message.verify()?);
+            return Ok((message.verify()?, true));
         }
         ensure!(
             message.sealed_sender.len() <= 32 + 512 + 16,
@@ -28,12 +35,12 @@ impl P2PNode {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("missing sealed prekey selector"))?;
                 let secret = self.identity.secret_for_locator(selector, now)?;
-                Ok(message.verify_sealed(secret)?)
+                Ok(message.verify_sealed_author(secret)?)
             }
             1 => {
                 for secret in self.identity.legacy_unseal_secrets(now) {
-                    if let Ok(peer) = message.verify_sealed(secret) {
-                        return Ok(peer);
+                    if let Ok(author) = message.verify_sealed_author(secret) {
+                        return Ok(author);
                     }
                 }
                 anyhow::bail!("legacy sealed certificate has no valid retained key")

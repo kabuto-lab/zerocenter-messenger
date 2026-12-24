@@ -147,7 +147,8 @@ impl P2PNode {
             else {
                 continue;
             };
-            self.mailbox_next_list.insert(peer, now + 15);
+            self.mailbox_next_list
+                .insert(peer, now + self.mailbox_list_pause());
             self.send_mailbox_receive(
                 swarm,
                 peer,
@@ -238,8 +239,12 @@ impl P2PNode {
             );
             let (message, payload) = self.open_incoming(&record.wire)?;
             let sender = self.verify_envelope_sender(&message)?;
+            // An alias says nothing about the author, whom the seal names.
+            let alias = self.accepts_metadata()
+                && message.is_sealed()
+                && !crate::protocol::voice::is_voice_wire(&record.wire);
             anyhow::ensure!(
-                sender.to_bytes() == record.sender,
+                alias || sender.to_bytes() == record.sender,
                 "offline publisher differs from actual sender"
             );
             self.check_payload_metadata(&message, &payload)?;
@@ -260,8 +265,9 @@ impl P2PNode {
         };
         match outcome {
             DirectMessageResponse::Applied => {
-                if let Err(e) = store.mailbox_ack_committed_fetch(
+                if let Err(e) = store.mailbox_ack_committed_fetch_by(
                     key,
+                    Some(&sender.to_bytes()),
                     self.identity.keypair(),
                     unix_seconds_now(),
                 ) {

@@ -359,6 +359,13 @@ impl P2PNode {
         &self,
         bytes: &[u8],
     ) -> Result<(ProtocolMessage, EncryptedPayload)> {
+        if self.accepts_metadata() && crate::protocol::metadata::is_padded_wire(bytes) {
+            return Ok(crate::protocol::metadata::decode_wire(bytes)?);
+        }
+        anyhow::ensure!(
+            !crate::protocol::metadata::is_padded_wire(bytes),
+            "padded messages are not accepted"
+        );
         if self.voice_enabled() {
             return wire::open_wire(bytes);
         }

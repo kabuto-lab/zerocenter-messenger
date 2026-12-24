@@ -30,13 +30,22 @@ impl Tls {
     fn client(&self,port:u16)->reqwest::Client {reqwest::Client::builder().no_proxy().http1_only().tls_built_in_root_certs(false).add_root_certificate(reqwest::Certificate::from_der(&self.ca).unwrap()).min_tls_version(reqwest::tls::Version::TLS_1_3).max_tls_version(reqwest::tls::Version::TLS_1_3).resolve("localhost",([127,0,0,1],port).into()).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().unwrap()}
 }
 
+/// Options of the run, the same for both nodes. Unset: the released behaviour.
+fn metadata()->ME55_messenger::core::MetadataPrivacy {std::env::var("ME55_MEASUREMENT_METADATA").ok().filter(|v|!v.is_empty()).map(|v|v.parse().unwrap()).unwrap_or_default()}
+/// `1`: the server also keeps offline messages and the client polls it, as in a real installation.
+fn with_keeper()->bool {std::env::var("ME55_MEASUREMENT_KEEPER").as_deref()==Ok("1")}
+
+/// Cold connections of a short run, for connect times without the long idle.
+fn cold()->usize {std::env::var("ME55_MEASUREMENT_COLD").ok().map_or(2,|v|v.parse().unwrap())}
+
 struct Node {peer:PeerId,dir:tempfile::TempDir,tx:mpsc::Sender<NodeCommand>,events:Mutex<mpsc::Receiver<(String,Instant)>>,task:Option<tokio::task::JoinHandle<()>>,event_task:tokio::task::JoinHandle<()>}
 impl Drop for Node {fn drop(&mut self){if let Some(task)=self.task.take(){task.abort();}self.event_task.abort();}}
 impl Node {
-    async fn start(tls:&Tls,policy:TransportPolicy,server:Option<(u16,u16)>)->Self {
+    async fn start(tls:&Tls,policy:TransportPolicy,server:Option<(u16,u16)>)->Self {Self::start_with(tls,policy,server,Vec::new()).await}
+    async fn start_with(tls:&Tls,policy:TransportPolicy,server:Option<(u16,u16)>,keepers:Vec<String>)->Self {
         let dir=tempfile::tempdir().unwrap();let identity=Identity::generate();let peer=identity.peer_id();
         let strict=policy==TransportPolicy::HttpsOnly;
-        let config=Config{profile:"hc09-synthetic".into(),data_dir:dir.path().into(),listen_port:server.map(|(port,_)|port).unwrap_or(0),use_default_bootstraps:false,disable_mdns:true,relay_only:true,enable_relay_server:server.is_some(),transport_policy:policy,https_lab_ports:true,https_lab_trust_ders:vec![tls.ca.clone()],https_ingress_listen:server.filter(|_|strict).map(|(backend,_)|ws(backend).to_string()),https_external_addrs:server.filter(|_|strict).map(|(_,public)|vec![wss(public,peer).to_string()]).unwrap_or_default(),..Config::default()};
+        let config=Config{profile:"hc09-synthetic".into(),data_dir:dir.path().into(),listen_port:server.map(|(port,_)|port).unwrap_or(0),use_default_bootstraps:false,disable_mdns:true,relay_only:true,enable_relay_server:server.is_some(),enable_mailbox_keeper:server.is_some()&&with_keeper(),mailbox_keepers:keepers,metadata:metadata(),transport_policy:policy,https_lab_ports:true,https_lab_trust_ders:vec![tls.ca.clone()],https_ingress_listen:server.filter(|_|strict).map(|(backend,_)|ws(backend).to_string()),https_external_addrs:server.filter(|_|strict).map(|(_,public)|vec![wss(public,peer).to_string()]).unwrap_or_default(),..Config::default()};
         let lock=ProfileLock::acquire(dir.path()).unwrap();
         let mut node=P2PNode::new(config,identity,DEK,DekSource::Ephemeral,lock).await.unwrap();node.start().await.unwrap();
         let (event_tx,mut event_rx)=mpsc::channel(32);let (observed_tx,observed_rx)=mpsc::channel(32);node.set_gui_event_sender(event_tx);
@@ -68,6 +77,7 @@ impl Nginx {
         let dir=tempfile::tempdir().unwrap();for folder in ["logs","temp"]{fs::create_dir(dir.path().join(folder)).unwrap();}
         fs::write(dir.path().join("leaf.pem"),&tls.cert).unwrap();fs::write(dir.path().join("leaf-key.pem"),&tls.key).unwrap();
         let ops=Path::new(env!("CARGO_MANIFEST_DIR")).join("ops/https");fs::write(dir.path().join("transport.conf"),fs::read_to_string(ops.join("nginx-transport.conf")).unwrap().replace("ME55_WS_PORT",&backend.to_string())).unwrap();fs::copy(ops.join("nginx-http-limits.conf"),dir.path().join("limits.conf")).unwrap();
+        fs::create_dir(dir.path().join("site")).unwrap();for (name,bytes) in SITE {let body:Vec<u8>=(0..bytes).map(|_|rand::random::<u8>()).collect();fs::write(dir.path().join("site").join(name),body).unwrap();}
         let port=free_port();let config=format!(r#"daemon off;
 master_process off;
 worker_processes 1;
@@ -92,6 +102,7 @@ http {{
   ssl_session_cache off;
   ssl_session_tickets off;
   location / {{ return 200 "HC09 synthetic origin"; }}
+  location /site/ {{ root .; }}
   include transport.conf;
  }}
 }}
@@ -114,15 +125,16 @@ fn payload(index:usize,bytes:usize)->String{let prefix=format!("HC09 synthetic {
 
 async fn run_measurement(strict:bool,cold:usize,messages:usize,idle:Duration,full:bool){
     let output=output();let ev=Evidence::new(&output.join("events.jsonl"));let tls=Tls::new();let mode=if strict{"wss"}else{"legacy"};let policy=if strict{TransportPolicy::HttpsOnly}else{TransportPolicy::Legacy};let backend=free_port();
-    ev.event(json!({"kind":"manifest","schema":1,"mode":mode,"full_measurement":full,"cold_required":cold,"messages_required":messages,"idle_required_seconds":idle.as_secs(),"workload":"direct application hop, alternating directions, 32/256/1024/4096 bytes","clock":"std::time::Instant monotonic","tls_library":"rustls via pinned libp2p-websocket; exact Cargo.lock and source hashes in runner","dns_exception":"OS localhost resolution only","packet_capture":"external pktmon attempt; stream records are not packets","browser_reference":"NOT_TESTED; no supplied reference and browsers prohibited","instrumentation":"bounded synchronous metadata JSONL writes; native process includes both nodes and capture tasks"}));
+    ev.event(json!({"kind":"manifest","schema":1,"mode":mode,"full_measurement":full,"cold_required":cold,"messages_required":messages,"idle_required_seconds":idle.as_secs(),"workload":"direct application hop, alternating directions, 32/256/1024/4096 bytes","clock":"std::time::Instant monotonic","tls_library":"rustls via pinned libp2p-websocket; exact Cargo.lock and source hashes in runner","dns_exception":"OS localhost resolution only","packet_capture":"external pktmon attempt; stream records are not packets","metadata_options":format!("{:?}",metadata()),"keeper_polled":with_keeper(),"browser_reference":"NOT_TESTED; no supplied reference and browsers prohibited","instrumentation":"bounded synchronous metadata JSONL writes; native process includes both nodes and capture tasks"}));
     let mut server=Node::start(&tls,policy,Some((backend,443))).await;
     let mut ws_gate=if strict{Some(Gateway::start(0,backend,Inspect::WebSocket,ev.clone()).await)}else{None};
     let mut nginx=if let Some(ws_gate)=ws_gate.as_ref(){Some(Nginx::start(&tls,ws_gate.address.port(),&output,"nginx-primary").await)}else{None};
     let target=nginx.as_ref().map(|n|n.port).unwrap_or(backend);let mut gate=Gateway::start(443,target,if strict{Inspect::TlsFiltered}else{Inspect::Raw},ev.clone()).await;
     barrier(&output,nginx.as_ref(),&gate).await;
     let endpoint=if strict{wss(443,server.peer)}else{raw(443,server.peer)};
+    let keepers=if with_keeper(){vec![endpoint.to_string()]}else{Vec::new()};
     phase(&ev,&output,"cold_handshakes");let mut client=None;
-    for index in 0..cold {let mut next=Node::start(&tls,policy,None).await;let elapsed=next.connect(endpoint.clone(),server.peer).await;ev.event(json!({"kind":"cold_handshake","index":index,"elapsed_us":elapsed.as_micros() as u64,"connection_observation_poll_ms":5}));if index+1==cold{client=Some(next);}else{next.stop().await;drop(next);sleep(Duration::from_millis(250)).await;}ev.flush();}
+    for index in 0..cold {let mut next=Node::start_with(&tls,policy,None,keepers.clone()).await;let elapsed=next.connect(endpoint.clone(),server.peer).await;ev.event(json!({"kind":"cold_handshake","index":index,"connect_us":elapsed.as_micros() as u64,"connection_observation_poll_ms":5}));if index+1==cold{client=Some(next);}else{next.stop().await;drop(next);sleep(Duration::from_millis(250)).await;}ev.flush();}
     let mut client=client.unwrap();client.contact(server.peer).await;server.contact(client.peer).await;
     phase(&ev,&output,"warmup");message(&client,&server,"HC09 synthetic warmup client",&ev,-2).await;message(&server,&client,"HC09 synthetic warmup server",&ev,-1).await;
     phase(&ev,&output,"messages");let before=gate.counters.value();ev.event(json!({"kind":"counter_snapshot","point":"messages_before","gateway":before}));
@@ -140,7 +152,7 @@ async fn run_measurement(strict:bool,cold:usize,messages:usize,idle:Duration,ful
     sleep(Duration::from_secs(6)).await;assert_eq!(client.outbox_wire(),original,"retry changed wire/creation/TTL");
     let mut standby=if strict{Some(Nginx::start(&tls,ws_gate.as_ref().unwrap().address.port(),&output,"nginx-standby").await)}else{None};
     if let Some(standby)=standby.as_ref(){gate.switch_upstream(standby.port);}gate.resume();let reconnect=client.connect(endpoint,server.peer).await;let(_,(ack,status))=tokio::join!(server.commit(client.peer),client.ack(id));let _=ack;assert_eq!(status.expires_at,original.1+original.2);
-    ev.event(json!({"kind":"reconnect","elapsed_us":reconnect.as_micros() as u64,"wire_sha256":hex::encode(Sha256::digest(&original.0)),"wire_bytes":original.0.len(),"expiry":status.expires_at,"same_queued_wire":true,"switched_native_ingress":strict}));
+    ev.event(json!({"kind":"reconnect","connect_us":reconnect.as_micros() as u64,"wire_sha256":hex::encode(Sha256::digest(&original.0)),"wire_bytes":original.0.len(),"expiry":status.expires_at,"same_queued_wire":true,"switched_native_ingress":strict}));
     phase(&ev,&output,"verification");let a=client.messages(server.peer).await;let b=server.messages(client.peer).await;assert_eq!(a.len(),messages+4);assert_eq!(b.len(),messages+4);
     for index in 0..messages{let text=payload(index,[32,256,1024,4096][index%4]);let ra:Vec<_>=a.iter().filter(|m|m.content==text).collect();let rb:Vec<_>=b.iter().filter(|m|m.content==text).collect();assert_eq!(ra.len(),1);assert_eq!(rb.len(),1);assert_eq!(ra[0].expires_at,rb[0].expires_at);assert_ne!(ra[0].is_own,rb[0].is_own);}
     for node in [&client,&server]{let pending:i64=node.db().query_row("SELECT COUNT(*) FROM outbox",[],|r|r.get(0)).unwrap();assert_eq!(pending,0);}
@@ -158,10 +170,35 @@ async fn measure_wss_cold30_dm100_idle900(){run_measurement(true,30,100,Duration
 async fn measure_legacy_cold30_dm100_idle900(){run_measurement(false,30,100,Duration::from_secs(900),true).await;}
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 #[ignore="short fixture verification; never counts as HC09 full measurement"]
-async fn smoke_wss_measurement_fixture(){run_measurement(true,2,4,Duration::from_secs(2),false).await;}
+async fn smoke_wss_measurement_fixture(){run_measurement(true,cold(),4,Duration::from_secs(2),false).await;}
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 #[ignore="short legacy fixture verification; never counts as HC09 full measurement"]
-async fn smoke_legacy_measurement_fixture(){run_measurement(false,2,4,Duration::from_secs(2),false).await;}
+async fn smoke_legacy_measurement_fixture(){run_measurement(false,cold(),4,Duration::from_secs(2),false).await;}
+
+/// One page of an ordinary site: the document, then style and script, then pictures.
+const SITE:[(&str,usize);9]=[("page",28_000),("style",41_000),("script",118_000),("p1",16_000),("p2",23_000),("p3",37_000),("p4",52_000),("p5",74_000),("p6",9_000)];
+
+/// The reference for traffic shape: somebody reads a site on the same nginx. The
+/// page and the reading pauses are assumptions, not a recording of a browser.
+async fn run_https_site(length:Duration){
+    let output=output();let ev=Evidence::new(&output.join("events.jsonl"));let tls=Tls::new();let nginx=Nginx::start(&tls,free_port(),&output,"nginx-site").await;let mut gate=Gateway::start(443,nginx.port,Inspect::TlsFiltered,ev.clone()).await;
+    ev.event(json!({"kind":"manifest","schema":1,"mode":"https-site","full_measurement":length>=Duration::from_secs(900),"workload":"synthetic visitor: 9 files per page over HTTP/1.1 keep-alive, 6 pictures in parallel, uniform 10..90 s between pages","page_bytes":SITE.iter().map(|(_,n)|n).sum::<usize>()}));
+    let client=tls.client(443);let get=|name:&'static str|{let client=client.clone();async move{let body=client.get(format!("https://localhost/site/{name}")).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();assert_eq!(body.len(),SITE.iter().find(|(n,_)|*n==name).unwrap().1);}};
+    phase(&ev,&output,"idle");let begin=Instant::now();let mut pages=0u64;
+    while begin.elapsed()<length {
+        for name in ["page","style","script"]{get(name).await;}
+        futures::future::join_all(["p1","p2","p3","p4","p5","p6"].map(get)).await;pages+=1;ev.flush();
+        let pause=Duration::from_millis(10_000+rand::random::<u64>()%80_000);sleep(pause.min(length.saturating_sub(begin.elapsed()))).await;
+    }
+    ev.event(json!({"kind":"idle_complete","actual_ms":begin.elapsed().as_millis() as u64,"pages":pages,"after":gate.counters.value()}));
+    gate.stop().await;drop(nginx);phase(&ev,&output,"complete");
+}
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="opt-in 900-second reference of an ordinary HTTPS site on local nginx"]
+async fn measure_https_site_900(){run_https_site(Duration::from_secs(900)).await;}
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="short verification of the site reference"]
+async fn smoke_https_site(){run_https_site(Duration::from_secs(5)).await;}
 
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 #[ignore="actual isolated TLS443 filter, native nginx required"]

@@ -146,14 +146,21 @@ impl MessageStore {
         }
     }
     pub fn mailbox_begin_attempt(&self, id: i64, now: i64) -> Result<Option<i64>> {
+        self.begin_attempt(id, now, 5, 300)
+    }
+    /// Every attempt of an alias is a connection of its own, so they are rarer.
+    pub fn mailbox_begin_alias_attempt(&self, id: i64, now: i64) -> Result<Option<i64>> {
+        self.begin_attempt(id, now, 30, 1800)
+    }
+    fn begin_attempt(&self, id: i64, now: i64, first: i64, longest: i64) -> Result<Option<i64>> {
         let tx = self.conn.unchecked_transaction()?;
         let attempts:Option<i64>=tx.query_row("SELECT attempts FROM mailbox_jobs WHERE id=?1 AND state='queued' AND expires_at>?2 AND next_attempt<=?2",params![id,now],|r|r.get(0)).optional()?;
         let Some(attempts) = attempts else {
             return Ok(None);
         };
-        let base = (5i64 * (1i64 << attempts.min(6))).min(300);
+        let base = (first * (1i64 << attempts.min(6))).min(longest);
         let jitter = (rand::random::<u16>() as i64) % (base / 5 + 1);
-        tx.execute("UPDATE mailbox_jobs SET attempts=min(attempts+1,1000000),next_attempt=min(expires_at,?2) WHERE id=?1",params![id,now.saturating_add((base+jitter).min(300))])?;
+        tx.execute("UPDATE mailbox_jobs SET attempts=min(attempts+1,1000000),next_attempt=min(expires_at,?2) WHERE id=?1",params![id,now.saturating_add((base+jitter).min(longest))])?;
         tx.commit()?;
         Ok(Some(attempts))
     }
@@ -453,6 +460,11 @@ impl MessageStore {
                 "immutable offline job changed"
             );
             if let Content::Signed { record: old } = &body.content {
+                // The publisher chosen first stays, also when support for an
+                // alias was learned or withdrawn in between.
+                if old.sender != record.sender && old.drop_id == record.drop_id {
+                    return Ok(id);
+                }
                 ensure!(old == &record, "offline signed record changed");
             }
             body.content = Content::Signed { record };
@@ -487,6 +499,17 @@ impl MessageStore {
         now: i64,
         limit: usize,
     ) -> Result<Vec<OfflineJob>> {
+        self.mailbox_jobs_due_as(key, now, limit, false)
+    }
+
+    /// `sealed`: records not signed yet may be signed by an alias.
+    pub fn mailbox_jobs_due_as(
+        &self,
+        key: &libp2p::identity::Keypair,
+        now: i64,
+        limit: usize,
+        sealed: bool,
+    ) -> Result<Vec<OfflineJob>> {
         let mut select=self.conn.prepare("SELECT id FROM mailbox_jobs WHERE state='queued' AND expires_at>?1 AND next_attempt<=?1
             AND NOT EXISTS(SELECT 1 FROM voice_outbox v WHERE source_kind=0 AND v.outbox_id=source_id) ORDER BY next_attempt,id LIMIT ?2")?;
         let ids = select
@@ -495,7 +518,7 @@ impl MessageStore {
         drop(select);
         let mut out = Vec::new();
         for id in ids {
-            match self.mailbox_signed_job(id, key, now) {
+            match self.signed_job(id, key, now, sealed) {
                 Ok(job) => out.push(job),
                 Err(e) if e.downcast_ref::<rusqlite::Error>().is_some() => return Err(e),
                 Err(_) => self.mailbox_job_error(id, "offline_job_invalid", true)?,
@@ -511,15 +534,29 @@ impl MessageStore {
         key: &libp2p::identity::Keypair,
         now: i64,
     ) -> Result<OfflineJob> {
+        self.signed_job(id, key, now, false)
+    }
+    fn signed_job(
+        &self,
+        id: i64,
+        key: &libp2p::identity::Keypair,
+        now: i64,
+        sealed: bool,
+    ) -> Result<OfflineJob> {
         let mut body = self.load_offline_body(id)?;
         let record = match &body.content {
             Content::Signed { record } => record.clone(),
             Content::Wire { wire } => {
-                MailboxRecord::with_deadline(wire.clone(), key, now, body.expires_at)?
+                self.mailbox_sign_record(wire.clone(), key, now, body.expires_at, sealed)?
             }
             Content::RequiresResend => anyhow::bail!("offline job requires resend"),
         };
-        record.validate(now, Some(&key.public().to_peer_id().to_bytes()))?;
+        let mut publisher = key.public().to_peer_id();
+        if record.sender != publisher.to_bytes() {
+            // The only other valid publisher is the alias of exactly this message.
+            publisher = self.mailbox_alias(&record.drop_id)?.public().to_peer_id();
+        }
+        record.validate(now, Some(&publisher.to_bytes()))?;
         if matches!(body.content, Content::Wire { .. }) {
             body.content = Content::Signed {
                 record: record.clone(),

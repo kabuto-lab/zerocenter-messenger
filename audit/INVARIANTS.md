@@ -1089,6 +1089,25 @@ connections, relay dialling and trusted keeper routes, all behind §37 admission
 
 ---
 
+## §44. Metadata protection is off by default and cannot be switched off from outside
+
+1. With the default `Config::metadata` the wire, the announced protocols, the timers
+   and the answers to kind 5 and to alias records are those of the release before it.
+2. A new format is sent only to a peer whose support is proven by its own
+   authenticated Identify or by an envelope it signed. The proof is durable. A
+   disconnect, a timeout, a refusal or a missing Identify never clears it. Only the
+   peer's own Identify without the protocol does; the client logs that and keeps the
+   `supported=0` row. A signed message older than the withdrawal does not undo it.
+3. A client without support refuses a padded message (InvalidContent: the seal does
+   not cover the empty payload it sees), never answers Applied, and its session is
+   unchanged. The sender shows that message as failed.
+4. An alias record is published only over a connection of that alias. The publisher
+   chosen first stays for the life of the job.
+
+Code: `src/protocol/metadata.rs`, `src/core/metadata.rs`, `src/storage/metadata.rs`,
+`src/network/jitter_ping.rs`. Tests: `metadata_tests.rs` next to the first three,
+`jitter_ping_tests.rs`, `tests/mailbox_keeper_e2e.rs`.
+
 ## 2026-12-15 local hardening and API clarification
 
 - Before the first migration write, an existing durable DEK fingerprint must

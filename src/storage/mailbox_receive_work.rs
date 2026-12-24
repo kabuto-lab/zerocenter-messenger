@@ -283,6 +283,16 @@ impl MessageStore {
         signer: &libp2p::identity::Keypair,
         now: i64,
     ) -> Result<()> {
+        self.mailbox_ack_committed_fetch_by(key, None, signer, now)
+    }
+    /// `author`: the verified sender, where the publisher is an alias.
+    pub fn mailbox_ack_committed_fetch_by(
+        &self,
+        key: &FetchKey,
+        author: Option<&[u8]>,
+        signer: &libp2p::identity::Keypair,
+        now: i64,
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let body = self.load_fetch(key)?;
         let record = body
@@ -292,7 +302,7 @@ impl MessageStore {
         record.validate(now, None)?;
         let (envelope, payload) = crate::protocol::voice::open_wire(&record.wire)?;
         let receipt = self.dm_receipt_tag(
-            &record.sender,
+            author.unwrap_or(&record.sender),
             &record.recipient,
             &crate::protocol::voice::receipt_payload(&payload)?,
         );

@@ -159,6 +159,7 @@ pub async fn run() -> Result<()> {
         mailbox_keepers: cli.mailbox_peer.clone(),
         use_default_bootstraps: !cli.no_default_bootstrap,
         deniable_dm: cli.deniable_dm,
+        metadata: cli.metadata_privacy.unwrap_or_default(),
         disable_mdns: cli.no_mdns,
         pq_mandatory: !cli.allow_classical,
         enforce_min_version: cli.enforce_min_version,

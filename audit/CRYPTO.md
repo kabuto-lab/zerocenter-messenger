@@ -487,6 +487,7 @@ The seal has no forward secrecy against later compromise of its recipient prekey
 
 ### 11A.4 What this layer does NOT hide
 
+- **Sender, from a keeper.** `MailboxRecord.sender` names and is signed by the publisher, which is the author unless §12I is switched on. The seal alone hides nothing from a mailbox keeper.
 - **Recipient PeerId.** The outer `to` field of `ProtocolMessage` is required for libp2p routing and (when delivered via DHT mailbox) for `slot_kad_key` derivation. Hiding the recipient needs onion routing — Phase 6 or later.
 - **P07 first contact.** Production waits for a verified, unexpired v2 bundle before preparing any new envelope, including on an active DR. It does not emit a clear-sender fallback. V1 constructors remain for immutable legacy bytes/tests.
 - **ACK records.** Phase-5 mailbox ACKs (commit 6df48ef) publish at a Kad key derived from `(recipient, sender, slot)` with the recipient's PeerId as the value — a separate metadata leak not protected by sealed sender.
@@ -1139,6 +1140,16 @@ length, the duration label and `voice_id` are inside the ratchet ciphertext.
 **Capability.** Support is the protocol name `/ME55/voice-message/1.0.0` in an
 Identify message authenticated by Noise, or a valid recording from that peer. A
 peer without it gets an ordinary text (kind 0); voice is not encrypted for it.
+
+## 12I. Metadata formats (kind 5, publisher aliases; off by default)
+
+`Config::metadata`, decisions and limits in `plans/RELEASE_100/reports/R4_ADR.md`. No new primitive, signature domain or AD layout.
+
+- **Frame** (`src/protocol/metadata.rs`): `version(1) || inner kind(1) || len_be32 || content || zeros`, encrypted by the existing ratchet with `kind = 5` in the v2 AD. The receiver checks version, inner kind <= 2, length and every padding byte. Six frame lengths, each maps to one wire size (4, 8, 24, 64, 128, 256 KiB); none is a voice size.
+- **Payload and wire**: the binary payload encoding of §12H in base64 inside the JSON envelope, padded with spaces that the sealed signature does not cover. A receiver accepts them only if the wire length is the step of the ciphertext length. Kind 5 in the ordinary JSON payload is refused.
+- **Announcement**: `"meta":1` in the JSON payload, under the sealed signature. It counts only if the author signed; a deniable envelope never announces. Identify over Noise is the other proof.
+- **Alias**: Ed25519 seed = the purpose-separated HMAC-SHA256 under the DEK, purpose `mailbox-alias-v1`, over `drop_id = SHA-256(wire)`. It signs the mailbox record and RPC requests of that one message and nothing else. A profile key compromise links old aliases to the profile; a keeper alone cannot link them.
+- The recipient accepts a publisher different from the author only for a sealed text or group wire. The receipt is bound to the author from the seal, the mailbox ACK to the publisher in the record.
 
 ## 13. Random number generation
 

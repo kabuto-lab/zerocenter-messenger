@@ -37,6 +37,8 @@ mod otpk_limits;
 pub(super) mod backup_rows;
 #[path = "local_profile.rs"]
 mod local_profile;
+#[path = "metadata.rs"]
+pub mod metadata;
 
 #[cfg(test)]
 #[path = "group_membership_tests.rs"]
