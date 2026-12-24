@@ -866,12 +866,32 @@ impl TlsMaterial {
                     seen += &format!("{name}: {}\n", value.to_str().unwrap());
                 }
             }
+            let length = response
+                .headers()
+                .get("content-length")
+                .map(|value| value.to_str().unwrap().parse::<usize>().unwrap());
             let mut body = response.into_body();
+            let (mut bytes, mut end) = (Vec::new(), "");
             while let Some(chunk) = body.data().await {
-                let chunk = chunk.unwrap();
-                body.flow_control().release_capacity(chunk.len()).unwrap();
-                seen += &String::from_utf8_lossy(&chunk);
+                match chunk {
+                    Ok(chunk) => {
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    // RFC 9113 8.1: a server that answered in full without reading the
+                    // upload ends the stream this way. An observer sees it, so compare it.
+                    Err(error) if error.is_reset() && error.reason() == Some(h2::Reason::NO_ERROR) => {
+                        end = "\nstream reset: NO_ERROR";
+                        break;
+                    }
+                    Err(error) => panic!("{method} {address}: {error}"),
+                }
             }
+            if let (Some(length), false) = (length, method == "HEAD") {
+                assert_eq!(bytes.len(), length, "{method} {address}: cut body");
+            }
+            seen += &String::from_utf8_lossy(&bytes);
+            seen += end;
             driver.abort();
             (status.as_u16(), seen.replace(address, "<path>"))
         };

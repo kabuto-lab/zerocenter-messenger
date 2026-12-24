@@ -65,7 +65,7 @@ close)
     fi
     systemctl reload ssh
     # sshd closes its port for a moment while it reads the new settings.
-    port=$(sshd -T | awk '$1 == "port" {print $2; exit}') up=0
+    port=$(sshd -T | awk '$1 == "port" && !n++ {print $2}') up=0
     sleep 2
     for _ in $(seq 1 10); do
         [[ -z $(ss -H -ltn "sport = :$port") ]] || { up=1; break; }
