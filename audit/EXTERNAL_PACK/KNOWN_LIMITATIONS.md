@@ -20,8 +20,8 @@ confirm or deepen these rather than only rediscover them. Fuller text:
 ## Denial of service (the R8 focus)
 
 These are the exposure of a relay or keeper, and of any node, to a stranger with
-free identities. F01 to F07 come from reading; each has an ignored test in
-`tests/security_redteam.rs`, see the R8 report for which ones were run. See R8 findings F02 to F07 and the gossipsub advisory.
+free identities. F01 to F08 are reproduced by
+ignored tests in `tests/security_redteam.rs`, on loopback. See R8 findings F02 to F07 and the gossipsub advisory.
 
 - The keeper reader pool is global with no idle timeout, so silent streams can
   starve it (F02).
