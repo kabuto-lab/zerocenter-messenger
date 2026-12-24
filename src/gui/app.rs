@@ -102,6 +102,12 @@ where
             cmd::send_message,
             cmd::add_contact,
             cmd::delete_contact,
+            cmd::get_display_name,
+            cmd::set_display_name,
+            cmd::get_safety,
+            cmd::set_verified,
+            cmd::get_app_info,
+            cmd::notify_message,
             cmd::get_groups,
             cmd::get_group_messages,
             cmd::get_group_message_page,
@@ -229,6 +235,7 @@ mod cmd {
     use super::*;
     use crate::voice_ipc::{base64_decode, check_size, parse_voice_id, VoiceMeta};
     use crate::core::voice_api::VoiceSend;
+    use crate::gui::windows_notify;
     use crate::protocol::voice::MAX_VOICE_BYTES;
     use tauri::http::HeaderMap;
     use tauri::ipc::InvokeBody;
@@ -474,6 +481,67 @@ mod cmd {
         })
         .await?;
         result
+    }
+
+    /// The owner's name on this device; nobody else receives it.
+    #[tauri::command]
+    pub async fn get_display_name(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<Option<String>, String> {
+        round_trip(&state, NodeCommand::QueryDisplayName).await?
+    }
+
+    #[tauri::command]
+    pub async fn set_display_name(
+        state: tauri::State<'_, AppState>,
+        name: String,
+    ) -> Result<Option<String>, String> {
+        round_trip(&state, |reply| NodeCommand::SetDisplayName(name, reply)).await?
+    }
+
+    #[tauri::command]
+    pub async fn get_safety(
+        state: tauri::State<'_, AppState>,
+        peer_id: String,
+    ) -> Result<crate::core::safety::SafetyDto, String> {
+        let peer = peer_id.parse::<PeerId>().map_err(err)?;
+        round_trip(&state, |reply| NodeCommand::QuerySafety(peer, reply)).await?
+    }
+
+    /// `safety_number` is what the user compared; without it the mark is removed.
+    #[tauri::command]
+    pub async fn set_verified(
+        state: tauri::State<'_, AppState>,
+        peer_id: String,
+        safety_number: Option<String>,
+    ) -> Result<crate::core::safety::SafetyDto, String> {
+        let peer = peer_id.parse::<PeerId>().map_err(err)?;
+        round_trip(&state, |reply| NodeCommand::SetVerified(peer, safety_number, reply)).await?
+    }
+
+    #[tauri::command]
+    pub fn get_app_info() -> crate::core::app_info::AppInfo {
+        crate::core::app_info::AppInfo::current(windows_notify::SUPPORTED)
+    }
+
+    /// The page decides when; the wording is fixed here and never has the message.
+    #[tauri::command]
+    pub async fn notify_message<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
+        sender: Option<String>,
+        group: bool,
+    ) -> Result<(), String> {
+        let (title, body) = windows_notify::message_text(sender.as_deref(), group);
+        tokio::task::spawn_blocking(move || {
+            windows_notify::post(&title, body, move || {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            })
+        })
+        .await
+        .map_err(err)?
     }
 
     // ───────────────────── Phase 5 group commands ─────────────────────

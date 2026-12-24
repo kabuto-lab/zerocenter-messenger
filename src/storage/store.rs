@@ -33,6 +33,8 @@ pub mod session_recovery;
 mod dek_guard;
 #[path = "otpk_limits.rs"]
 mod otpk_limits;
+#[path = "local_profile.rs"]
+mod local_profile;
 
 #[cfg(test)]
 #[path = "group_membership_tests.rs"]
@@ -615,6 +617,7 @@ impl MessageStore {
         store.migrate_pq_policy()?;
         store.migrate_mailbox_v2()?;
         store.migrate_voice()?;
+        store.migrate_local_profile()?;
         Ok(store)
     }
 
@@ -981,6 +984,7 @@ impl MessageStore {
         tx
             .execute("DELETE FROM contacts WHERE peer_id = ?1", params![peer_id])?;
         self.voice_delete_chat_in(&tx, peer_id)?;
+        self.forget_verified_in(&tx, peer_id)?;
         tx.execute(
             "DELETE FROM messages WHERE sender = ?1 OR recipient = ?1",
             params![peer_id],

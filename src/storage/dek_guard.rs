@@ -60,6 +60,7 @@ impl MessageStore {
             ("voice_files", "body"),
             ("voice_chunks", "body"),
             ("voice_targets", "body"),
+            ("local_profile", "body"),
         ] {
             if !self.table_exists(table)? {
                 continue;

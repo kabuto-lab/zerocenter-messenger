@@ -6,13 +6,14 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../dist/app.js'), 'utf8');
+const settingsSource = fs.readFileSync(path.join(__dirname, '../dist/settings.js'), 'utf8');
 const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return {promise,resolve,reject}; };
 const clone = value => JSON.parse(JSON.stringify(value));
 const view = (policy='legacy', extra={}) => ({settings:{version:1,policy,bootstraps:[],relays:[],mailbox_keepers:[]},can_change:true,locked_reason:null,https_supported:true,runtime:{phase:'running',generation:1,error_code:null},...extra});
 const status = (extra={}) => ({transport_policy:'legacy',strict_active:false,transport_degraded:false,transport_error:null,connected_peers:1,relay_reservations:0,relayed_peers:[],listen_addresses:[],ui_revision:1,platform:'windows',...extra});
 
 async function harness() {
-  const elements = new Map(), listeners = {document:{},window:{}}, calls=[], storage=new Map();
+  const elements = new Map(), listeners = {document:{},window:{},tauri:{}}, calls=[], storage=new Map();
   let unlistened=0, cleared=0;
   class Element {
     constructor(id='') { this.id=id;this.dataset={};this.isConnected=true;this.disabled=false;this.value='';this.open=false;this.textContent='';this.children=[];this.events={};this._html='';this.clientWidth=390;this.style={setProperty(){},removeProperty(){}};const classes=new Set();this.classList={add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c),toggle(c,force){const on=force??!classes.has(c);on?classes.add(c):classes.delete(c);return on;}}; }
@@ -48,19 +49,20 @@ async function harness() {
   const api=async(command,params)=>{
     calls.push({command,params:clone(params)});
     if(handlers[command])return handlers[command](params);
-    const defaults={get_runtime_status:runtime,ensure_node:runtime,get_peer_id:'self',get_contacts:[],get_groups:[],get_node_status:currentStatus,get_transport_settings:currentView,get_message_page:[]};
+    const defaults={get_runtime_status:runtime,ensure_node:runtime,get_peer_id:'self',get_contacts:[],get_groups:[],get_node_status:currentStatus,get_transport_settings:currentView,get_message_page:[],get_display_name:null,get_app_info:{version:'0.0.0',source_id:null,build_date:null,platform:'windows',notifications:false}};
     if(command in defaults)return clone(defaults[command]);
     throw new Error('unexpected IPC: '+command);
   };
-  const window={__TAURI__:{core:{invoke:api},event:{listen:async()=>()=>{unlistened++;}}},addEventListener:(name,callback)=>(listeners.window[name]??=[]).push(callback),history:{pushState(){}}};
+  const window={__TAURI__:{core:{invoke:api},event:{listen:async(name,callback)=>{listeners.tauri[name]=callback;return()=>{unlistened++;};}}},addEventListener:(name,callback)=>(listeners.window[name]??=[]).push(callback),history:{pushState(){}}};
   const sandbox={window,document,console,Map,Set,Date,Math,Number,String,Boolean,Object,Array,JSON,Promise,
     ME55_ICONS:new Proxy({},{get:()=>'<svg aria-hidden="true"></svg>'}),matchMedia:()=>({matches:false}),
-    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
+    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     setTimeout:(callback)=>setTimeout(callback,0),clearTimeout,setInterval:()=>1,clearInterval:()=>{cleared++;},
     location:{href:'tauri://localhost'},navigator:{clipboard:{writeText:async()=>{}}},
     FormData:class {constructor(form){this.values=form.values||{};}get(key){return this.values[key]??null;}getAll(key){return this.values[key]||[];}}};
   const context=vm.createContext(sandbox);
   vm.runInContext(source,context,{filename:'dist/app.js'});
+  vm.runInContext(settingsSource,context,{filename:'dist/settings.js'});
   const run=code=>vm.runInContext(code,context);
   await run('sync()');
   await Promise.resolve();
@@ -70,7 +72,7 @@ async function harness() {
     form.scoped={'.form-error':error,'[type=submit]':submit,fieldset:fields};
     return {form,error,submit,fields};
   }
-  return {run,context,calls,handlers,elements,listeners,storage,runtime,form,
+  return {run,context,document,calls,handlers,elements,listeners,storage,runtime,form,
     state:()=>run('state'),html:()=>elements.get('#sheet-content').innerHTML,
     setStatus:value=>{currentStatus=value;},setView:value=>{currentView=value;},
     cleanup:()=>({unlistened,cleared})};
@@ -139,9 +141,9 @@ if(require.main===module)(async()=>{
   });
   await test('feature-off HTTPS cannot be submitted',async()=>{
     const h=await harness();h.setView(view('legacy',{https_supported:false}));await h.run('openTransportSettings()');
-    assert.match(h.html(),/В этой сборке режим «Через веб» недоступен/);
+    assert.match(h.html(),/В этой сборке режим "Через веб" недоступен/);
     const {form,error}=h.form();h.context.form=form;await h.run('submitForm(form)');
-    assert.match(error.textContent,/режим «Через веб» недоступен/);assert.equal(h.calls.filter(c=>c.command==='set_transport_settings').length,0);
+    assert.match(error.textContent,/режим "Через веб" недоступен/);assert.equal(h.calls.filter(c=>c.command==='set_transport_settings').length,0);
   });
   await test('corrupt settings require an explicit new choice and preserve the failed profile',async()=>{
     const h=await harness();h.state().status=null;h.state().runtime={phase:'failed',generation:1};h.state().drafts.set('d:friend','keep me');
@@ -186,7 +188,7 @@ if(require.main===module)(async()=>{
     assert.equal(h.run('transportLocked()'),true);assert.equal(h.run('connectionText()'),'Переключаем способ соединения…');
     for(const id of['fields','save','retry'])assert.equal(h.elements.get('#transport-'+id).disabled,true,id);
     const shown=h.elements.get('#transport-effective').innerHTML;
-    assert.match(shown,/Переключаем на «Через веб»/);assert.doesNotMatch(shown,/недоступен/);
+    assert.match(shown,/Переключаем на "Через веб"/);assert.doesNotMatch(shown,/недоступен/);
     for(let i=0;i<10;i++){const again=h.form({policy:'legacy'});h.context.again=again.form;await h.run('submitForm(again)');await h.run('retryTransport()');}
     assert.equal(sent(),1);
     await h.run('openTransportSettings()');assert.match(h.html(),/id="transport-fields" class="transport-options" disabled/); // closing and reopening is no way around

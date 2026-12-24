@@ -66,14 +66,14 @@
     if (reason === 'busy') return {text: 'Сначала ответьте на запрос Android о доступе к микрофону.'};
     if (reason === 'cancelled' || canAskAgain === true) return {text: 'Нет доступа к микрофону. Нажмите на микрофон ещё раз и разрешите доступ.'};
     return {
-      text: 'Нет доступа к микрофону. ' + (canAskAgain === false ? 'Android больше не спросит: включите «Микрофон» в настройках приложения.' : 'Попробуйте ещё раз или включите «Микрофон» в настройках приложения.'),
+      text: 'Нет доступа к микрофону. ' + (canAskAgain === false ? 'Android больше не спросит: включите "Микрофон" в настройках приложения.' : 'Попробуйте ещё раз или включите "Микрофон" в настройках приложения.'),
       settings: true,
     };
   }
 
   const clock = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
   const spoken = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)} мин ${s % 60} с`; };
-  const errorText = error => String(error?.message || error || 'неизвестная ошибка');
+  const errorText = error => humanError(error);
   const baseMime = mime => String(mime || '').split(';')[0].trim().toLowerCase();
   const formatFor = mime => FORMATS.find(format => baseMime(format) === baseMime(mime));
   const stopTracks = stream => { for (const track of stream?.getTracks() || []) track.stop(); };
@@ -199,7 +199,7 @@
         chat: snapshot(chat), blob: new Blob(parts, {type: mime}), mime, clientId, state: 'held', error: '', progress: null,
         durationMs: Math.min(LIMITS.maxDurationMs, Math.round(info.durationMs)), reason: info.complete ? 'recovered' : 'cut',
       });
-      if (visibleKey() !== chat.key) toast(`Сохранилась неотправленная запись. Она ждёт в разговоре «${chat.name}».`);
+      if (visibleKey() !== chat.key) toast(`Сохранилась неотправленная запись. Она ждёт в разговоре "${chat.name}".`);
     }
 
     // ---- where things are on screen
@@ -217,7 +217,7 @@
     // ---- recording
     function supportProblem() {
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-        const advice = {windows: ' Обновите компонент Microsoft Edge WebView2 и перезапустите ME55.', android: ' Обновите «Android System WebView» и перезапустите ME55.'}[state.status?.platform] || '';
+        const advice = {windows: ' Обновите компонент Microsoft Edge WebView2 и перезапустите ME55.', android: ' Обновите "Android System WebView" и перезапустите ME55.'}[state.status?.platform] || '';
         return 'Запись голоса недоступна на этом устройстве.' + advice;
       }
       return FORMATS.some(format => MediaRecorder.isTypeSupported(format)) ? '' : 'Запись голоса недоступна: устройство не поддерживает формат Opus.';
@@ -238,7 +238,7 @@
     async function start() {
       const chat = currentChat();
       if (!chat) return;
-      if (session) { toast(`Уже идёт запись для «${session.chat.name}».`); return; }
+      if (session) { toast(`Уже идёт запись для "${session.chat.name}".`); return; }
       if (outbox.has(chat.key)) { toast('Сначала отправьте или удалите готовую запись.'); return; }
       const problem = supportProblem();
       setNote(chat.key, problem);
@@ -352,7 +352,7 @@
       if (reason === 'send') void send(item);
       else {
         announcer.textContent = HELD_TEXT[reason];
-        if (visibleKey() !== key) toast(`${HELD_TEXT[reason]} Она ждёт в разговоре «${name}».`);
+        if (visibleKey() !== key) toast(`${HELD_TEXT[reason]} Она ждёт в разговоре "${name}".`);
         refresh();
       }
       if (current.hadFocus) focusIn(key, reason === 'send' ? '.voice-mic' : '.voice-tray [data-voice-action=send-held]');
@@ -395,7 +395,7 @@
         if (closed) return;
         item.state = 'failed';
         item.error = errorText(error);
-        if (visibleKey() !== item.chat.key) toast(`Голосовое для «${item.chat.name}» не отправлено.`);
+        if (visibleKey() !== item.chat.key) toast(`Голосовое для "${item.chat.name}" не отправлено.`);
         refresh();
         return;
       }
@@ -528,11 +528,11 @@
       const panel = current.panel = element('div', 'voice-panel');
       panel.tabIndex = -1;
       panel.setAttribute('role', 'group');
-      panel.setAttribute('aria-label', `Запись голосового для «${current.chat.name}»`);
+      panel.setAttribute('aria-label', `Запись голосового для "${current.chat.name}"`);
       const body = element('div', 'voice-panel-body'), timer = element('span', 'voice-timer'), dot = element('i', 'voice-dot');
       timer.setAttribute('role', 'timer');
       dot.setAttribute('aria-hidden', 'true');
-      body.append(element('span', 'voice-target', `Для «${current.chat.name}»`), timer, element('span', 'voice-hint'));
+      body.append(element('span', 'voice-target', `Для "${current.chat.name}"`), timer, element('span', 'voice-hint'));
       panel.append(control('cancel', 'Отменить запись', ICONS.trash, 'voice-danger'), dot, body,
         control('stop', 'Остановить запись', ICONS.stop), control('finish', 'Отправить голосовое', icon('send'), 'voice-primary'));
       let from = null, shift = 0;
@@ -647,12 +647,12 @@
       if (state.booting || state.error) return;
       for (const [key, item] of outbox) if (item.state !== 'sending' && !chatByKey(key)) {
         outbox.delete(key); dropDraft(item.clientId);
-        toast(`Разговора «${item.chat.name}» больше нет. Неотправленная запись удалена.`);
+        toast(`Разговора "${item.chat.name}" больше нет. Неотправленная запись удалена.`);
       }
       if (session && !chatByKey(session.chat.key)) {
         const current = session;
         abandon(current, '');
-        toast(`Разговора «${current.chat.name}» больше нет. Запись удалена.`);
+        toast(`Разговора "${current.chat.name}" больше нет. Запись удалена.`);
       }
     }
     function refresh() {
