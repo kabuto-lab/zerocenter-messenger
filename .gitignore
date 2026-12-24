@@ -2,6 +2,13 @@
 /target/
 /PUB/HTTPS_CAMOUFLAGE_CLOSEOUT/**/*.exe
 /PUB/HTTPS_CAMOUFLAGE_CLOSEOUT/**/*.apk
+# Built installers and packages stay on disk, never in git (older ones that are
+# already tracked are not affected).
+/PUB/**/*.exe
+/PUB/**/*.apk
+/PUB/**/*.aab
+/PUB/**/*.zip
+/PUB/**/*.msi
 **/*.rs.bk
 # NOTE: Cargo.lock is committed for binary crates (reproducible builds).
 
