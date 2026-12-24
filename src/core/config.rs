@@ -11,9 +11,9 @@ pub const DEFAULT_RELAYS: &[&str] = &[
     "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
 ];
 
-/// R4, `plans/RELEASE_100/reports/R4_ADR.md`. Everything is off by default, and
-/// then behaviour and wire bytes are those of the previous release.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// R4, `plans/RELEASE_100/reports/R4_ADR.md`. With [`MetadataPrivacy::OFF`]
+/// behaviour and wire bytes are those of the previous release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetadataPrivacy {
     /// Understand the new formats and say so. Ship this before any sender.
@@ -26,7 +26,26 @@ pub struct MetadataPrivacy {
     pub jitter: bool,
 }
 
+/// The owner's decision for 1.0.0. Aliases at keepers wait for a second server;
+/// until then this release only understands them.
+impl Default for MetadataPrivacy {
+    fn default() -> Self {
+        Self {
+            accept: true,
+            padding: true,
+            jitter: true,
+            ..Self::OFF
+        }
+    }
+}
+
 impl MetadataPrivacy {
+    pub const OFF: Self = Self {
+        accept: false,
+        sealed_mailbox: false,
+        padding: false,
+        jitter: false,
+    };
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.accept || !(self.sealed_mailbox || self.padding),
@@ -38,9 +57,13 @@ impl MetadataPrivacy {
 
 impl std::str::FromStr for MetadataPrivacy {
     type Err = anyhow::Error;
-    /// Comma-separated: `accept`, `sealed-mailbox`, `padding`, `jitter`, `all`.
+    /// Exactly what is listed: `accept`, `sealed-mailbox`, `padding`, `jitter`,
+    /// separated by commas, or `all`, or `off`.
     fn from_str(list: &str) -> anyhow::Result<Self> {
-        let mut out = Self::default();
+        let mut out = Self::OFF;
+        if list.trim() == "off" {
+            return Ok(out);
+        }
         for name in list.split(',').map(str::trim) {
             match name {
                 "accept" => out.accept = true,

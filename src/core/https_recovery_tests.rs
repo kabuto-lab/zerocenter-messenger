@@ -319,8 +319,7 @@ impl Profile {
                 .unwrap(),
             EstablishmentSuite::HybridX25519MlKem768
         );
-        let protocol = crate::protocol::ProtocolMessage::from_bytes(&bytes).unwrap();
-        let payload = crate::protocol::EncryptedPayload::from_bytes(&protocol.payload).unwrap();
+        let (_, payload) = crate::protocol::voice::open_wire(&bytes).unwrap();
         assert!(
             payload.x3dh_eph.is_none(),
             "warm recovery fixture unexpectedly restarted X3DH"
@@ -816,12 +815,14 @@ async fn cold_sender_and_receiver_restart_preserves_wire_sessions_expiry_and_rec
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_512kib_relay_circuit_exhaustion_recovers_and_commits_all_application_messages() {
-    // Eight application messages already cross the real circuit byte cap
-    // repeatedly. Forty also exhaust the independent upstream circuit-start
-    // bucket (burst 30, refill ONE token/120s), whose deliberate delay exceeds
-    // this test's unchanged 45s ACK bound. That separate denial is preserved in
-    // HC07/finish-20261029/quota-debug-1.log; neither quota is relaxed here.
-    const PAYLOADS: usize = 8;
+    // Enough application messages to cross the real circuit byte cap. A padded
+    // message is a quarter of the JSON one of earlier releases, for which eight
+    // were enough. Too many circuits would exhaust the independent upstream
+    // circuit-start bucket (burst 30, refill ONE token/120s), whose deliberate
+    // delay exceeds this test's unchanged 45s ACK bound. That separate denial is
+    // preserved in HC07/finish-20261029/quota-debug-1.log; neither quota is
+    // relaxed here.
+    const PAYLOADS: usize = 40;
     let tls = LabTls::new();
     let mut relay = Relay::new(&tls, true).await;
     let raw = Proxy::new(None, false).await;
@@ -1152,18 +1153,13 @@ async fn lost_applied_after_receiver_commit_survives_both_cold_restarts_without_
     );
     let receiver_history = rows[0].id;
     assert_eq!(rows[0].expires_at, original.created + original.ttl);
-    let payload = crate::protocol::EncryptedPayload::from_bytes(
-        &crate::protocol::ProtocolMessage::from_bytes(&original.bytes)
-            .unwrap()
-            .payload,
-    )
-    .unwrap();
+    let (_, payload) = crate::protocol::voice::open_wire(&original.bytes).unwrap();
     assert!(MessageStore::open(bob_profile.dir.path(), DEK)
         .unwrap()
         .has_dm_receipt(
             &alice.peer().to_bytes(),
             &bob.peer().to_bytes(),
-            &payload.to_bytes().unwrap()
+            &crate::protocol::voice::receipt_payload(&payload).unwrap()
         )
         .unwrap());
     eprintln!("F06 lost Applied: durable history+exact receipt observed, ResponseSent={}, blocked encrypted bytes={}, sender state={:?}",

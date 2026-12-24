@@ -1,4 +1,4 @@
-use super::super::pending_delivery_tests::established_pair;
+use super::super::pending_delivery_tests::established_pair_with;
 use super::*;
 use crate::core::MetadataPrivacy;
 use crate::network::{DirectMessageResponse as Answer, RejectionReason};
@@ -17,6 +17,10 @@ const ACCEPT: MetadataPrivacy = MetadataPrivacy {
     jitter: false,
 };
 
+/// Two nodes with everything off, as the last release was.
+async fn previous_release() -> (tempfile::TempDir, P2PNode, tempfile::TempDir, P2PNode) {
+    established_pair_with(MetadataPrivacy::OFF).await
+}
 fn store(node: &P2PNode) -> &MessageStore {
     node.message_store.as_ref().unwrap()
 }
@@ -40,8 +44,7 @@ fn texts(node: &P2PNode, peer: PeerId) -> Vec<String> {
 
 #[tokio::test]
 async fn switched_off_the_wire_and_the_announced_protocols_are_those_of_the_last_release() {
-    let (_ad, mut a, _bd, b) = established_pair().await;
-    assert_eq!(a.config.metadata, MetadataPrivacy::default());
+    let (_ad, mut a, _bd, b) = previous_release().await;
     // Even if the database remembers that the peer supports everything.
     store(&a)
         .metadata_note_support(&b.peer_id().to_bytes(), true, 1)
@@ -85,7 +88,7 @@ async fn switched_off_the_wire_and_the_announced_protocols_are_those_of_the_last
 
 #[tokio::test]
 async fn support_is_learned_from_a_signed_message_and_then_sizes_are_fixed() {
-    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let (_ad, mut a, _bd, mut b) = previous_release().await;
     let (ap, bp) = (a.peer_id(), b.peer_id());
     a.config.metadata = ALL;
     b.config.metadata = ALL;
@@ -119,7 +122,7 @@ async fn support_is_learned_from_a_signed_message_and_then_sizes_are_fixed() {
 
 #[tokio::test]
 async fn an_old_client_reads_what_a_new_one_sends_and_refuses_the_rest_without_harm() {
-    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let (_ad, mut a, _bd, mut b) = previous_release().await;
     let (ap, bp) = (a.peer_id(), b.peer_id());
     a.config.metadata = ALL;
     let wire = send(&mut a, bp, "to an old client");
@@ -154,7 +157,7 @@ async fn an_old_client_reads_what_a_new_one_sends_and_refuses_the_rest_without_h
 
 #[tokio::test]
 async fn only_the_peer_itself_can_withdraw_support() {
-    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let (_ad, mut a, _bd, mut b) = previous_release().await;
     let (ap, bp) = (a.peer_id(), b.peer_id());
     a.config.metadata = ALL;
     b.config.metadata = ACCEPT;
@@ -235,7 +238,7 @@ fn padded_wire(node: &mut P2PNode, to: PeerId, frame: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn an_authentic_but_malformed_frame_is_refused_and_not_stored() {
-    let (_ad, mut a, _bd, mut b) = established_pair().await;
+    let (_ad, mut a, _bd, mut b) = previous_release().await;
     let (ap, bp) = (a.peer_id(), b.peer_id());
     b.config.metadata = ACCEPT;
     let before = texts(&b, ap);
@@ -254,8 +257,12 @@ async fn an_authentic_but_malformed_frame_is_refused_and_not_stored() {
 }
 
 #[test]
-fn options_are_off_by_default_and_a_sender_must_accept() {
+fn options_are_the_decided_ones_by_default_and_a_sender_must_accept() {
     let parse = |s: &str| s.parse::<MetadataPrivacy>();
+    let decided = parse("accept,padding,jitter").unwrap();
+    assert_eq!(MetadataPrivacy::default(), decided);
+    assert!(!decided.sealed_mailbox);
+    assert_eq!(parse("off").unwrap(), MetadataPrivacy::OFF);
     assert_eq!(parse("all").unwrap(), ALL);
     assert_eq!(parse("accept").unwrap(), ACCEPT);
     assert!(parse("jitter").is_ok());
@@ -266,5 +273,5 @@ fn options_are_off_by_default_and_a_sender_must_accept() {
     let mut saved = serde_json::to_value(crate::core::Config::default()).unwrap();
     saved.as_object_mut().unwrap().remove("metadata");
     let config: crate::core::Config = serde_json::from_value(saved).unwrap();
-    assert_eq!(config.metadata, MetadataPrivacy::default());
+    assert_eq!(config.metadata, decided);
 }

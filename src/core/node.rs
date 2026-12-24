@@ -362,6 +362,8 @@ pub struct ContactDto {
     pub latest_message: Option<MessageDto>,
     pub last_incoming_id: i64,
     pub verification: super::safety::Verification,
+    /// The peer supported fixed message sizes once and then withdrew that.
+    pub format_withdrawn: bool,
 }
 
 /// DTO returned to the GUI by `QueryMessages`. `is_own` lets the
@@ -1358,7 +1360,8 @@ impl P2PNode {
                                             ContactDto { peer_id: pid.to_string(), alias, latest_message,
                                                 last_incoming_id: s.last_incoming_message_id(&me, &pid_bytes).unwrap_or(0),
                                                 // Unreadable is "not verified", never "verified".
-                                                verification: self.safety(&pid).map(|s| s.verification).unwrap_or_default() }
+                                                verification: self.safety(&pid).map(|s| s.verification).unwrap_or_default(),
+                                                format_withdrawn: matches!(s.metadata_support(&pid_bytes), Ok(Some(false))) }
                                         })
                                     })
                                     .collect(),
@@ -5279,6 +5282,9 @@ mod pending_delivery_tests {
     use crate::crypto::keyring::DekSource;
 
     pub(super) async fn node() -> (tempfile::TempDir, P2PNode) {
+        node_with(Default::default()).await
+    }
+    async fn node_with(metadata: crate::core::MetadataPrivacy) -> (tempfile::TempDir, P2PNode) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_profile("pending-test")
             .with_data_dir(dir.path().into())
@@ -5287,6 +5293,7 @@ mod pending_delivery_tests {
         config.use_default_bootstraps = false;
         config.bootstrap_nodes.clear();
         config.relay_addrs.clear();
+        config.metadata = metadata;
         let profile_lock = ProfileLock::acquire(&config.data_dir).unwrap();
         let mut node = P2PNode::new(
             config,
@@ -5337,8 +5344,13 @@ mod pending_delivery_tests {
 
     pub(super) async fn established_pair(
     ) -> (tempfile::TempDir, P2PNode, tempfile::TempDir, P2PNode) {
-        let (ad, mut a) = node().await;
-        let (bd, mut b) = node().await;
+        established_pair_with(Default::default()).await
+    }
+    pub(super) async fn established_pair_with(
+        metadata: crate::core::MetadataPrivacy,
+    ) -> (tempfile::TempDir, P2PNode, tempfile::TempDir, P2PNode) {
+        let (ad, mut a) = node_with(metadata).await;
+        let (bd, mut b) = node_with(metadata).await;
         cache_prekey(&a, &b.identity);
         cache_prekey(&b, &a.identity);
         let first = a.try_encrypt_offline(b.peer_id(), "old hello").unwrap();
@@ -5356,11 +5368,48 @@ mod pending_delivery_tests {
         (ad, a, bd, b)
     }
 
+    /// The formats of the previous release and of this one.
+    pub(super) fn both_formats() -> [crate::core::MetadataPrivacy; 2] {
+        [crate::core::MetadataPrivacy::OFF, Default::default()]
+    }
+    /// Sign a changed payload again as its real author would, in its own format.
+    pub(super) fn rewrap(
+        from: &P2PNode,
+        to: PeerId,
+        payload: &EncryptedPayload,
+        expires_at: i64,
+        deniable: bool,
+    ) -> Vec<u8> {
+        use crate::protocol::metadata;
+        let padded = payload.kind == metadata::KIND_PADDED;
+        let body = if padded {
+            metadata::encode_payload(payload).unwrap()
+        } else {
+            payload.to_bytes().unwrap()
+        };
+        let envelope = crate::protocol::EnvelopeV2 {
+            recipient: to.to_bytes(),
+            recipient_prekey: payload.recipient_prekey,
+            timestamp: payload.authored_at.unwrap(),
+            expires_at,
+            deniable,
+        };
+        let message =
+            ProtocolMessage::new_v2_expiring(envelope, body, from.identity.keypair()).unwrap();
+        if padded {
+            metadata::encode_wire(&message).unwrap()
+        } else {
+            message.to_bytes().unwrap()
+        }
+    }
+
     #[tokio::test]
     async fn session_repair_both_roles_commit_restart_lost_ack_and_tag_binding() {
-        use crate::protocol::session_repair::RepairBody as Body;
-        for lose_lower in [false, true] {
-            let (ad, mut a, bd, mut b) = established_pair().await;
+        use crate::protocol::{metadata, session_repair::RepairBody as Body, voice::open_wire};
+        for (metadata, lose_lower) in
+            both_formats().into_iter().flat_map(|m| [(m, false), (m, true)])
+        {
+            let (ad, mut a, bd, mut b) = established_pair_with(metadata).await;
             let (lower, upper, ld, ud) = if a.wins_initiator_tiebreak(&b.peer_id()) {
                 (&mut a, &mut b, &ad, &bd)
             } else {
@@ -5486,21 +5535,25 @@ mod pending_delivery_tests {
                 .try_encrypt_offline(lower.peer_id(), "repaired upper first")
                 .unwrap();
             let mut sw = lower.swarm.take().unwrap();
-            let envelope = ProtocolMessage::from_bytes(&wire).unwrap();
-            let mut stripped = EncryptedPayload::from_bytes(&envelope.payload).unwrap();
-            stripped.repair_tag = None;
-            let forged = ProtocolMessage::new_dm_expiring(
-                lower.peer_id().to_bytes(),
-                upper.peer_id().to_bytes(),
-                stripped.to_bytes().unwrap(),
-                upper.identity.keypair(),
-                None,
-                false,
-                unix_seconds_now() + 600,
-            )
-            .unwrap()
-            .to_bytes()
-            .unwrap();
+            assert_eq!(metadata::is_padded_wire(&wire), metadata.padding);
+            let (envelope, mut stripped) = open_wire(&wire).unwrap();
+            assert!(stripped.repair_tag.take().is_some());
+            // Only the tag differs: the same expiry and author as the original.
+            let expires_at = envelope.timestamp + envelope.ttl;
+            let mut forgeries =
+                vec![rewrap(upper, lower.peer_id(), &stripped, expires_at, false)];
+            if !metadata.padding {
+                let v1 = ProtocolMessage::new_dm_expiring(
+                    lower.peer_id().to_bytes(),
+                    upper.peer_id().to_bytes(),
+                    stripped.to_bytes().unwrap(),
+                    upper.identity.keypair(),
+                    None,
+                    false,
+                    unix_seconds_now() + 600,
+                );
+                forgeries.push(v1.unwrap().to_bytes().unwrap());
+            }
             let before = lower
                 .message_store
                 .as_ref()
@@ -5508,19 +5561,21 @@ mod pending_delivery_tests {
                 .load_session(&upper.peer_id().to_bytes())
                 .unwrap()
                 .unwrap();
-            assert!(!lower
-                .process_incoming_dm(&mut sw, upper.peer_id(), &forged)
-                .is_applied());
-            assert_eq!(
-                lower
-                    .message_store
-                    .as_ref()
-                    .unwrap()
-                    .load_session(&upper.peer_id().to_bytes())
-                    .unwrap()
-                    .unwrap(),
-                before
-            );
+            for forged in forgeries {
+                assert!(!lower
+                    .process_incoming_dm(&mut sw, upper.peer_id(), &forged)
+                    .is_applied());
+                assert_eq!(
+                    lower
+                        .message_store
+                        .as_ref()
+                        .unwrap()
+                        .load_session(&upper.peer_id().to_bytes())
+                        .unwrap()
+                        .unwrap(),
+                    before
+                );
+            }
             assert!(lower
                 .process_incoming_dm(&mut sw, upper.peer_id(), &wire)
                 .is_applied());

@@ -1525,10 +1525,7 @@ async fn metadata_pair(alice: &str, bob: &str) -> (Server, Server, Server) {
     let mut b = Server::new(false).await;
     for (node, options) in [(&mut a, alice), (&mut b, bob)] {
         node.keepers = vec![keeper.address().await.to_string()];
-        node.metadata = match options {
-            "" => Default::default(),
-            options => options.parse().unwrap(),
-        };
+        node.metadata = options.parse().unwrap();
         node.restart().await;
     }
     a.tx.send(NodeCommand::Connect(b.address().await))
@@ -1570,7 +1567,7 @@ async fn a_keeper_never_learns_who_wrote_and_the_sender_still_gets_the_receipt()
 
 #[tokio::test]
 async fn an_old_recipient_gets_the_old_record_through_the_keeper() {
-    let (keeper, alice, mut bob) = metadata_pair("all", "").await;
+    let (keeper, alice, mut bob) = metadata_pair("all", "off").await;
     send_offline(&alice, bob.identity.peer_id(), "for the old client").await;
     assert_eq!(
         publishers(&keeper, &bob.identity).await,
@@ -1589,7 +1586,7 @@ async fn a_recipient_downgraded_while_offline_loses_nothing_silently() {
         publishers(&keeper, &bob.identity).await,
         vec![alice.identity.peer_id().to_bytes()]
     );
-    bob.metadata = Default::default();
+    bob.metadata = ME55_messenger::core::MetadataPrivacy::OFF;
     bob.restart().await;
     await_count(
         bob.dir.path(),

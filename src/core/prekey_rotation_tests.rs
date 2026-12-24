@@ -1,4 +1,6 @@
-use super::pending_delivery_tests::{cache_prekey, established_pair, node};
+use super::pending_delivery_tests::{
+    both_formats, cache_prekey, established_pair, established_pair_with, node, rewrap,
+};
 use super::*;
 use crate::protocol::EnvelopeV2;
 
@@ -148,65 +150,57 @@ async fn rotated_both_sides_delayed_first_sealed_and_stale_cache_keep_exact_oper
 
 #[tokio::test]
 async fn deniable_v2_expiry_kind_and_valid_new_selector_tampering_never_changes_session() {
-    let (_ad, mut a, _bd, mut b) = established_pair().await;
-    a.config.deniable_dm = true;
-    let expiry = unix_seconds_now() + 600;
-    let (wire, _) = a
-        .ratchet_encrypt_and_wrap_bytes_expiring(b.peer_id(), b"bound metadata", None, 0, expiry)
-        .unwrap();
-    let original = ProtocolMessage::from_bytes(&wire).unwrap();
-    let payload = EncryptedPayload::from_bytes(&original.payload).unwrap();
-    b.identity.rotate_signed_prekey().unwrap();
-    let selector = b.identity.prekey_locator();
-    let before = b
-        .message_store
-        .as_ref()
-        .unwrap()
-        .load_session(&a.peer_id().to_bytes())
-        .unwrap()
-        .unwrap();
-    let mut sw = b.swarm.take().unwrap();
-    for case in 0..4 {
-        let mut changed = payload.clone();
-        let mut expires_at = expiry;
-        match case {
-            0 => expires_at += 1,
-            1 => changed.kind = 1,
-            2 => changed.recipient_prekey = Some(selector),
-            _ => changed.authored_at = Some(changed.authored_at.unwrap() + 1),
-        }
-        let forged = ProtocolMessage::new_v2_expiring(
-            EnvelopeV2 {
-                recipient: b.peer_id().to_bytes(),
-                recipient_prekey: changed.recipient_prekey,
-                timestamp: changed.authored_at.unwrap(),
-                expires_at,
-                deniable: true,
-            },
-            changed.to_bytes().unwrap(),
-            a.identity.keypair(),
-        )
-        .unwrap()
-        .to_bytes()
-        .unwrap();
-        assert!(
-            !b.process_incoming_dm(&mut sw, a.peer_id(), &forged)
-                .is_applied(),
-            "case {case}"
-        );
+    for metadata in both_formats() {
+        let (_ad, mut a, _bd, mut b) = established_pair_with(metadata).await;
+        a.config.deniable_dm = true;
+        let expiry = unix_seconds_now() + 600;
+        let (wire, _) = a
+            .ratchet_encrypt_and_wrap_bytes_expiring(b.peer_id(), b"bound metadata", None, 0, expiry)
+            .unwrap();
         assert_eq!(
-            b.message_store
-                .as_ref()
-                .unwrap()
-                .load_session(&a.peer_id().to_bytes())
-                .unwrap()
-                .unwrap(),
-            before
+            crate::protocol::metadata::is_padded_wire(&wire),
+            metadata.padding
         );
+        let (_, payload) = crate::protocol::voice::open_wire(&wire).unwrap();
+        b.identity.rotate_signed_prekey().unwrap();
+        let selector = b.identity.prekey_locator();
+        let before = b
+            .message_store
+            .as_ref()
+            .unwrap()
+            .load_session(&a.peer_id().to_bytes())
+            .unwrap()
+            .unwrap();
+        let mut sw = b.swarm.take().unwrap();
+        for case in 0..4 {
+            let mut changed = payload.clone();
+            let mut expires_at = expiry;
+            match case {
+                0 => expires_at += 1,
+                1 => changed.kind = 1,
+                2 => changed.recipient_prekey = Some(selector),
+                _ => changed.authored_at = Some(changed.authored_at.unwrap() + 1),
+            }
+            let forged = rewrap(&a, b.peer_id(), &changed, expires_at, true);
+            assert!(
+                !b.process_incoming_dm(&mut sw, a.peer_id(), &forged)
+                    .is_applied(),
+                "case {case}"
+            );
+            assert_eq!(
+                b.message_store
+                    .as_ref()
+                    .unwrap()
+                    .load_session(&a.peer_id().to_bytes())
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+        }
+        assert!(b
+            .process_incoming_dm(&mut sw, a.peer_id(), &wire)
+            .is_applied());
     }
-    assert!(b
-        .process_incoming_dm(&mut sw, a.peer_id(), &wire)
-        .is_applied());
 }
 
 #[tokio::test]
