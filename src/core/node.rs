@@ -691,8 +691,7 @@ impl P2PNode {
                 disable_mdns,
                 relay_only,
                 https_ingress.clone(),
-                self.config.metadata,
-                self.config.idle_connection_timeout(),
+                &self.config,
             )?
         };
 
@@ -705,8 +704,7 @@ impl P2PNode {
             disable_mdns,
             relay_only,
             https_ingress.clone(),
-            self.config.metadata,
-            self.config.idle_connection_timeout(),
+            &self.config,
         )?;
 
         if self.config.voice_lab_disabled {
@@ -841,9 +839,9 @@ impl P2PNode {
         disable_mdns: bool,
         relay_only: bool,
         https_ingress: Option<Multiaddr>,
-        privacy: crate::core::MetadataPrivacy,
-        idle_timeout: Duration,
+        config: &Config,
     ) -> Result<Swarm<Behaviour>> {
+        let (privacy, idle_timeout) = (config.metadata, config.idle_connection_timeout());
         // NOTE: .with_quic() is disabled while the "quic" libp2p feature is off.
         // Bypass `.with_tcp` to splice optional ScrambleStream before Noise
         // (audit/INVARIANTS.md §17 Phase 4b).
