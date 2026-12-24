@@ -64,6 +64,17 @@ close)
         die 'another setting overrides this one, nothing was changed'
     fi
     systemctl reload ssh
+    # sshd closes its port for a moment while it reads the new settings.
+    port=$(sshd -T | awk '$1 == "port" {print $2; exit}') up=0
+    sleep 2
+    for _ in $(seq 1 10); do
+        [[ -z $(ss -H -ltn "sport = :$port") ]] || { up=1; break; }
+        sleep 1
+    done
+    if [[ $up == 0 ]]; then
+        rm -f "$conf"; systemctl restart ssh; systemctl stop "$timer.timer"
+        die 'sshd did not come back, the settings were undone. Keep this window open and check: systemctl status ssh'
+    fi
     echo "DONE. Within 10 minutes connect as $user in a NEW window and run step 3." ;;
 confirm)
     [[ ${SUDO_USER:-} == "$user" ]] || die "run this through sudo from a login as $user"

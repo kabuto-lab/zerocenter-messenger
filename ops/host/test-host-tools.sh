@@ -79,6 +79,8 @@ as() { local key=$1 who=$2; shift 2; ssh -n -i "$key" -o IdentitiesOnly=yes -o B
 as rootkey root true || fail 'the test sshd does not work'
 install -m 0755 "$host/deploy-user.sh" /usr/local/sbin/deploy-user.sh
 tool=/usr/local/sbin/deploy-user.sh
+# A refused connection is not a refused login: sshd must answer and say no.
+root_denied() { local out; ! out=$(as rootkey root true 2>&1) && [[ $out == *'Permission denied'* ]]; }
 bash $tool --pubkey deploykey.pub | grep -q 'Nothing was changed'
 ! getent passwd deploy >/dev/null || fail 'plan mode created a user'
 ! bash $tool --pubkey rootkey.pub --apply 2>/dev/null || fail 'accepted the key of root'
@@ -88,15 +90,15 @@ bash $tool --pubkey deploykey.pub --apply >/dev/null
 [[ $(as deploykey deploy sudo id -u) == 0 ]] || fail 'the deploy login does not work'
 as rootkey root true || fail 'root was closed too early'
 as deploykey deploy sudo $tool --close-root --apply >/dev/null || fail 'close-root'
-! as rootkey root true 2>/dev/null || fail 'root still logs in'
+root_denied || fail 'root still logs in'
 as deploykey deploy true || fail 'deploy lost access'
 systemctl is-active --quiet me55-ssh-rollback.timer || fail 'no automatic undo'
-systemctl start me55-ssh-rollback.service; sleep 1
+systemctl start me55-ssh-rollback.service; sleep 3
 as rootkey root true || fail 'the automatic undo does not work'
 systemctl stop me55-ssh-rollback.timer 2>/dev/null || true
 as deploykey deploy sudo $tool --close-root --apply >/dev/null || fail 'close-root, second time'
-as deploykey deploy sudo $tool --confirm >/dev/null || fail 'confirm'
+as deploykey deploy sudo $tool --confirm >/dev/null || { systemctl status ssh --no-pager -n 20 || true; fail 'confirm'; }
 ! systemctl is-active --quiet me55-ssh-rollback.timer || fail 'the undo is still planned'
-! as rootkey root true 2>/dev/null || fail 'root logs in after confirm'
+root_denied || fail 'root logs in after confirm'
 pass 'deploy user: own key only, root closed after proof, undo works, confirm keeps it'
 echo 'HOST TOOLS: ALL PASS'

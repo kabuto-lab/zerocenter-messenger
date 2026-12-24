@@ -95,13 +95,13 @@ for attempt in $(seq 1 30); do
     pid=$(systemctl show "$service" --property=MainPID --value)
     if [[ $pid =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$service" &&
        journalctl -q --no-pager -o cat "_SYSTEMD_UNIT=$service" "_PID=$pid" --since="@$since" | grep -F "Peer ID: $peer" >/dev/null &&
-       [[ -f $profile/keeper.db ]]; then
+       [[ -f $profile/keeper.db ]] &&
+       ss -H -ltnp 'sport = :4001' | grep -F "pid=$pid," >/dev/null; then # printed before it listens
         healthy=1; break
     fi
     sleep 1
 done
 [[ $healthy == 1 ]]
-ss -H -ltnp 'sport = :4001' | grep -F "pid=$pid," >/dev/null
 sleep 2
 [[ $(systemctl show "$service" --property=MainPID --value) == "$pid" ]]
 systemctl is-active --quiet "$service"
