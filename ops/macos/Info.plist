@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: build.sh fills in the identifier, both versions and the minimum
+     system from tauri.conf.json and tauri.macos.conf.json. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ru</string>
+	<key>CFBundleDisplayName</key>
+	<string>ME55 Messenger</string>
+	<key>CFBundleExecutable</key>
+	<string>ME55AGUI</string>
+	<key>CFBundleIconFile</key>
+	<string>ME55.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>FILLED-BY-BUILD</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ME55 Messenger</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>FILLED-BY-BUILD</string>
+	<key>CFBundleVersion</key>
+	<string>FILLED-BY-BUILD</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.social-networking</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>FILLED-BY-BUILD</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_p2p._udp</string>
+	</array>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ME55 ищет собеседников в вашей локальной сети, чтобы соединяться с ними напрямую.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Микрофон нужен для записи голосовых сообщений. Запись идёт, только пока вы её включили.</string>
+</dict>
+</plist>

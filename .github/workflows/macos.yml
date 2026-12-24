@@ -1,0 +1,176 @@
+name: macOS
+
+# What a green run means: the Rust tests passed on Intel and Apple Silicon, one
+# universal .dmg was built from this commit, and the app from it started twice on
+# both kinds of Mac with its profile and Keychain item in place.
+# What it does not mean: nobody listened to a recording, answered a permission
+# dialog or looked at the window, and no server was contacted. The .dmg has no
+# Developer ID signature unless the owner started the run with "sign".
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign and notarize (needs the secrets of the macos-signing environment)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_VERSION: "1.96.0"
+
+defaults:
+  run:
+    shell: bash
+
+# Third-party actions are pinned by commit; the comment names the tag it had.
+jobs:
+  test:
+    name: Rust tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Apple Silicon, runner: macos-26 }
+          - { name: Intel, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          minimum=$(plutil -extract bundle.macOS.minimumSystemVersion raw -o - tauri.macos.conf.json)
+          echo "MACOSX_DEPLOYMENT_TARGET=$minimum" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Library and integration tests
+        run: cargo test --locked --no-fail-fast --lib --tests --features browser-tls,webbridge
+      - name: The key is really in the Keychain
+        run: |
+          cargo test --locked --lib --features browser-tls,webbridge \
+            crypto::keyring::tests::keychain_dek_survives_a_second_load -- --ignored --exact | tee keychain.log
+          grep -q 'test result: ok. 1 passed' keychain.log
+
+  webkit:
+    name: What WebKit records (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: |
+          sw_vers
+          swiftc -o "$RUNNER_TEMP/webkit-probe" ops/macos/webkit-probe.swift
+          "$RUNNER_TEMP/webkit-probe"
+
+  build:
+    name: Universal .dmg (unsigned)
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust for both architectures
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default "$RUST_VERSION"
+      # No cache: what is handed out is built from the sources alone.
+      - run: ops/macos/build.sh universal
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ME55-macos-universal-unsigned
+          path: |
+            target/macos/universal/*.dmg
+            target/macos/universal/*.dmg.sha256
+          if-no-files-found: error
+
+  smoke:
+    name: The app starts (${{ matrix.name }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Apple Silicon, runner: macos-26 }
+          - { name: Intel, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ME55-macos-universal-unsigned
+          path: dmg
+      - run: |
+          (cd dmg && shasum -a 256 -c ./*.sha256)
+          ops/macos/smoke.sh dmg/*.dmg
+
+  # Off by default. Only a manual run with "sign" gets here, and the environment
+  # should require the owner's approval. See ops/macos/README.md.
+  sign:
+    name: Sign and notarize
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign }}
+    needs: [test, smoke]
+    runs-on: macos-26
+    environment: macos-signing
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ME55-macos-universal-unsigned
+          path: dmg
+      - name: Sign
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          umask 077
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          export NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8
+          trap 'security delete-keychain "$keychain" || true; rm -f "$RUNNER_TEMP/certificate.p12" "$NOTARY_KEY_PATH"' EXIT
+          printf '%s' "$CERTIFICATE_P12" | base64 -D > "$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$NOTARY_KEY" > "$NOTARY_KEY_PATH"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          mkdir signed
+          unsigned=$(ls dmg/*.dmg)
+          name=$(basename "$unsigned")
+          ops/macos/sign-notarize.sh "$unsigned" "signed/${name/-unsigned/}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ME55-macos-universal-signed
+          path: signed/
+          if-no-files-found: error
