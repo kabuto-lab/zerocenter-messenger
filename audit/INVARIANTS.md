@@ -352,7 +352,7 @@ it could land in a remote log aggregator.
 3. **Sender pubkey extraction** from `sender_pid` via the embedded-protobuf-pubkey convention (multihash code = 0x00). Failure → drop.
 4. **Signature verify** under the **sealed domain separator** `"ME55-sealed-dm-v1"` over `(to || sender_pid || payload || timestamp || ttl || msg_type)`. Mismatch → drop.
 
-If all four pass, the sender PeerId is authenticated and the message proceeds through `process_incoming_dm` exactly as a direct-path message would (modulo §2's transport-peer cross-check being skipped).
+If all four pass, the sender PeerId is authenticated and the message proceeds through `process_incoming_dm` exactly as a direct-path message would (including §2's transport-peer cross-check, since release 1.0.0: see §45).
 
 **Why.** The sealed envelope hides the sender from the transport (relays, DHT-mailbox providers, on-path observers) while still allowing the recipient to verify the sender. The encryption guarantees confidentiality of the sender identity; the inner signature guarantees authenticity; the distinct domain separator (§1) prevents cross-path signature replay.
 
@@ -369,7 +369,7 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 - `src/protocol/message.rs::ProtocolMessage::new_sealed` — sealed envelope construction.
 - `src/protocol/message.rs::ProtocolMessage::verify_sealed` — recipient-side verification chain.
 - `src/protocol/message.rs::SEALED_DOMAIN_SEPARATOR` — domain hygiene with §1.
-- `src/core/node.rs::process_incoming_dm` — routes sealed vs direct based on `is_sealed()`, skips §2 for sealed.
+- `src/core/node.rs::process_incoming_dm` — routes sealed vs direct based on `is_sealed()`; §2 applies to both.
 - `src/core/node.rs::ratchet_encrypt_and_wrap` — picks sealed envelope when `cached_prekey(peer)` returns Some.
 
 **Test coverage.**
@@ -1089,10 +1089,12 @@ connections, relay dialling and trusted keeper routes, all behind §37 admission
 
 ---
 
-## §44. Metadata protection is off by default and cannot be switched off from outside
+## §44. Metadata protection cannot be switched off from outside
 
-1. With the default `Config::metadata` the wire, the announced protocols, the timers
-   and the answers to kind 5 and to alias records are those of the release before it.
+1. The default `Config::metadata` accepts the new formats, pads texts and jitters
+   timers. `sealed_mailbox` stays off until there is a second keeper operator. With
+   `MetadataPrivacy::OFF` the wire, the announced protocols, the timers and the
+   answers to kind 5 and to alias records are those of the release before it.
 2. A new format is sent only to a peer whose support is proven by its own
    authenticated Identify or by an envelope it signed. The proof is durable. A
    disconnect, a timeout, a refusal or a missing Identify never clears it. Only the
@@ -1107,6 +1109,55 @@ connections, relay dialling and trusted keeper routes, all behind §37 admission
 Code: `src/protocol/metadata.rs`, `src/core/metadata.rs`, `src/storage/metadata.rs`,
 `src/network/jitter_ping.rs`. Tests: `metadata_tests.rs` next to the first three,
 `jitter_ping_tests.rs`, `tests/mailbox_keeper_e2e.rs`.
+
+## §45. A direct message comes from the peer that holds the connection (R8 F01)
+
+1. On the direct protocol the author of an envelope, signed or recovered from the
+   seal, must be the transport peer. The check runs before any state is read for
+   the author, and its refusal is one constant answer (`RetryLater`), so a relayed
+   or forged envelope does not reveal with whom the recipient has a session.
+2. Somebody else's envelope can arrive only as a keeper record, which has its own
+   author proof and receipt (§42).
+
+Tests: `forged_sealed_sender_does_not_reveal_who_has_a_session` in
+`tests/security_redteam.rs`.
+
+## §46. No single address or stranger can exhaust a node (R8 F02-F07)
+
+1. Limits apply before allocation: a stream takes a reader place only after its
+   length prefix was read and accepted, and the wait for it is bounded.
+2. Connections are limited per IP (IPv6 per /64), per peer and in total. Circuits
+   and the exact loopback ingress of our own web server have no per-IP limit,
+   because all their users share one address.
+3. A keeper gives strangers at most 3/4 of its space and of one inbox, and small
+   equal shares when it is crowded. A pair is known after the recipient's own
+   signed action, never because of anything the publisher does.
+4. A request about an unknown group, or from an outsider, writes nothing.
+
+These are limits for one attacker or a few. Many addresses together with many keys
+can still use up the strangers' part, see `THREAT_MODEL.md` section P.
+
+Code: `src/network/limits.rs`, `src/network/peer_share.rs`,
+`src/network/mailbox_codec.rs`, `src/storage/keeper.rs`.
+Tests: `tests/security_redteam.rs` and the unit tests next to the code.
+
+## §47. A backup never contains state that encrypts
+
+1. A backup holds the identity, contacts, groups, history, the user's own name and
+   compared safety numbers. It never holds ratchet sessions, own sender keys,
+   one-time prekey secrets, the database key or anything else a second device could
+   use to encrypt with a repeated key.
+2. A restored profile advances the generation of its signed prekey, and unsent
+   messages become "requires resend". Nothing is sent again without the user.
+3. A restore goes into a staging directory and takes effect at the next start under
+   the profile lock. Data in the profile is never overwritten; unreadable files are
+   set aside, and only with consent.
+4. The interface gets error codes only. Neither paths nor passwords reach the log.
+5. An identity is sealed with a key of the OS key store only in builds that also
+   have backups. A missing key never causes a new identity to be made.
+
+Code: `src/storage/backup*.rs`, `src/core/identity*.rs`, `src/gui/backup_ipc.rs`.
+Tests: `src/storage/backup_tests.rs`, `tests/backup_restore_e2e.rs`.
 
 ## 2026-12-15 local hardening and API clarification
 

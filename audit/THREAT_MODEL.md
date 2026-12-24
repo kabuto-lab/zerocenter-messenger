@@ -56,7 +56,7 @@ This document enumerates the adversary capabilities the implementation is meant 
 | Cannot decrypt queued outgoing messages. | ✅ | Same — `outbox.ciphertext`. |
 | Cannot decrypt or forge from ratchet sessions. | ✅ | `ratchet_sessions.state_blob` AEAD-encrypted. |
 | Cannot use OTPKs to impersonate. | ✅ | OTPK private bytes AEAD-encrypted. |
-| Cannot read your Ed25519 / X25519 long-term keys. | ❌ no | `identity.json` is **plaintext**. The chicken-and-egg of encrypting it requires another secret; known caveat. **This is the single biggest unencrypted-at-rest exposure.** Anyone with disk read can impersonate the user. |
+| Cannot read your Ed25519 / X25519 long-term keys. | ✅ GUI on Win/mac/Android; ⚠️ GUI on Linux; ❌ servers, CLI | Since 1.0.0 builds with a window seal `identity.json` with a key of the OS key store at the first start. On Linux that key is a 0600 file outside `data_dir`, which helps only when the profile folder alone leaks. The CLI and servers keep the file in plaintext: anyone with disk read there can impersonate the user. A copy of the file made before the upgrade stays plaintext. |
 | Cannot tell who you talked to (just from the file). | ❌ no | PeerId columns are plaintext (used as indices). Contact list is in `contacts` table. |
 | Cannot tell what's queued for whom (just envelope). | ⚠️ partial | `outbox.peer_id` is plaintext; the *content* is encrypted but the recipient is visible on disk. Note: outbox.peer_id is the RECIPIENT of our outbound queue, not the sender — sealed sender doesn't help here. Phase 5 metadata-privacy work (HMAC the column) would. |
 
@@ -269,7 +269,7 @@ application-commit ACK are P12/P13 work; physical 48h delivery remains P24.
 | A. Passive observer | ✅ | ✅ | ✅ | ✅ | ❌ (Phase 4) |
 | B. Active MITM | ✅ | ✅ | ✅ | ✅ | n/a |
 | C. Compromised peer | n/a (legitimate endpoint) | n/a | n/a | n/a | n/a |
-| D. Offline disk read | ✅ msg/state/otpk/group-chains (⚠️ Linux: dek.key co-located → = E) | ⚠️ identity.json plaintext | ✅ | ✅ | n/a |
+| D. Offline disk read | ✅ msg/state/otpk/group-chains (⚠️ Linux: dek.key co-located → = E) | ⚠️ identity.json plaintext in CLI and servers | ✅ | ✅ | n/a |
 | E. Online local user | ❌ DEK readable | ❌ | n/a | n/a | n/a |
 | F. Bad dependency | depends | depends | depends | depends | depends |
 | G. State DPI | ✅ content | ✅ | ✅ | ✅ | No universal guarantee; real TLS/WSS tested against a specified local filter, statistical/probe resistance unproven |
@@ -277,6 +277,21 @@ application-commit ACK are P12/P13 work; physical 48h delivery remains P24.
 | I. Coercion | ❌ no defense | ❌ | ❌ | ❌ | ❌ |
 | J. Compromised group member | n/a (legitimate) | ✅ cross-member sig unforgeable | ⚠️ rotation-on-remove best-effort | ⚠️ event-driven, not per-msg | n/a |
 
+
+## Release 1.0.0 — additions
+
+- **Backup file.** Whoever has the file and the password has the identity and the
+  history. The file alone allows offline guessing against Argon2id, so the strength
+  is that of the password (10 characters at least, no other check). A restore while
+  the old device still runs gives two devices one identity; the program can only
+  ask about it.
+- **Exhaustion by many.** Per-address and per-peer limits stop one attacker. A
+  botnet with many keys can still fill the strangers' part of a keeper: first
+  contact through that keeper then fails with a quota error, while known pairs
+  keep at least a quarter. The keeper stores who acknowledged whom for 30 days,
+  which it could see before as well.
+- **Always connected (Android).** When the user turns it on, servers see the phone
+  around the clock and every change of its network.
 
 ## Integration clarification — 2026-12-15
 

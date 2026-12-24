@@ -52,6 +52,7 @@ jobs:
         run: |
           node --check dist/app.js
           node --check dist/voice.js
+          node --check dist/settings.js
           node release/version.cjs
           for test in tests/*.cjs; do
             if [ "$test" = tests/ui_security.cjs ]; then echo "SKIPPED $test: needs a browser"; continue; fi
