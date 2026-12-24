@@ -106,8 +106,9 @@ fuzz_target!(|data: &[u8]| {
                 }
                 return;
             }
-            // The bridge allows 64 requests a second per connection.
-            if *sent >= 60 {
+            // The bridge allows 64 requests a second per connection, and one
+            // input sends up to 8.
+            if *sent > 64 - 8 {
                 *client = None;
             }
             let mut tries = 0;

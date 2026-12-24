@@ -61,15 +61,16 @@ product. One target per external parser: `envelope`, `group_control`, `mailbox`,
 `webbridge`.
 
 ```
-cd fuzz
+# from the repository root; on Windows MSVC add --no-include-main-msvc to `fuzz build`
 cargo +nightly fuzz build
-cargo run --bin seed_corpus -- corpus          # writes one valid seed per target
+cargo +nightly run --manifest-path fuzz/Cargo.toml --bin seed_corpus -- fuzz/corpus
 cargo +nightly fuzz run envelope -- -rss_limit_mb=2048 -max_total_time=3600
 ```
 
 A target decodes untrusted bytes, re-encodes and checks the round trip, and
 asserts the security property of that parser, for example that a forged ratchet
-message leaves the receiver state unchanged. The first byte of each input selects
+message leaves the receiver state unchanged. In R8 the built binaries
+were started directly on Windows; `cargo fuzz run` itself was not tried there. The first byte of each input selects
 a sub-mode inside the target.
 
 ## Dependencies

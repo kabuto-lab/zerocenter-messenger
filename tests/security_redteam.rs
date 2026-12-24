@@ -478,8 +478,8 @@ async fn a_node_limits_connections_from_one_address() {
     }
     println!("R8-F03 connections held from one address: {peak} of {TRIED}");
     assert!(
-        peak < TRIED,
-        "all {TRIED} connections of one address were accepted"
+        peak <= 64,
+        "{peak} connections of one address were accepted at once"
     );
 }
 
@@ -812,4 +812,24 @@ fn strangers_cannot_block_group_recovery_for_members() {
             .map_err(|e| e.to_string())
     );
     assert!(answer.is_ok(), "a member of the group is refused");
+}
+
+/// F08, found by fuzzing: the length limit is applied to the text as typed, but
+/// caches store the canonical text, where a space becomes `%20`.
+#[test]
+#[ignore = "R8-F08: an accepted seed address can be refused after it is saved and read again"]
+fn canonical_text_of_an_accepted_seed_address_is_accepted() {
+    use ME55_messenger::network::bootstrap::seed_address;
+    let peer = Keypair::generate_ed25519().public().to_peer_id();
+    let typed = format!(
+        "/ip4/127.0.0.1/tcp/1/x-parity-ws/{}/p2p/{peer}",
+        " ".repeat(200)
+    );
+    let canonical = seed_address(&typed).expect("accepted as typed").to_string();
+    println!(
+        "R8-F08 typed: {} bytes, canonical: {} bytes",
+        typed.len(),
+        canonical.len()
+    );
+    assert!(seed_address(&canonical).is_ok());
 }

@@ -5,6 +5,7 @@ use ME55_messenger::core::transport_settings::TransportSettings;
 use ME55_messenger::Config;
 
 fuzz_target!(|data: &[u8]| {
+    me55_fuzz::remember(data);
     let Ok(settings) = serde_json::from_slice::<TransportSettings>(data) else {
         return;
     };

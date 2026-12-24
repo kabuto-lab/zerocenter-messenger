@@ -7,6 +7,7 @@ use ME55_messenger::protocol::session_repair::{
 };
 
 fuzz_target!(|data: &[u8]| {
+    me55_fuzz::remember(data);
     // RepairCodec is private; it is exactly this size check plus from_slice.
     if data.len() > MAX_FRAME {
         return;
