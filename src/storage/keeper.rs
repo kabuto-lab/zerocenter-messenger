@@ -20,12 +20,64 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            total: 128 * 1024 * 1024,
+            // Below the size of the file, so that a full keeper answers with a
+            // refusal and still has room for confirmations.
+            total: 104 * MIB,
             records: 16384,
-            recipient: 16 * 1024 * 1024,
-            publisher: 4 * 1024 * 1024,
-            pair: 2 * 1024 * 1024,
+            recipient: 32 * MIB,
+            publisher: 4 * MIB,
+            pair: 2 * MIB,
         }
+    }
+}
+const MIB: i64 = 1024 * 1024;
+/// Everything in keeper.db together. Not larger than before: an older program
+/// must be able to open the file again.
+const MAX_FILE: i64 = 128 * MIB;
+/// People whose messages somebody has taken, or who were written to first.
+const KNOWN_PER_PERSON: i64 = 256;
+const KNOWN_TOTAL: i64 = 65536;
+const KNOWN_FOR: i64 = 30 * 24 * 3600;
+
+/// What the store already holds, before a new record.
+struct Usage {
+    count: i64,
+    total: i64,
+    inbox: i64,
+    author: i64,
+    author_count: i64,
+    pair: i64,
+}
+impl Usage {
+    /// New identities cost nothing, so strangers share a part of the space, and
+    /// the fuller it is, the less one of them gets: filling it takes hundreds of
+    /// identities, and even then people who know each other have their own part.
+    fn fits(&self, cost: i64, known: bool, limits: &Limits) -> bool {
+        let base = self.count < limits.records
+            && self.total + cost <= limits.total
+            && self.inbox + cost <= limits.recipient
+            && self.author + cost <= limits.publisher
+            && self.pair + cost <= limits.pair;
+        let share = if known {
+            // An acquaintance can be made up as well, only a little slower.
+            self.total < limits.total / 2 || self.author + cost <= MIB
+        } else {
+            let crowded = self.total >= limits.total / 4
+                || self.count >= limits.records / 4
+                || self.inbox >= limits.recipient / 3;
+            // Crowded: still one message of any size, or a few short ones.
+            let (bytes, records) = if crowded {
+                (320 * 1024, 16)
+            } else {
+                (limits.publisher, 256)
+            };
+            self.author + cost <= bytes
+                && self.author_count < records
+                && self.total + cost <= limits.total / 4 * 3
+                && self.count < (limits.records / 4 * 3).max(1)
+                && self.inbox + cost <= limits.recipient / 4 * 3
+        };
+        base && share
     }
 }
 
@@ -61,7 +113,15 @@ struct Allowance {
     units: u64,
     updated: i64,
 }
+type IndexRow = (i64, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>);
 type KeeperRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, bool, Vec<u8>);
+
+fn is_full(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::DiskFull
+    )
+}
 
 pub struct KeeperStore {
     // Reuses exactly the existing DEK AEAD helpers, never MessageStore schema/API.
@@ -97,7 +157,7 @@ impl KeeperStore {
             PRAGMA journal_size_limit=8388608;",
         )?;
         let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-        let max_pages = 128 * 1024 * 1024 / page_size;
+        let max_pages = MAX_FILE / page_size;
         conn.pragma_update(None, "max_page_count", max_pages)?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         ensure!(
@@ -118,8 +178,34 @@ impl KeeperStore {
                 acknowledged INTEGER NOT NULL CHECK(acknowledged IN (0,1)),body BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS keeper_inbox ON keeper_records(recipient_tag,sequence);
             CREATE INDEX IF NOT EXISTS keeper_publisher ON keeper_records(publisher_tag);
-            CREATE INDEX IF NOT EXISTS keeper_expiry ON keeper_records(expires_at);",
+            CREATE INDEX IF NOT EXISTS keeper_expiry ON keeper_records(expires_at);
+            CREATE INDEX IF NOT EXISTS keeper_usage ON keeper_records(recipient_tag,publisher_tag,bytes);
+            CREATE TABLE IF NOT EXISTS keeper_index (
+                sequence INTEGER PRIMARY KEY, entry BLOB NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS keeper_index_deleted AFTER DELETE ON keeper_records
+                BEGIN DELETE FROM keeper_index WHERE sequence=OLD.sequence; END;",
         )?;
+        // Additions an older program does not look at, so the version stays.
+        let filled: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='keeper_known')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !filled {
+            // Confirmed records are the acquaintances of an existing keeper.
+            tx.execute_batch(
+                "CREATE TABLE keeper_known (
+                    recipient_tag BLOB NOT NULL, publisher_tag BLOB NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    PRIMARY KEY(recipient_tag,publisher_tag)) WITHOUT ROWID;
+                CREATE INDEX keeper_known_expiry ON keeper_known(expires_at);",
+            )?;
+            tx.execute(
+                "INSERT INTO keeper_known SELECT recipient_tag,publisher_tag,max(expires_at)+?1
+                FROM keeper_records WHERE acknowledged=1 GROUP BY 1,2 LIMIT ?2",
+                [KNOWN_FOR - 7 * 24 * 3600, KNOWN_TOTAL],
+            )?;
+        }
         let own = keeper.to_bytes();
         let fingerprint = dek_fingerprint_tag(&dek);
         let metadata: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
@@ -207,8 +293,47 @@ impl KeeperStore {
         true
     }
 
+    fn is_known(&self, recipient: &[u8], publisher: &[u8], now: i64) -> Result<bool> {
+        Ok(self.inner.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM keeper_known
+            WHERE recipient_tag=?1 AND publisher_tag=?2 AND expires_at>?3)",
+            params![recipient, publisher, now],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// `recipient` itself has shown that it knows `publisher`. One person can
+    /// push out only acquaintances of its own.
+    fn remember(&self, recipient: &[u8], publisher: &[u8], now: i64) -> Result<()> {
+        let conn = &self.inner.conn;
+        let until = now.saturating_add(KNOWN_FOR);
+        let renewed = conn.execute(
+            "UPDATE keeper_known SET expires_at=max(expires_at,?3)
+            WHERE recipient_tag=?1 AND publisher_tag=?2",
+            params![recipient, publisher, until],
+        )?;
+        if renewed > 0 {
+            return Ok(());
+        }
+        conn.execute(
+            "DELETE FROM keeper_known WHERE recipient_tag=?1 AND publisher_tag IN
+            (SELECT publisher_tag FROM keeper_known WHERE recipient_tag=?1
+            ORDER BY expires_at DESC LIMIT -1 OFFSET ?2)",
+            params![recipient, KNOWN_PER_PERSON - 1],
+        )?;
+        conn.execute(
+            "INSERT INTO keeper_known SELECT ?1,?2,?3
+            WHERE (SELECT count(*) FROM keeper_known)<?4",
+            params![recipient, publisher, until, KNOWN_TOTAL],
+        )?;
+        Ok(())
+    }
+
     pub fn cleanup(&self, now: i64) -> Result<usize> {
         let mut total = 0;
+        self.inner
+            .conn
+            .execute("DELETE FROM keeper_known WHERE expires_at<=?1", [now])?;
         loop {
             self.bound_wal()?;
             let deleted = self.inner.conn.execute(
@@ -260,7 +385,13 @@ impl KeeperStore {
         } else {
             self.cleanup(now)?;
             match &request.body {
-                RequestBody::Put { record } => self.put(record, key, now)?,
+                RequestBody::Put { record } => match self.put(record, key, now) {
+                    // The file is full before the quota is: the same refusal.
+                    Err(error) if is_full(&error) => ResponseBody::Rejected {
+                        code: RejectCode::QuotaExceeded,
+                    },
+                    result => result?,
+                },
                 RequestBody::List {
                     recipient,
                     after,
@@ -359,16 +490,22 @@ impl KeeperStore {
         }
         let recipient = self.recipient_tag(&record.recipient);
         let publisher = self.publisher_tag(&record.sender);
-        let (count,total,inbox,author,pair):(i64,i64,i64,i64,i64)=tx.query_row(
+        let usage = tx.query_row(
             "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(CASE WHEN recipient_tag=?1 THEN bytes ELSE 0 END),0),
-            coalesce(sum(CASE WHEN publisher_tag=?2 THEN bytes ELSE 0 END),0),
+            coalesce(sum(CASE WHEN publisher_tag=?2 THEN bytes ELSE 0 END),0),coalesce(sum(publisher_tag=?2),0),
             coalesce(sum(CASE WHEN recipient_tag=?1 AND publisher_tag=?2 THEN bytes ELSE 0 END),0) FROM keeper_records",
-            params![recipient,publisher],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        if count >= self.limits.records {
-            return Ok(ResponseBody::Rejected {
-                code: RejectCode::QuotaExceeded,
-            });
-        }
+            params![recipient, publisher],
+            |r| {
+                Ok(Usage {
+                    count: r.get(0)?,
+                    total: r.get(1)?,
+                    inbox: r.get(2)?,
+                    author: r.get(3)?,
+                    author_count: r.get(4)?,
+                    pair: r.get(5)?,
+                })
+            },
+        )?;
         tx.execute("INSERT INTO keeper_records(record_tag,recipient_tag,publisher_tag,expires_at,bytes,acknowledged,body)
             VALUES(?1,?2,?3,?4,0,0,X'')",params![self.record_tag(&locator),recipient,publisher,record.expires_at])?;
         let sequence = tx.last_insert_rowid();
@@ -382,17 +519,15 @@ impl KeeperStore {
             expires_at: record.expires_at,
             wire_len: record.wire.len() as u32,
         };
+        let listed = self.inner.encrypt_at_rest(&encode(&entry)?);
         let blob = self.seal(&Saved::Record {
             record: record.clone(),
             receipt: receipt.clone(),
             entry,
         })?;
         let cost = Self::cost(&blob);
-        if total + cost > self.limits.total
-            || inbox + cost > self.limits.recipient
-            || author + cost > self.limits.publisher
-            || pair + cost > self.limits.pair
-        {
+        let known = self.is_known(&recipient, &publisher, now)?;
+        if !usage.fits(cost, known, &self.limits) {
             return Ok(ResponseBody::Rejected {
                 code: RejectCode::QuotaExceeded,
             });
@@ -401,8 +536,50 @@ impl KeeperStore {
             "UPDATE keeper_records SET bytes=?2,body=?3 WHERE sequence=?1",
             params![sequence, cost, blob],
         )?;
+        tx.execute(
+            "INSERT INTO keeper_index(sequence,entry) VALUES(?1,?2)",
+            params![sequence, listed],
+        )?;
+        // Whoever writes to a person expects an answer from them.
+        self.remember(
+            &self.recipient_tag(&record.sender),
+            &self.publisher_tag(&record.recipient),
+            now,
+        )?;
         tx.commit()?;
         Ok(ResponseBody::Stored { receipt })
+    }
+
+    /// The same checks of a row as for a whole record. The signatures inside the
+    /// record are checked when it is read, and by the recipient.
+    fn index_entry(&self, row: IndexRow, recipient: &[u8], now: i64) -> Result<IndexEntry> {
+        let (sequence, tag, publisher, expiry, blob) = row;
+        let Some(blob) = blob else {
+            // Written by an older program. The whole record is read once.
+            let row = self.inner.conn.query_row(
+                "SELECT sequence,record_tag,recipient_tag,publisher_tag,expires_at,bytes,acknowledged,body
+                FROM keeper_records WHERE sequence=?1",
+                [sequence],
+                Self::read_row,
+            )?;
+            let entry = self.decode_row(row, now)?.entry().clone();
+            self.inner.conn.execute(
+                "INSERT OR REPLACE INTO keeper_index(sequence,entry) VALUES(?1,?2)",
+                params![sequence, self.inner.encrypt_at_rest(&encode(&entry)?)],
+            )?;
+            return Ok(entry);
+        };
+        let entry: IndexEntry = decode(&self.inner.decrypt_at_rest(&blob)?)?;
+        let locator = entry.locator(recipient);
+        ensure!(
+            entry.sequence == sequence as u64
+                && entry.record_key == locator.key()
+                && entry.expires_at == expiry
+                && tag == self.record_tag(&locator)
+                && publisher == self.publisher_tag(&entry.sender),
+            "keeper index binding mismatch"
+        );
+        Ok(entry)
     }
 
     fn list(
@@ -424,9 +601,13 @@ impl KeeperStore {
             });
         }
         let upper = upper.unwrap_or(head as u64);
-        let mut select=self.inner.conn.prepare("SELECT sequence,record_tag,recipient_tag,publisher_tag,expires_at,bytes,acknowledged,body
-            FROM keeper_records WHERE recipient_tag=?1 AND sequence>?2 AND sequence<=?3 AND expires_at>?4 AND acknowledged=0
-            ORDER BY sequence LIMIT ?5")?;
+        // Only the short rows: one request must not read a page of whole messages.
+        let mut select = self.inner.conn.prepare(
+            "SELECT r.sequence,r.record_tag,r.publisher_tag,r.expires_at,i.entry
+            FROM keeper_records r LEFT JOIN keeper_index i ON i.sequence=r.sequence
+            WHERE r.recipient_tag=?1 AND r.sequence>?2 AND r.sequence<=?3 AND r.expires_at>?4
+            AND r.acknowledged=0 ORDER BY r.sequence LIMIT ?5",
+        )?;
         let rows = select.query_map(
             params![
                 self.recipient_tag(recipient),
@@ -435,11 +616,12 @@ impl KeeperStore {
                 now,
                 limit
             ],
-            Self::read_row,
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        let mut entries = Vec::new();
+        let rows = rows.collect::<rusqlite::Result<Vec<IndexRow>>>()?;
+        let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
-            entries.push(self.decode_row(row?, now)?.entry().clone());
+            entries.push(self.index_entry(row, recipient, now)?);
         }
         Ok(ResponseBody::Page {
             page: ListPage {
@@ -480,6 +662,11 @@ impl KeeperStore {
         tx.execute(
             "UPDATE keeper_records SET acknowledged=1,bytes=?2,body=?3 WHERE record_tag=?1",
             params![self.record_tag(&locator), cost, blob],
+        )?;
+        self.remember(
+            &self.recipient_tag(&ack.recipient),
+            &self.publisher_tag(&ack.sender),
+            now,
         )?;
         tx.commit()?;
         Ok(ResponseBody::AckStored {

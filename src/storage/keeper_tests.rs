@@ -653,3 +653,127 @@ fn a_blocked_wal_checkpoint_stops_new_writes_and_recovers_after_reader_releases(
     ));
     assert!(std::fs::metadata(&store.wal_path).unwrap().len() < 8 * 1024 * 1024);
 }
+
+fn put(store: &mut KeeperStore, k: &Keypair, a: &Keypair, b: &Keypair, i: u8, at: i64) -> bool {
+    let record = record(a, b, i);
+    store.rates.clear();
+    let body = call(store, k, a, RequestBody::Put { record }, at).unwrap();
+    matches!(body, ResponseBody::Stored { .. })
+}
+
+#[test]
+fn people_who_know_each_other_keep_their_part_when_strangers_fill_theirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keypair::generate_ed25519();
+    let [me, friend, asked] = std::array::from_fn(|_| Keypair::generate_ed25519());
+    let mut store = open(&dir, &k);
+    store.limits.records = 80;
+    // One was confirmed by me, the other I wrote to first.
+    assert!(put(&mut store, &k, &friend, &me, 1, 1000));
+    let ack = RecipientAck::applied(&record(&friend, &me, 1), &me).unwrap();
+    call(&mut store, &k, &me, RequestBody::Ack { ack }, 1001).unwrap();
+    assert!(put(&mut store, &k, &me, &asked, 1, 1002));
+    // 60 of 80 places are the most that strangers get, over any identities.
+    let taken = (0..80)
+        .filter(|_| put(&mut store, &k, &Keypair::generate_ed25519(), &me, 1, 1003))
+        .count();
+    assert_eq!(taken, 58);
+    assert!(!put(
+        &mut store,
+        &k,
+        &Keypair::generate_ed25519(),
+        &me,
+        1,
+        1004
+    ));
+    // Writing to somebody does not make the writer known to them.
+    assert!(!put(&mut store, &k, &me, &asked, 2, 1005));
+    assert!(put(&mut store, &k, &friend, &me, 2, 1006));
+    assert!(put(&mut store, &k, &asked, &me, 2, 1007));
+}
+
+#[test]
+fn a_crowded_keeper_gives_one_stranger_only_a_small_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keypair::generate_ed25519();
+    let [me, stranger, next] = std::array::from_fn(|_| Keypair::generate_ed25519());
+    let mut store = open(&dir, &k);
+    store.limits.records = 40;
+    let taken = (0..40).filter(|i| put(&mut store, &k, &stranger, &me, *i, 1000 + *i as i64));
+    assert_eq!(taken.count(), 16);
+    assert!(put(&mut store, &k, &next, &me, 1, 1100));
+}
+
+#[test]
+fn acquaintances_are_bounded_per_person_and_expire() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keypair::generate_ed25519();
+    let store = open(&dir, &k);
+    let tag = |i: i64| store.publisher_tag(&i.to_be_bytes());
+    let (me, other) = (store.recipient_tag(b"me"), store.recipient_tag(b"other"));
+    store.remember(&other, &tag(0), 1000).unwrap();
+    for i in 0..KNOWN_PER_PERSON + 5 {
+        store.remember(&me, &tag(i), 1000 + i).unwrap();
+    }
+    assert!(!store.is_known(&me, &tag(4), 2000).unwrap());
+    assert!(store.is_known(&me, &tag(5), 2000).unwrap());
+    assert!(store.is_known(&other, &tag(0), 2000).unwrap());
+    store.cleanup(1000 + KNOWN_FOR).unwrap();
+    assert!(!store.is_known(&other, &tag(0), 2000).unwrap());
+    assert!(store.is_known(&me, &tag(5), 2000).unwrap());
+}
+
+#[test]
+fn a_file_of_the_previous_program_lists_the_same_and_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keypair::generate_ed25519();
+    let [a, b] = std::array::from_fn(|_| Keypair::generate_ed25519());
+    let mut store = open(&dir, &k);
+    for i in 0..3 {
+        assert!(put(&mut store, &k, &a, &b, i, 1000 + i as i64));
+    }
+    let ack = RecipientAck::applied(&record(&a, &b, 0), &b).unwrap();
+    call(&mut store, &k, &b, RequestBody::Ack { ack }, 1010).unwrap();
+    let before = page(&mut store, &k, &b, 0, None, 7, 1020).entries;
+    // The previous program knows nothing about the new tables.
+    let old = "DROP TRIGGER keeper_index_deleted;DROP TABLE keeper_index;
+        DROP TABLE keeper_known;DROP INDEX keeper_usage;";
+    store.inner.conn.execute_batch(old).unwrap();
+    drop(store);
+    let mut store = open(&dir, &k);
+    let known = store
+        .is_known(
+            &store.recipient_tag(&b.public().to_peer_id().to_bytes()),
+            &store.publisher_tag(&a.public().to_peer_id().to_bytes()),
+            2000,
+        )
+        .unwrap();
+    assert!(known);
+    for at in [1030, 1031] {
+        let entries = page(&mut store, &k, &b, 0, None, 7, at).entries;
+        assert_eq!(entries, before);
+    }
+    // Moving a row of the index to another record is noticed.
+    let sql = "UPDATE keeper_index SET entry=(SELECT entry FROM keeper_index WHERE sequence=2) WHERE sequence=3";
+    store.inner.conn.execute(sql, []).unwrap();
+    let list = RequestBody::List {
+        recipient: b.public().to_peer_id().to_bytes(),
+        after: 0,
+        upper: None,
+        limit: 7,
+    };
+    assert!(call(&mut store, &k, &b, list, 1040).is_err());
+    let version: i64 = store
+        .inner
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    store.cleanup(3000).unwrap();
+    let left: i64 = store
+        .inner
+        .conn
+        .query_row("SELECT count(*) FROM keeper_index", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
