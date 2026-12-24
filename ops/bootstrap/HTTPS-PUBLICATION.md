@@ -1,8 +1,8 @@
 # Signed HTTPS endpoints — publication preparation
 
-The live `manifest.json` remains unchanged until both F08 ingress smoke tests pass.
-The unsigned `manifest-https.example.json` uses reserved example hostnames. It is
-schema documentation, not a usable discovery file or a signed release artifact.
+Commands for the owner: [../RELEASE_INFRA.md](../RELEASE_INFRA.md), part 4.
+`manifest.json` here is the exact pair published on 2026-10-27: expired, still names the
+revoked server, kept only as test data. Never publish it again.
 
 Retain JSON version 1, existing raw `bootstraps` and compatible mailbox `roles`.
 Add `https_endpoints` only for public origins whose TLS certificate, exact WS path,
@@ -16,8 +16,8 @@ routes for one keeper still represent one receipt identity.
 
 Build new manifests with `me55-tools build-manifest` from a node list
 (`ops/https/nodes.example.json`); it applies the client's rules and refuses the
-compromised 45.9.40.37. `manifest-https-46-candidate.UNSIGNED.json` and the example
-above are historical: they still list that server, so never sign or publish them.
+compromised former primary. `manifest-https-20261224.UNSIGNED.json` is its output for
+46 alone; `ops/https/nodes-two-ingress.example.json` is the input for two servers.
 The path may differ per origin; new ones use a neutral path (see ops/https/RUNBOOK.md).
 
 Generate the multiaddr with the typed encoder, never by appending a raw path:

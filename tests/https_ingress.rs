@@ -806,7 +806,11 @@ struct Raw {
     stream: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
 }
 impl TlsMaterial {
-    async fn raw(&self, port: u16, request: &str) -> Raw {
+    async fn connect(
+        &self,
+        port: u16,
+        alpn: &[u8],
+    ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
         use tokio_rustls::rustls;
         let mut roots = rustls::RootCertStore::empty();
         roots.add(&rustls::Certificate(self.ca.clone())).unwrap();
@@ -814,14 +818,89 @@ impl TlsMaterial {
             .with_safe_defaults()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = vec![alpn.to_vec()];
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let mut stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
             .connect("localhost".try_into().unwrap(), tcp)
             .await
-            .unwrap();
+            .unwrap()
+    }
+    /// One HTTP/2 request on its own connection. Returns the status and
+    /// everything an observer sees except the clock and the address asked for.
+    async fn h2(&self, port: u16, method: &str, address: &str, handshake: bool) -> (u16, String) {
+        let stream = self.connect(port, b"h2").await;
+        assert_eq!(
+            stream.get_ref().1.alpn_protocol(),
+            Some(&b"h2"[..]),
+            "the site does not speak HTTP/2, nothing would be compared"
+        );
+        let exchange = async {
+            let (sender, connection) = h2::client::handshake(stream).await.unwrap();
+            let driver = tokio::spawn(connection);
+            let mut sender = sender.ready().await.unwrap();
+            let mut request = http::Request::builder()
+                .method(method)
+                .uri(format!("https://localhost:{port}{address}"));
+            if handshake {
+                // Upgrade and Connection do not exist in HTTP/2.
+                request = request
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .header("sec-websocket-version", "13");
+            }
+            let has_body = method == "POST";
+            let (response, mut upload) = sender
+                .send_request(request.body(()).unwrap(), !has_body)
+                .unwrap();
+            if has_body {
+                upload.send_data("abc".into(), true).unwrap();
+            }
+            let response = response.await.unwrap();
+            // RFC 8441 would open a second door to the carrier.
+            assert!(!sender.is_extended_connect_protocol_enabled());
+            let status = response.status();
+            let mut seen = format!("{:?} {status}\n", response.version());
+            for (name, value) in response.headers() {
+                if name != "date" {
+                    seen += &format!("{name}: {}\n", value.to_str().unwrap());
+                }
+            }
+            let length = response
+                .headers()
+                .get("content-length")
+                .map(|value| value.to_str().unwrap().parse::<usize>().unwrap());
+            let mut body = response.into_body();
+            let (mut bytes, mut end) = (Vec::new(), "");
+            while let Some(chunk) = body.data().await {
+                match chunk {
+                    Ok(chunk) => {
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    // RFC 9113 8.1: a server that answered in full without reading the
+                    // upload ends the stream this way. An observer sees it, so compare it.
+                    Err(error) if error.is_reset() && error.reason() == Some(h2::Reason::NO_ERROR) => {
+                        end = "\nstream reset: NO_ERROR";
+                        break;
+                    }
+                    Err(error) => panic!("{method} {address}: {error}"),
+                }
+            }
+            if let (Some(length), false) = (length, method == "HEAD") {
+                assert_eq!(bytes.len(), length, "{method} {address}: cut body");
+            }
+            seen += &String::from_utf8_lossy(&bytes);
+            seen += end;
+            driver.abort();
+            (status.as_u16(), seen.replace(address, "<path>"))
+        };
+        timeout(Duration::from_secs(15), exchange)
+            .await
+            .expect("no bounded HTTP/2 response")
+    }
+    async fn raw(&self, port: u16, request: &str) -> Raw {
+        let mut stream = self.connect(port, b"http/1.1").await;
         stream.write_all(request.as_bytes()).await.unwrap();
         stream.flush().await.unwrap();
         let no_body = request.starts_with("HEAD ");
@@ -980,41 +1059,19 @@ async fn nginx_carrier_path_answers_probes_exactly_like_a_missing_page() {
                 }
             }
             // HTTP/2 cannot carry this handshake, so every request is ordinary.
-            let h2 = reqwest::Client::builder()
-                .no_proxy()
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(reqwest::Certificate::from_der(&tls.ca).unwrap())
-                .resolve("localhost", ([127, 0, 0, 1], port).into())
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(8))
-                .build()
-                .unwrap();
-            for method in ["GET", "HEAD", "POST", "OPTIONS"] {
-                let mut seen = Vec::new();
-                for address in [path, absent.as_str()] {
-                    let response = h2
-                        .request(
-                            method.parse().unwrap(),
-                            format!("https://localhost:{port}{address}"),
-                        )
-                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-                        .header("Sec-WebSocket-Version", "13")
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_eq!(response.version(), reqwest::Version::HTTP_2);
-                    let mut head = format!("{}\n", response.status());
-                    for (name, value) in response.headers() {
-                        if name != "date" {
-                            head += &format!("{name}: {}\n", value.to_str().unwrap());
-                        }
+            for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"] {
+                for handshake in [false, true] {
+                    let (status, seen) = tls.h2(port, method, path, handshake).await;
+                    let (_, wanted) = tls.h2(port, method, &absent, handshake).await;
+                    if method == "GET" {
+                        assert_eq!(status.to_string(), expected, "HTTP/2 on site {site}");
                     }
-                    let body = response.text().await.unwrap();
-                    seen.push(format!("{head}\n{body}").replace(address, "<path>"));
-                }
-                compared += 1;
-                if seen[0] != seen[1] {
-                    differences.push(format!("{site} {path} [HTTP/2 {method}]\n{}\n---\n{}", seen[0], seen[1]));
+                    compared += 1;
+                    if seen != wanted {
+                        differences.push(format!(
+                            "{site} {path} [HTTP/2 {method}]\n--- carrier path\n{seen}\n--- missing page\n{wanted}"
+                        ));
+                    }
                 }
             }
         }
@@ -1146,4 +1203,108 @@ async fn nginx_old_and_neutral_paths_both_deliver_dm_with_ack() {
         }
         eprintln!("C3 PASS: DM and commit ACK both ways through {path}");
     }
+}
+
+/// Two complete ingresses (own nginx, own relay, own identity and path). One is
+/// switched off while a burst is being sent, then the other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ME55_NGINX_EXE; run explicitly with --ignored (no missing-tool skip)"]
+async fn nginx_one_of_two_ingresses_stopped_while_sending_loses_no_queued_message() {
+    const BURST: usize = 24;
+    const STOP_AFTER: usize = 8;
+    async fn reservations(node: &Node, wanted: usize) {
+        timeout(Duration::from_secs(120), async {
+            while node.status().await.relay_reservations != wanted {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("node did not reach {wanted} reservations"));
+    }
+
+    let tls = TlsMaterial::new();
+    let paths = [DEFAULT_WSS_PATH, NEUTRAL_PATH];
+    let (mut relays, mut edges, mut ports, mut routes) = (vec![], vec![], vec![], vec![]);
+    for path in paths {
+        let (backend, public) = (free_port(), free_port());
+        let relay = Node::start_at(
+            &tls,
+            TransportPolicy::HttpsOnly,
+            Some((backend, public)),
+            &[path],
+            vec![],
+        )
+        .await;
+        edges.push(Some(Nginx::start_at(&tls, backend, path, public).await));
+        routes.push(wss_at(public, path, relay.peer).to_string());
+        ports.push((backend, public));
+        relays.push(relay);
+    }
+    assert_ne!(relays[0].peer, relays[1].peer);
+    let alice = Node::start(&tls, TransportPolicy::HttpsOnly, None, routes.clone()).await;
+    let bob = Node::start(&tls, TransportPolicy::HttpsOnly, None, routes).await;
+    reservations(&alice, 2).await;
+    reservations(&bob, 2).await;
+    for (from, to, text) in [(&alice, &bob, "R2 warm there"), (&bob, &alice, "R2 warm back")] {
+        let id = from.send(to.peer, text).await;
+        from.acknowledged_by(to, id, text).await;
+    }
+
+    for lost in [0, 1] {
+        let queued = std::sync::atomic::AtomicUsize::new(0);
+        let sending = async {
+            let mut sent = Vec::new();
+            for number in 0..BURST {
+                let (from, to) = if number % 2 == 0 { (&alice, &bob) } else { (&bob, &alice) };
+                let text = format!("R2 burst {lost} message {number}");
+                let id = from.send(to.peer, &text).await;
+                queued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sent.push((number % 2 == 0, id, text));
+                sleep(Duration::from_millis(40)).await;
+            }
+            sent
+        };
+        let edge = edges[lost].take();
+        let relay = &mut relays[lost];
+        let stopping = async {
+            while queued.load(std::sync::atomic::Ordering::SeqCst) < STOP_AFTER {
+                sleep(Duration::from_millis(5)).await;
+            }
+            drop(edge);
+            relay.stop().await;
+            queued.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let started = std::time::Instant::now();
+        let (sent, stopped_at) = tokio::join!(sending, stopping);
+        assert!(stopped_at < BURST, "the ingress was stopped only after the whole burst");
+        for (from_alice, id, text) in &sent {
+            let (from, to) = if *from_alice { (&alice, &bob) } else { (&bob, &alice) };
+            from.acknowledged_by(to, *id, text).await;
+        }
+        reservations(&alice, 1).await;
+        reservations(&bob, 1).await;
+        eprintln!(
+            "R2: ingress {lost} stopped after {stopped_at} of {BURST}; all acknowledged {:?} after the first",
+            started.elapsed()
+        );
+        relays[lost].restart().await;
+        let (backend, public) = ports[lost];
+        edges[lost] = Some(Nginx::start_at(&tls, backend, paths[lost], public).await);
+        reservations(&alice, 2).await;
+        reservations(&bob, 2).await;
+    }
+
+    // A late retry through the returned ingress must not add a second copy.
+    sleep(Duration::from_secs(6)).await;
+    for (node, peer) in [(&alice, bob.peer), (&bob, alice.peer)] {
+        let rows = node.messages(peer).await;
+        let unique: std::collections::HashSet<_> =
+            rows.iter().map(|row| (row.is_own, row.content.clone())).collect();
+        assert_eq!(rows.len(), unique.len(), "duplicate history row");
+        assert_eq!(rows.len(), 2 + 2 * BURST, "lost or extra message");
+        assert!(node.listeners().await.iter().all(|address| {
+            address.iter().any(|part| matches!(part, Protocol::P2pCircuit))
+        }), "a direct listener was opened");
+    }
+    eprintln!("R2 PASS: {} messages, each ingress stopped once while sending, none lost or doubled", 2 + 2 * BURST);
 }
