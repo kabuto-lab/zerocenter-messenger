@@ -69,7 +69,11 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
 
-    info!("Starting ME55 Messenger");
+    info!(
+        "Starting ME55 Messenger {}, {}",
+        env!("CARGO_PKG_VERSION"),
+        String::from_utf8_lossy(&crate::update::ME55_SOURCE_MARKER),
+    );
     info!("Profile: {}", cli.profile);
     info!("Data directory: {:?}", profile_dir);
 
