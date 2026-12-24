@@ -102,17 +102,22 @@ pass 'the relay listens on loopback only, firewall is on'
 
 # First and repeated manifest publication with the real, already public old pair.
 publish() {
-    stage=$(mktemp -d /tmp/me55-p12.XXXXXX)
-    cp "$work/ops/bootstrap/manifest.json" "$work/ops/bootstrap/manifest.json.sig" "$stage/"
-    bash "$work/ops/bootstrap/update-manifest.sh" "$stage" "$(sha256sum <"$stage/manifest.json" | cut -d' ' -f1)" "$(sha256sum <"$stage/manifest.json.sig" | cut -d' ' -f1)" "$1"
+    bash "$work/ops/bootstrap/publish-pair.sh" "$work/ops/bootstrap" "$(sha256sum <"$work/ops/bootstrap/manifest.json" | cut -d' ' -f1)" \
+        "$(sha256sum <"$work/ops/bootstrap/manifest.json.sig" | cut -d' ' -f1)" "$1"
 }
+published() { bash "$work/ops/bootstrap/publish-pair.sh" | sed -n "s/^$1  *//p"; }
 [[ $(status --http1.1 "https://$host/assets/site-data.json") == 'HTTP/1.1 404' ]] || fail 'manifest address before publication'
+[[ $(published NOW) == none ]] || fail 'state before the first publication'
 publish none >publish.log 2>&1 || { cat publish.log; fail 'first publication'; }
 if publish none >/dev/null 2>&1; then fail 'none accepted although a manifest is published'; fi
-publish "$(sha256sum </srv/me55-bootstrap/current/manifest.json | cut -d' ' -f1)" >/dev/null 2>&1 || fail 'repeated publication'
+publish "$(published NOW)" >/dev/null 2>&1 || fail 'repeated publication'
 for end in '' .sig; do
     curl -sk --resolve "$host:443:127.0.0.1" "https://$host/assets/site-data.json$end" | cmp - "$work/ops/bootstrap/manifest.json$end" || fail "published bytes differ: $end"
 done
+back=$(published BACK)
+bash "$work/ops/bootstrap/publish-pair.sh" --back "$back" >/dev/null && [[ $(published BACK) == "$back" ]] || fail 'return to a version'
+! bash "$work/ops/bootstrap/publish-pair.sh" --back /etc 2>/dev/null || fail 'published a foreign folder'
+[[ -z $(find /tmp -maxdepth 1 -name 'me55-p12.*') ]] || fail 'publication left files in /tmp'
 pass 'first and repeated manifest publication on a mirror, exact bytes served'
 
 systemctl restart nginx me55-edge; sleep 3
@@ -142,4 +147,36 @@ bash "$https/provision-ingress.sh" "${acme[@]}" --apply >acme.log 2>&1 || { tail
 bash "$https/provision-ingress.sh" "${acme[@]}" --apply >acme2.log 2>&1 || { tail -n 30 acme2.log; fail 'certificate branch, second run'; }
 ! grep '  do  ' acme2.log | grep -v 'allow only TCP' || fail 'second run with a certificate was not a no-op'
 pass 'certificate branch (stand-in certbot), change of name and path, identity kept'
+# Reinstalled 46: saved profile, direct port, old and neutral addresses together.
+saved=$work/saved; mkdir -m 0700 "$saved"
+systemctl disable --now --quiet me55-edge
+cp /var/lib/me55-edge/ME55/edge/{identity.json,dek.key,messages.db,keeper.db} "$saved/"
+rm -rf /var/lib/me55-edge /etc/me55-edge /opt/me55 /etc/systemd/system/me55-edge.service /etc/nginx/sites-*/me55-edge.conf \
+    /etc/nginx/snippets/me55-* /etc/nginx/conf.d/me55-* /srv/me55-bootstrap/current
+systemctl daemon-reload; userdel me55-edge
+primary=("${args[@]}" --primary --restore "$saved")
+before=$(tree)
+bash "$https/provision-ingress.sh" "${primary[@]}" >plan2.log 2>&1 || { cat plan2.log; fail 'plan of the primary'; }
+[[ $(tree) == "$before" ]] || fail 'plan of the primary changed files'
+bash "$https/provision-ingress.sh" "${primary[@]}" --apply >primary.log 2>&1 || { tail -n 40 primary.log; fail 'primary'; }
+[[ $(</etc/me55-edge/peer-id) == "$peer" ]] || fail 'the saved identity was not used'
+[[ $(stat -c '%U:%a' /var/lib/me55-edge/ME55/edge/dek.key) == me55-edge:600 ]] || fail 'restored key file mode'
+[[ -n $(ss -H -ltn 'sport = :4001') ]] || fail 'direct port is closed'
+ufw status | grep '^4001/tcp' >/dev/null || fail 'direct port is blocked by the firewall'
+for carrier in /me55/transport/v1 /live/updates; do
+    [[ $(status --http1.1 --max-time 3 "${ws[@]}" "https://$host$carrier") == 'HTTP/1.1 101' ]] || fail "no tunnel on $carrier"
+    for http in --http1.1 --http2; do
+        get $http "https://$host$carrier" >a; get $http "https://$host${carrier%?}z" >b
+        cmp a b || fail "$http $carrier differs from a missing page"
+    done
+done
+publish none >/dev/null 2>&1 || fail 'publication on the primary'
+for name in me55/bootstrap/manifest.json assets/site-data.json; do for end in '' .sig; do
+    curl -sk --resolve "$host:443:127.0.0.1" "https://$host/$name$end" | cmp - "$work/ops/bootstrap/manifest.json$end" || fail "$name$end differs"
+done; done
+before=$(tree)
+bash "$https/provision-ingress.sh" "${primary[@]}" --apply >primary2.log 2>&1 || { tail -n 30 primary2.log; fail 'primary, second run'; }
+[[ $(tree) == "$before" && $(</etc/me55-edge/peer-id) == "$peer" ]] || fail 'second run of the primary changed something'
+pass 'primary from a saved profile: same identity, port 4001, old and neutral addresses, repeatable'
 echo 'ALL PASS'
+

@@ -4,7 +4,8 @@
 #
 # Without --apply nothing is changed: the script only prints what it would do.
 # Running it again is safe: finished steps are reported as "ok" and left alone.
-# It never asks for, copies or prints keys, and refuses to run on 45 or 46.
+# It never prints keys and never talks to another server. Refuses to run where an
+# older ME55 is installed. Reinstalled 46: --primary, see ops/RELEASE_INFRA.md.
 set -euo pipefail
 umask 022
 
@@ -18,19 +19,24 @@ usage: provision-ingress.sh --host DNS_NAME --binary FILE --binary-sha256 HEX [o
   --acme-email MAIL    contact for Let's Encrypt; needed unless --tls-cert is used
   --tls-cert FILE      existing full chain, with --tls-key FILE
   --no-firewall        leave the firewall alone
+  --primary            also serve released clients: direct port 4001, the old
+                       WebSocket path and the old manifest address
+  --restore DIR        use the saved profile in DIR (identity.json, dek.key and,
+                       if present, messages.db, keeper.db) instead of a new identity
 DNS_NAME must be in ASCII form (xn--... for Cyrillic names).
 USAGE
 }
 
-host='' binary='' binary_sha='' path=/live/updates ws_port=19443 email='' cert='' key=''
-apply=0 firewall=1
+host='' binary='' binary_sha='' path=/live/updates ws_port=19443 email='' cert='' key='' restore=''
+apply=0 firewall=1 primary=0
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 site=$here/cover-site
 while (($#)); do
     case $1 in
     --apply) apply=1 ;;
     --no-firewall) firewall=0 ;;
-    --host | --binary | --binary-sha256 | --path | --ws-port | --site | --acme-email | --tls-cert | --tls-key)
+    --primary) primary=1 ;;
+    --host | --binary | --binary-sha256 | --path | --ws-port | --site | --acme-email | --tls-cert | --tls-key | --restore)
         (($# >= 2)) || { usage >&2; exit 2; }
         case $1 in
         --host) host=${2,,} ;;
@@ -42,6 +48,7 @@ while (($#)); do
         --acme-email) email=$2 ;;
         --tls-cert) cert=$2 ;;
         --tls-key) key=$2 ;;
+        --restore) restore=$2 ;;
         esac
         shift ;;
     -h | --help) usage; exit 0 ;;
@@ -61,7 +68,10 @@ readonly unit=/etc/systemd/system/$service limits=/etc/nginx/conf.d/me55-https-l
 readonly snippet=/etc/nginx/snippets/me55-transport.conf
 readonly vhost=/etc/nginx/sites-available/me55-edge.conf vhost_link=/etc/nginx/sites-enabled/me55-edge.conf
 readonly hook=/etc/letsencrypt/renewal-hooks/deploy/me55-nginx-reload.sh
-readonly known_peers='12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9 12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1'
+readonly manifest_snippet=/etc/nginx/snippets/me55-bootstrap.conf old_path=/me55/transport/v1
+# 45: the key was exposed, never again. 46: only its own reinstall may bring it back.
+readonly revoked_peer=12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9
+readonly peer_46=12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1
 
 step 'checks, nothing is changed'
 [[ $host =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$ && ${#host} -le 253 ]] || die '--host must be an ASCII DNS name'
@@ -73,6 +83,11 @@ step 'checks, nothing is changed'
 [[ -f $binary ]] || die "no such file: $binary"
 printf '%s  %s\n' "$binary_sha" "$binary" | sha256sum -c --status - || die 'the binary does not match --binary-sha256'
 [[ -f $site/index.html && -f $site/404.html ]] || die "$site needs index.html and 404.html"
+if [[ -n $restore ]]; then
+    [[ -s $restore/identity.json && -s $restore/dek.key ]] || die '--restore needs identity.json and dek.key'
+    restore=$(readlink -f -- "$restore")
+fi
+[[ $primary == 0 || -f $here/../bootstrap/nginx-manifest.conf ]] || die '--primary needs ops/bootstrap/nginx-manifest.conf'
 for file in nginx-http-limits.conf nginx-transport.conf nginx-ingress-site.conf; do
     [[ -f $here/$file ]] || die "missing next to the script: $file"
 done
@@ -87,7 +102,7 @@ fi
 [[ -d /run/systemd/system ]] || die 'systemd is required'
 command -v apt-get >/dev/null || die 'Debian or Ubuntu is required'
 for old in /var/lib/me55 /var/lib/me55-standby /etc/systemd/system/me55-bootstrap.service /etc/systemd/system/me55-relay@.service; do
-    [[ ! -e $old ]] || die "$old exists: this server already runs ME55. Use ROLLOUT_C7.md, part A"
+    [[ ! -e $old ]] || die "$old exists: this server already runs ME55. Use RELEASE_INFRA.md, part 3, 7 or 8"
 done
 if [[ $apply == 1 ]]; then [[ $EUID == 0 ]] || die 'run --apply as root'; fi
 if [[ ! -e $vhost && -d /etc/nginx/sites-enabled ]]; then
@@ -98,6 +113,7 @@ busy=$(ss -H -ltnp "( sport = :80 or sport = :443 )" | grep -v '"nginx"' || true
 [[ -z $busy ]] || die "port 80 or 443 is used by another program: $busy"
 if ! systemctl is-active --quiet "$service"; then
     [[ -z $(ss -H -ltn "sport = :$ws_port") ]] || die "port $ws_port is occupied, choose another --ws-port"
+    [[ $primary == 0 || -z $(ss -H -ltn 'sport = :4001') ]] || die 'port 4001 is occupied'
 fi
 nginx_version=''
 if command -v nginx >/dev/null; then
@@ -127,7 +143,7 @@ finish() {
     if ((code != 0)) && [[ $apply == 1 && $nginx_touched == 1 ]]; then
         printf '\nFAILED. Putting the previous nginx files back.\n' >&2
         local file
-        for file in "$limits" "$snippet" "$vhost" "$vhost_link" /etc/nginx/sites-enabled/default; do
+        for file in "$limits" "$snippet" "$manifest_snippet" "$vhost" "$vhost_link" /etc/nginx/sites-enabled/default; do
             if [[ -e $backup$file || -L $backup$file ]]; then
                 cp -a -- "$backup$file" "$file"
             elif [[ -e $backup/new$file ]]; then
@@ -217,11 +233,20 @@ peer=''
 if [[ -f $peer_file && -f $profile_dir/identity.json ]]; then
     peer=$(<"$peer_file")
     ok "existing identity $peer"
+    [[ -z $restore ]] || printf '  note    --restore is ignored: this server already has an identity\n'
 else
-    todo "create a new identity in $profile_dir (stays on this server, mode 0600)"
+    if [[ -n $restore ]]; then todo "copy the saved profile into $profile_dir (mode 0600)"
+    else todo "create a new identity in $profile_dir (stays on this server, mode 0600)"; fi
     if [[ $apply == 1 ]]; then
         if systemctl is-active --quiet "$service"; then systemctl stop "$service"; fi
         install -d -m 0700 -o "$user" -g "$user" "$state"
+        if [[ -n $restore && ! -f $profile_dir/identity.json ]]; then
+            install -d -m 0700 -o "$user" -g "$user" "$state/ME55" "$profile_dir"
+            # -wal and -shm belong to a database that was copied while in use.
+            for file in messages.db messages.db-wal messages.db-shm keeper.db keeper.db-wal keeper.db-shm dek.key identity.json; do
+                [[ ! -f $restore/$file ]] || install -m 0600 -o "$user" -g "$user" -- "$restore/$file" "$profile_dir/$file"
+            done
+        fi
         # A short offline start: no listener, no bootstrap, no relay role.
         (cd "$state" && umask 077 && timeout -s INT 60 runuser -u "$user" -- \
             env XDG_DATA_HOME="$state" RUST_LOG=warn "$target" --profile "$profile" --daemon \
@@ -240,13 +265,21 @@ else
         [[ -f $profile_dir/identity.json ]] || die "identity was not saved in $profile_dir"
         install -d -m 0755 "$(dirname "$peer_file")"
         printf '%s\n' "$peer" >"$peer_file"
-        ok "new identity $peer"
+        ok "$([[ -n $restore ]] && echo restored || echo new) identity $peer"
     fi
 fi
-[[ -z $peer || " $known_peers " != *" $peer "* ]] || die "this is the identity of server 45 or 46. A new ingress must have its own"
+[[ $peer != "$revoked_peer" ]] || die 'this is the exposed identity of 45. It must never run again'
+[[ $peer != "$peer_46" || ($primary == 1 && -n $restore) || -f $unit ]] ||
+    die 'this is the identity of server 46. A new ingress must have its own'
 
 step 'relay and keeper service'
 encoded=${path//\//%%2F}
+mode='--transport https-only' external="--https-external /dns4/$host/tcp/443/x-parity-wss/$encoded/p2p/${peer:-PEER_ID_CREATED_ABOVE}"
+public_port=''
+if [[ $primary == 1 ]]; then
+    public_port=4001 mode='--transport legacy --port 4001'
+    external+=" --https-external /dns4/$host/tcp/443/x-parity-wss/${old_path//\//%%2F}/p2p/${peer:-PEER_ID_CREATED_ABOVE}"
+fi
 cat >"$tmp/unit" <<UNIT
 [Unit]
 Description=ME55 HTTPS ingress relay and mailbox keeper
@@ -264,7 +297,7 @@ StateDirectoryMode=0700
 WorkingDirectory=$state
 Environment=XDG_DATA_HOME=$state
 Environment=RUST_LOG=info
-ExecStart=/opt/me55/current/ME55 --profile $profile --relay-server --mailbox-keeper --daemon --no-default-bootstrap --no-mdns --transport https-only --https-ingress-listen /ip4/127.0.0.1/tcp/$ws_port/x-parity-ws/$encoded --https-external /dns4/$host/tcp/443/x-parity-wss/$encoded/p2p/${peer:-PEER_ID_CREATED_ABOVE}
+ExecStart=/opt/me55/current/ME55 --profile $profile --relay-server --mailbox-keeper --daemon --no-default-bootstrap --no-mdns $mode --https-ingress-listen /ip4/127.0.0.1/tcp/$ws_port/x-parity-ws/$encoded $external
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
@@ -297,9 +330,10 @@ if [[ $apply == 1 ]]; then
     [[ $pid != 0 && -n $(ss -H -ltnp "src 127.0.0.1 and sport = :$ws_port" | grep -F "pid=$pid,") ]] ||
         { journalctl -u "$service" -n 20 --no-pager >&2; die 'the relay did not open its loopback port'; }
     journalctl -q -o cat "_SYSTEMD_UNIT=$service" "_PID=$pid" | grep -F "Peer ID: $peer" >/dev/null || die 'the relay runs with an unexpected PeerId'
-    extra=$(ss -H -ltnp | grep -F "pid=$pid," | grep -vF "127.0.0.1:$ws_port" || true)
+    extra=$(ss -H -ltnp | grep -F "pid=$pid," | grep -vF "127.0.0.1:$ws_port" | grep -vE ":${public_port:-none} " || true)
+    if [[ -n $public_port && -z $(ss -H -ltn "sport = :$public_port") ]]; then die "the relay did not open port $public_port"; fi
     [[ -z $extra ]] || die "the relay opened an unexpected port: $extra"
-    ok "$service is running, PeerId $peer, only 127.0.0.1:$ws_port is open"
+    ok "$service is running, PeerId $peer, open: 127.0.0.1:$ws_port${public_port:+ and public $public_port}"
 else
     todo "enable and start $service"
 fi
@@ -311,9 +345,11 @@ done < <(find "$site" -type f -print0 | sort -z)
 [[ $apply == 0 ]] || install -d -m 0755 /var/www/me55-acme
 
 # Only this host's own path opens the carrier: the old one would give it away.
-sed -e "s|\"~^/live/updates\$\" 1;|\"~^$path\$\" 1;|" -e '/"~^\/me55\/transport\/v1\$" 1;/d' \
-    -e '/^# The old path must stay/d' "$here/nginx-http-limits.conf" >"$tmp/limits"
-[[ $(grep -c '^    "~^/.*\$" 1;$' "$tmp/limits") == 1 ]] || die 'nginx-http-limits.conf has an unexpected layout'
+# The primary keeps the old one, released clients know no other.
+drop_old=(-e '/"~^\/me55\/transport\/v1\$" 1;/d' -e '/^# The old path must stay/d')
+[[ $primary == 0 ]] || drop_old=()
+sed -e "s|\"~^/live/updates\$\" 1;|\"~^$path\$\" 1;|" "${drop_old[@]}" "$here/nginx-http-limits.conf" >"$tmp/limits"
+[[ $(grep -c '^    "~^/.*\$" 1;$' "$tmp/limits") == $((1 + primary)) ]] || die 'nginx-http-limits.conf has an unexpected layout'
 sed "s|http://127.0.0.1:ME55_WS_PORT/me55/transport/v1;|http://127.0.0.1:$ws_port$path;|" "$here/nginx-transport.conf" >"$tmp/transport"
 grep -qF "proxy_pass http://127.0.0.1:$ws_port$path;" "$tmp/transport" || die 'nginx-transport.conf has an unexpected layout'
 
@@ -327,6 +363,12 @@ if [[ -n $nginx_version ]] && at_least "$nginx_version" 1.25.1; then h2_listen='
 sed -e "s|ME55_HOST|$host|g" -e "s|ME55_TLS_CERT|$cert|" -e "s|ME55_TLS_KEY|$key|" \
     -e "s|ME55_H2_LISTEN|$h2_listen|" -e "s|ME55_H2_ON|$h2_on|" "$here/nginx-ingress-site.conf" |
     sed -e '/^    $/d' -e '/^# Replaced on install/d' >"$tmp/vhost"
+if [[ $primary == 1 ]]; then
+    # The old and the neutral manifest address together instead of the neutral one.
+    sed -i -e '/^    # Mirror of the signed manifest/,/^    include /{/^    include /!d}' \
+        -e "s|^    include .*me55-transport.conf;|&\n    include $manifest_snippet;|" "$tmp/vhost"
+    [[ $(grep -c '^    include ' "$tmp/vhost") == 2 ]] || die 'nginx-ingress-site.conf has an unexpected layout'
+fi
 
 reload() { nginx -t 2>"$tmp/nginx-t" || { cat "$tmp/nginx-t" >&2; die 'nginx -t failed'; }; systemctl reload-or-restart nginx; }
 enable_site() {
@@ -353,6 +395,7 @@ if [[ $obtain == 1 ]]; then
 fi
 put "$tmp/limits" "$limits" 0644
 put "$tmp/transport" "$snippet" 0644
+[[ $primary == 0 ]] || put "$here/../bootstrap/nginx-manifest.conf" "$manifest_snippet" 0644
 put "$tmp/vhost" "$vhost" 0644
 enable_site
 if [[ $cert == /etc/letsencrypt/* ]]; then
@@ -379,9 +422,9 @@ else
         printf '  note    no SSH server found, opening port 22 to be safe\n'
         ssh_ports='22 '
     fi
-    todo "allow only TCP ${ssh_ports}(SSH), 80 and 443"
+    todo "allow only TCP ${ssh_ports}(SSH), 80${public_port:+, $public_port} and 443"
     if [[ $apply == 1 ]]; then
-        for port in $ssh_ports 80 443; do ufw allow "$port/tcp" >/dev/null; done
+        for port in $ssh_ports 80 443 $public_port; do ufw allow "$port/tcp" >/dev/null; done
         ufw default deny incoming >/dev/null
         ufw default allow outgoing >/dev/null
         ufw --force enable >/dev/null
@@ -412,21 +455,30 @@ done
 ok "$path looks like a missing page"
 upgrade=(-H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
 # The accepted connection stays open, so curl always ends by timeout here.
-for attempt in 1 2 3; do
-    probe --max-time 5 "${upgrade[@]}" "https://$host$path" >"$tmp/a"
-    [[ $(head -n1 "$tmp/a") == *' 101'* ]] && break
-    [[ $attempt != 3 ]] || { head -n1 "$tmp/a" >&2; die 'a correct handshake was not accepted'; }
-    sleep 2
+carriers=("$path")
+[[ $primary == 0 ]] || carriers+=("$old_path")
+for carrier in "${carriers[@]}"; do
+    for attempt in 1 2 3; do
+        probe --max-time 5 "${upgrade[@]}" "https://$host$carrier" >"$tmp/a"
+        [[ $(head -n1 "$tmp/a") == *' 101'* ]] && break
+        [[ $attempt != 3 ]] || { head -n1 "$tmp/a" >&2; die "a correct handshake on $carrier was not accepted"; }
+        sleep 2
+    done
 done
 ok 'a correct WebSocket handshake reaches the relay'
 trap - EXIT
 rm -rf -- "$tmp"
+direct='' https="{ \"host\": \"$host\", \"path\": \"$path\" }"
+if [[ $primary == 1 ]]; then
+    direct=$'\n'"      \"raw\": \"/ip4/PUBLIC_IP_OF_THIS_SERVER/tcp/4001\","
+    https="{ \"host\": \"$host\", \"path\": \"$old_path\" }"
+fi
 cat <<RESULT
 
 READY. Public data of the new ingress (no secrets). Entry for nodes.json:
     {
-      "peer_id": "$peer",
-      "https": [ { "host": "$host", "path": "$path" } ],
+      "peer_id": "$peer",$direct
+      "https": [ $https ],
       "keeper": true
     }
 RESULT

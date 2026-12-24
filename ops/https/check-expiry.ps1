@@ -1,7 +1,8 @@
 ﻿# Когда истекают подписанный манифест и TLS-сертификат. Только чтение, без ключей.
 #
 #   powershell -ExecutionPolicy Bypass -File ops\https\check-expiry.ps1
-#   ... -Manifest https://a.example/x.json,https://b.example/y.json   другие адреса
+#   ... -Manifest https://a.example/x.json,https://b.example/y.json   другие адреса;
+#       если их несколько, все зеркала должны отдавать один и тот же список
 #   ... -Tools C:\path\me55-tools.exe     ещё и проверить подпись
 #   ... -Log C:\path\expiry.log           дописать итог в файл
 #
@@ -80,6 +81,7 @@ function Read-Https([Uri]$Url, [int]$Limit) {
 }
 
 $seen = @{}
+$copies = @{}
 foreach ($address in $Manifest) {
     try {
         $url = [Uri]$address
@@ -94,6 +96,8 @@ foreach ($address in $Manifest) {
         if (-not $json.expires_at) { throw 'в манифесте нет срока' }
         $until = (New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).AddSeconds([double]$json.expires_at)
         Add-Expiry "Манифест $address" $until
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $copies[$address] = @{ Issued = [double]$json.issued_at; Hash = [BitConverter]::ToString($sha.ComputeHash($answer.Body)) }
         if ($Tools) {
             $signature = Read-Https ([Uri]"$address.sig") 64
             if ($signature.Code -ne '200') { throw "подпись: код $($signature.Code)" }
@@ -117,7 +121,13 @@ foreach ($address in $Manifest) {
         Add-Result 2 "${address}: $($reason.Message)"
     }
 }
-if ($script:worst -gt 0) { Write-Output 'Как продлить: ops\https\ROLLOUT_C7.md, часть В (манифест) и ops\https\RUNBOOK.md (сертификат).' }
+$newest = $copies.Values | Sort-Object { $_.Issued } -Descending | Select-Object -First 1
+foreach ($address in $Manifest) {
+    if ($copies[$address] -and $copies[$address].Hash -ne $newest.Hash) {
+        Add-Result 1 "Зеркало $address отдаёт другой список, чем самое свежее: опубликуй там те же файлы"
+    }
+}
+if ($script:worst -gt 0) { Write-Output 'Как продлить: ops\RELEASE_INFRA.md, части 4 (манифест) и 6 (сертификат).' }
 if ($Log) {
     $stamp = [DateTime]::Now.ToString('yyyy-MM-dd HH:mm')
     $lines | ForEach-Object { "$stamp  $_" } | Out-File -FilePath $Log -Append -Encoding utf8

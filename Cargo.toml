@@ -261,6 +261,10 @@ soketto = "0.8.1"
 tempfile = "3"
 # HC02 WSS spike: ephemeral self-signed leaf + CA for isolated trust store.
 rcgen = "0.13"
+# The masking test probes nginx over HTTP/2, which our reqwest is built without.
+# Test-only and already locked (igd-next); product feature sets do not change.
+h2 = "0.3.27"
+http = "0.2.12"
 # F03 isolated HTTPS discovery fixture uses the already locked rustls runtime.
 tokio-rustls = "0.24.1"
 # `compat` feature lets us bridge `tokio::io::duplex` (the natural way

@@ -1,5 +1,9 @@
 # Relay and signed discovery operations
 
+> History up to 2026-10-27. Current commands: [../RELEASE_INFRA.md](../RELEASE_INFRA.md).
+> The former primary described below was compromised (HC13): its PeerId is revoked in
+> the client, its VPS must be deleted, `install-keeper.sh` no longer upgrades it.
+
 Deployment on 2026-10-27 (P12): both relay/keepers are live. Standby is
 46.21.250.147:4001, PeerId
 12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1, service
@@ -60,7 +64,7 @@ verify-relay-quota.py runs only disposable local profiles and cleans them up.
 Global 128/16 distributed saturation and long renewal are not claimed by these
 tests. Physical client networks/OEM/background and 48-hour delivery remain P24.
 
-Primary 45.9.40.37:4001, PeerId
+Former primary (revoked), port 4001, PeerId
 12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9, was verified live through
 an actual circuit. Existing me55-bootstrap.service and profile are preserved:
 /var/lib/me55/.local/share/ME55/relay-server. Both services are boot-enabled,
@@ -72,9 +76,8 @@ active, have the above limits, and retained PeerId/DEK. Both explicitly use
 - A Linux x64 locked build from the final approved source snapshot, its SHA256
   and successful circuit-only tests. Windows/Android check is not a Linux binary.
 - Primary and standby **separate hosts**, each with a stable, reachable TCP/4001
-  address and distinct persistent PeerId. The existing configured primary is
-  45.9.40.37 / 12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9;
-  preserve its existing identity during update. Standby identity is recorded above.
+  address and distinct persistent PeerId. Never reuse the identity of the former
+  primary. The identity of 46 is recorded above.
 - Owner-approved SSH targets/change window, binary rollback version and access
   to the existing HTTPS endpoint on этоии.рф.
 - A durable DEK backend supported by the headless Linux build and a backup of
@@ -88,10 +91,8 @@ Install immutable binaries under `/opt/me55/versions/<source-hash>/ME55`, verify
 their hash, and point `/opt/me55/current` at the accepted version. Do not replace
 the persistent profiles with a new identity during upgrades.
 
-Keep `me55-bootstrap.service` on primary, using me55-primary.service as unit
-content with its existing HOME/XDG profile. Standby uses `me55-relay@standby`
-and its StateDirectory. Do not create a fresh primary profile. Both use port 4001; two
-instances on the same host would conflict. Expose TCP/4001 only as required by
+46 uses `me55-relay@standby` and its StateDirectory, port 4001; a second instance on
+the same host would conflict. Expose TCP/4001 only as required by
 the chosen hosting/firewall policy. The service is headless and has no bridge.
 
 Global concurrent limits are 128 reservations / 16 circuits; per-peer limits

@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 stage=$(readlink -f -- "${1:?staging directory}")
-role=${2:?primary or standby}
+role=${2:?standby}
 version=${3:?source SHA256}
 binary_sha=${4:?binary SHA256}
 unit_sha=${5:?unit SHA256}
@@ -14,13 +14,6 @@ for digest in "$version" "$binary_sha" "$unit_sha" "$expected_old"; do
     [[ $digest =~ ^[a-f0-9]{64}$ ]]
 done
 case "$role" in
-primary)
-    service=me55-bootstrap.service
-    unit=/etc/systemd/system/me55-bootstrap.service
-    candidate=$stage/me55-primary.service
-    profile=/var/lib/me55/.local/share/ME55/relay-server
-    peer=12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9
-    ;;
 standby)
     service=me55-relay@standby.service
     unit=/etc/systemd/system/me55-relay@.service
@@ -28,6 +21,7 @@ standby)
     profile=/var/lib/me55-standby/ME55/relay-standby
     peer=12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1
     ;;
+# The former primary was compromised and its identity is revoked: no upgrade path.
 *) exit 2;;
 esac
 [[ -f $unit && -d $profile && -f $profile/identity.json && -f $profile/dek.key ]]
@@ -113,12 +107,13 @@ sleep 2
 systemctl is-active --quiet "$service"
 printf '%s  %s\n' "$binary_sha" "/proc/$pid/exe" | sha256sum -c -
 sha256sum -c --status "$backup/dek.sha256"
-python3 - "$profile" <<'PY'
+python3 - "$profile" "$(cat "$backup/schema-before")" <<'PY'
 import pathlib,sqlite3,sys
+# A newer release may move the schema forward, never back.
 p=pathlib.Path(sys.argv[1])
-for name,version in [('messages.db',10),('keeper.db',1)]:
+for name,oldest in [('messages.db',int(sys.argv[2])),('keeper.db',1)]:
     with sqlite3.connect('file:'+str(p/name)+'?mode=ro',uri=True) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0]==version,(name,'schema mismatch')
+        assert db.execute('PRAGMA user_version').fetchone()[0]>=oldest,(name,'schema went back')
 PY
 trap - ERR
 printf 'Installed role=%s source=%s binary=%s peer=%s backup=%s\n' "$role" "$version" "$binary_sha" "$peer" "$backup"

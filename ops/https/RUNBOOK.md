@@ -5,8 +5,9 @@ Keep its profile, service user, working directory, XDG_DATA_HOME, DEK and PeerId
 Never start another process against that profile. Production changes follow HC12
 review, then standby, then primary. Templates do not prove a live deployment.
 
-Step-by-step live commands: [ROLLOUT_C7.md](ROLLOUT_C7.md). A new, empty VPS is
-prepared by `provision-ingress.sh` (shows a plan unless `--apply` is given).
+Step-by-step live commands: [../RELEASE_INFRA.md](../RELEASE_INFRA.md). A new, empty VPS
+is prepared by `provision-ingress.sh` (shows a plan unless `--apply` is given); with
+`--primary` it also serves released clients, with `--restore` it takes a saved profile.
 
 ## Prepare and validate
 
@@ -82,8 +83,8 @@ Not hidden, and not claimed:
 | Manifest, neutral alias | `/assets/site-data.json` and `.sig` |
 
 A relay must announce (`--https-external`) the path its clients use. A client drops
-a reservation announced under a path it was not given. One relay can currently
-announce one path only, so 46 stays on the old path and a new ingress gets the new one.
+a reservation announced under a path it was not given. A relay may announce several
+paths (`--primary` does). In the manifest 46 keeps the old path for released clients.
 
 Legacy dual servers also retain globally routable raw IP/TCP advertisements for
 older clients. HttpsOnly clients reject those routes before I/O. Backend,
@@ -112,7 +113,8 @@ Load and adversarial probes run only in local harnesses. Execute the ignored
 `tests/https_ingress.rs` test with `ME55_NGINX_EXE`; a skipped test is NOT PASS.
 `nginx_carrier_path_answers_probes_exactly_like_a_missing_page` is the probing test.
 `test-provision-docker.sh LINUX_BINARY [debian:12]` rehearses the new-VPS script in
-a disposable systemd container; `test-check-expiry.ps1` checks the expiry script.
+a disposable systemd container, with a third argument also the upgrade of 46;
+`test-check-expiry.ps1` and `test-check-camouflage.ps1` check the PowerShell scripts.
 Its profiles and CA are temporary; never distribute the CA key. Archive sanitized
 logs, exit codes, public certificates and source hashes. Existing service limits
 (512 MiB memory, 4096 FDs, 128 tasks where configured) remain. Proxy connection
@@ -146,24 +148,8 @@ application identity keys as part of transport deployment.
 powershell -ExecutionPolicy Bypass -File ops\https\check-expiry.ps1
 ```
 
-Код выхода: 0 — в порядке; 1 — меньше 21 дня; 2 — меньше 7 дней, срок вышел или проверить не удалось.
-`-Manifest адрес1,адрес2` — несколько входов; `-Tools путь\me55-tools.exe` — ещё и проверка подписи
-теми же правилами, что у клиента; `-Log файл` — дописать итог в файл.
+Код выхода: 0: в порядке; 1: меньше 21 дня; 2: меньше 7 дней, срок вышел или проверить не удалось.
+`-Manifest адрес1,адрес2`: несколько входов; `-Tools путь\me55-tools.exe`: ещё и проверка подписи
+теми же правилами, что у клиента; `-Log файл`: дописать итог в файл.
 
-Пример для Планировщика Windows: каждый день в 10:00, окно с текстом только при проблеме. Задача сама не
-создаётся, выполни это один раз, подставив свою папку:
-
-```powershell
-$script = 'E:\__Qwen1\ME55\ops\https\check-expiry.ps1'
-$command = "& '$script' -Log `"`$env:LOCALAPPDATA\me55-expiry.log`"; if (`$LASTEXITCODE) { msg.exe * 'ME55: скоро истекает манифест или сертификат. Подробности в me55-expiry.log' }"
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded"
-$trigger = New-ScheduledTaskTrigger -Daily -At 10:00
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable
-Register-ScheduledTask -TaskName 'ME55 expiry check' -Action $action -Trigger $trigger -Settings $settings
-```
-
-Удалить: `Unregister-ScheduledTask -TaskName 'ME55 expiry check'`. В Windows Home нет `msg.exe`: там смотри журнал.
-
-Продление манифеста — часть В в ROLLOUT_C7.md, раз в два месяца. Сертификат продлевает certbot;
-предупреждение о нём значит, что автоматическое продление сломалось: `certbot renew --dry-run` на сервере.
+Ежедневная проверка через Планировщик Windows: RELEASE_INFRA.md, шаг 6.3. Продление списка: часть 4, раз в 60 дней.

@@ -20,6 +20,9 @@ try {
     foreach ($pair in @(@('fresh', 80), @('soon', 15), @('late', 3), @('gone', -2))) {
         [IO.File]::WriteAllText("$work\html\$($pair[0]).json", "{`"version`":1,`"expires_at`":$($now + $pair[1] * 86400 + 600)}")
     }
+    [IO.File]::WriteAllText("$work\html\copy.json", [IO.File]::ReadAllText("$work\html\fresh.json"))
+    [IO.File]::WriteAllText("$work\html\stale.json", "{`"version`":1,`"issued_at`":5,`"expires_at`":$($now + 60 * 86400)}")
+    [IO.File]::WriteAllText("$work\html\newer.json", "{`"version`":1,`"issued_at`":9,`"expires_at`":$($now + 80 * 86400)}")
     [IO.File]::WriteAllText("$work\html\broken.json", 'not json')
     Copy-Item "$here\..\bootstrap\manifest.json", "$here\..\bootstrap\manifest.json.sig" "$work\html"
     $good = Get-FreePort
@@ -56,6 +59,8 @@ try {
     Test-Case 'short certificate' 2 'check.example.test' "$b/fresh.json" $thumb.short
     Test-Case 'untrusted certificate' 2 'check.example.test' "$a/fresh.json" 'none'
     Test-Case 'two addresses, worst wins' 1 'soon' "$a/fresh.json,$a/soon.json" $thumb.good
+    Test-Case 'equal mirrors' 0 'OK' "$a/fresh.json,$a/copy.json" $thumb.good
+    Test-Case 'a mirror with an older list' 1 '(?m)stale\.json \p{L}+ \p{L}+ \p{L}+' "$a/newer.json,$a/stale.json" $thumb.good
     Test-Case 'nobody listens' 2 '' "https://check.example.test:$(Get-FreePort)/x.json" $thumb.good
     Test-Case 'log file' 0 'OK' "$a/fresh.json" $thumb.good @('-Log', "$work\run.log")
     if ((Get-Content "$work\run.log").Count -ne 2) { $failed++; 'FAIL  log file content' }
