@@ -255,22 +255,24 @@ pub struct MobileRuntimeSnapshot {
     pub phase: RuntimePhase,
     pub generation: u64,
     pub error_code: Option<&'static str>,
+    pub error_reason: Option<&'static str>,
     pub last_error: Option<String>,
 }
 
 fn snapshot() -> MobileRuntimeSnapshot {
-    let (phase, generation, error_code) = COORDINATOR
+    let (phase, generation, error_code, error_reason) = COORDINATOR
         .get()
         .map(|c| {
             let s = c.status();
-            (s.phase, s.generation, s.error_code)
+            (s.phase, s.generation, s.error_code, s.error_reason)
         })
-        .unwrap_or((RuntimePhase::Stopped, 0, Some("not_started")));
+        .unwrap_or((RuntimePhase::Stopped, 0, Some("not_started"), None));
     let last_error = LAST_ERROR.lock().ok().and_then(|g| g.clone());
     MobileRuntimeSnapshot {
         phase,
         generation,
         error_code,
+        error_reason,
         last_error,
     }
 }

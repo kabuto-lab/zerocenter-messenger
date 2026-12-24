@@ -48,6 +48,8 @@ pub struct RuntimeStatus {
     pub phase: RuntimePhase,
     pub generation: u64,
     pub error_code: Option<&'static str>,
+    /// Displayable cause of `node_failed`, one of `start_failure`'s constants.
+    pub error_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -83,6 +85,7 @@ impl NodeCoordinator {
             phase: RuntimePhase::Stopped,
             generation: 0,
             error_code: None,
+            error_reason: None,
         });
         let (events, _) = broadcast::channel(BROADCAST_EVENTS);
         runtime.spawn(run(
@@ -253,6 +256,7 @@ async fn run(
                         phase: RuntimePhase::Running,
                         generation,
                         error_code: None,
+                        error_reason: None,
                     });
                     flush_starting_queue(&mut starting_queue, &node_tx).await;
                 } else {
@@ -270,10 +274,12 @@ async fn run(
                 event_rx = None;
                 ready = None;
                 starting_queue.clear();
-                let code = match &result {
-                    Ok(Ok(())) => "node_stopped",
-                    Ok(Err(_)) => "node_failed",
-                    Err(_) => "node_panicked",
+                let (code, reason) = match &result {
+                    Ok(Ok(())) => ("node_stopped", None),
+                    Ok(Err(error)) => {
+                        ("node_failed", Some(super::start_failure::classify(error)))
+                    }
+                    Err(_) => ("node_panicked", None),
                 };
                 // No automatic restart on corrupt identity/DEK. A new acquire
                 // or explicit restart always reuses the same profile fail-closed.
@@ -281,6 +287,7 @@ async fn run(
                     phase: RuntimePhase::Failed,
                     generation,
                     error_code: Some(code),
+                    error_reason: reason,
                 });
             }
             command = commands.recv() => {
@@ -369,6 +376,7 @@ async fn reconcile_owners(
                 phase: RuntimePhase::Stopping,
                 generation: *generation,
                 error_code: None,
+                error_reason: None,
             });
             task.abort();
             // Drop node, SQLite and ProfileLock before any restart.
@@ -395,6 +403,7 @@ async fn reconcile_owners(
                 phase: RuntimePhase::Stopped,
                 generation: *generation,
                 error_code: None,
+                error_reason: None,
             });
             return;
         }
@@ -452,6 +461,7 @@ fn maybe_start(
         phase: RuntimePhase::Starting,
         generation: *generation,
         error_code: None,
+        error_reason: None,
     });
     *worker = Some(tokio::spawn(factory(rx, gui_tx, ready_tx)));
 }

@@ -112,6 +112,17 @@ if(require.main===module)(async()=>{
     await h.run('openTransportSettings()');assert.match(h.html(),/Повреждён transport-settings.json/);assert.doesNotMatch(h.html(),/node_failed|value="(?:legacy|https_only)" checked/);
     assert.equal(h.calls.filter(c=>c.command==='set_transport_settings').length,0);assert.equal(h.state().status,null);
   });
+  await test('a failed start names its cause and never shows the raw error',async()=>{
+    const h=await harness();Object.assign(h.runtime,{phase:'failed',error_code:'node_failed',error_reason:'database_newer',last_error:'C:\\Users\\someone'});
+    h.handlers.get_node_status=()=>Promise.reject(new Error('node command reply closed (node unavailable)'));
+    await h.run('sync()');
+    const rows=h.elements.get('#chat-list').innerHTML;
+    assert.match(rows,/более новой версией ME55/);assert.doesNotMatch(rows,/database_newer|someone|способ соединения в профиле/);
+    h.setView(view('legacy',{runtime:clone(h.runtime)}));await h.run('openTransportSettings()');
+    assert.match(h.html(),/более новой версией ME55/);assert.doesNotMatch(h.html(),/someone/);
+    Object.assign(h.runtime,{error_reason:'unknown',last_error:undefined});await h.run('sync()');
+    assert.equal(h.state().error,'node_failed');
+  });
   await test('known runtime codes are localized without hiding detailed platform errors',async()=>{
     const h=await harness();
     for(const code of['node_failed','node_panicked','node_stopped','not_started','node command send timed out','node command reply closed (node unavailable)','node command channel closed']){

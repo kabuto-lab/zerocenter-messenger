@@ -35,18 +35,16 @@ async fn main() -> Result<()> {
                 }
                 const MB_OK: u32 = 0;
                 const MB_ICONERROR: u32 = 0x10;
-                let body = format!(
-                    "{e:#}\n\n\
-                     Double-click opens profile \"main\". \
-                     If that profile cannot be unlocked, leave its folder in place \
-                     (the keys stay in the OS keyring). Another profile:\n\
-                     ME55AGUI.exe --profile <name>"
-                );
+                // Never the raw error: it can hold the full profile path. That
+                // one goes to stderr, for a run with redirected output.
+                use ME55_messenger::core::start_failure;
+                let code = start_failure::classify(&e);
+                let body = format!("{}\n\nКод: {code}", start_failure::user_text(code));
                 let text: Vec<u16> = std::ffi::OsStr::new(&body)
                     .encode_wide()
                     .chain(std::iter::once(0))
                     .collect();
-                let title: Vec<u16> = std::ffi::OsStr::new("ME55 failed to start")
+                let title: Vec<u16> = std::ffi::OsStr::new("ME55 не запустился")
                     .encode_wide()
                     .chain(std::iter::once(0))
                     .collect();

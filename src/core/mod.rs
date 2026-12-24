@@ -3,6 +3,7 @@ mod node;
 mod profile;
 pub mod identity;
 pub mod runtime_owner;
+pub mod start_failure;
 pub mod transport_settings;
 pub mod voice_api;
 pub mod voice_pacing;

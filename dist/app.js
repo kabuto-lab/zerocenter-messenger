@@ -49,8 +49,12 @@ const transportProblems={policy_denied:'Адрес не разрешён выб�
 function policyName(policy){return policy==='https_only'?'Через веб':policy==='legacy'?'Прямое':'—';}
 function transportProblem(code){return transportProblems[code]||'Соединение пока недоступно. Повторите попытку.';}
 const runtimeProblems={node_failed:'Не удалось запустить узел. Проверьте способ соединения в профиле и повторите попытку.',node_panicked:'Узел неожиданно остановился. Повторите подключение.',node_stopped:'Узел остановлен. Повторите подключение.',not_started:'Узел ещё не запущен. Повторите подключение.'};
+// Codes of src/core/start_failure.rs. The node never sends the error text itself.
+const startReasons={profile_in_use:'Этот профиль уже открыт в другом окне ME55. Закройте его и повторите подключение.',database_newer:'Переписка уже обновлена более новой версией ME55, эта версия её не откроет. Установите последнюю версию.',identity_newer:'Профиль создан более новой версией ME55. Установите последнюю версию.',database_key_mismatch:'Ключ в хранилище системы не подходит к переписке этого профиля. Не удаляйте папку профиля.',identity_missing:'В профиле есть переписка, но нет файла личности. Верните его из копии. Не удаляйте папку профиля.',identity_damaged:'Файл личности повреждён. Верните его из копии. Не удаляйте папку профиля.',clock_moved_back:'Часы устройства отстают. Проверьте дату и время и повторите подключение.',settings_invalid:'Файл настроек соединения повреждён. Выберите способ соединения заново.',https_unsupported:'Эта сборка не умеет подключаться через веб. Выберите прямое соединение.',key_store_unavailable:'Системное хранилище ключей недоступно. Перезайдите в систему и повторите подключение.',launch_options:'Параметры запуска указаны неверно. Проверьте ярлык или команду.',disk_full:'На устройстве нет места. Освободите его и повторите подключение.',database_busy:'База переписки занята другой программой. Закройте её и повторите подключение.',database_damaged:'База переписки повреждена. Не удаляйте папку профиля.',database_error:'Не удалось открыть базу переписки. Повторите подключение.',profile_unreadable:'Нет доступа к папке профиля.',port_in_use:'Сетевой порт занят другой программой. Повторите подключение.'};
+function runtimeError(snap){return Object.hasOwn(startReasons,snap?.error_reason||'')?snap.error_reason:snap?.last_error||snap?.error_code||'';}
 function runtimeProblem(error){
   const text=String(error||'').trim();
+  if(Object.hasOwn(startReasons,text))return startReasons[text];
   if(runtimeProblems[text])return runtimeProblems[text];
   if(/^node command (?:send|reply) timed out$/.test(text))return'Узел не ответил вовремя. Повторите подключение.';
   if(/^node (?:command (?:reply closed \(node unavailable\)|channel closed)|unavailable: runtime generation changed)$/.test(text))return'Узел сейчас недоступен. Повторите подключение.';
@@ -479,10 +483,8 @@ async function snapshotOnce(){
 async function ensureNodeReady(){
   try{
     const snap=await invoke('ensure_node');state.runtime=snap;
-    if(snap&&snap.last_error)return snap.last_error;
-    if(snap&&snap.phase&&String(snap.phase).toLowerCase()==='failed'){
-      return snap.error_code||'node_failed';
-    }
+    if(snap&&String(snap.phase||'').toLowerCase()==='failed')return String(runtimeError(snap)||'node_failed');
+    if(snap&&snap.last_error)return String(snap.last_error);
     return '';
   }catch(e){
     return String(e&&e.message||e||'ensure_node failed');
@@ -491,8 +493,7 @@ async function ensureNodeReady(){
 async function runtimeHint(){
   try{
     const snap=await invoke('get_runtime_status');state.runtime=snap;
-    if(snap&&snap.last_error)return String(snap.last_error);
-    if(snap&&snap.error_code)return String(snap.error_code);
+    return String(runtimeError(snap));
   }catch{/* diagnostics are best-effort */}
   return '';
 }
@@ -545,7 +546,7 @@ function transportDetails(){
   const runtimeText={starting:'Запускается',running:'Работает',stopping:'Останавливается',stopped:'Остановлен',failed:'Не удалось запустить',desktop:'Работает'}[phase]||'Проверяем состояние';
   const active=status?policyName(status.transport_policy):'Пока не подтверждён';
   const switching=transportLocked();
-  const problem=switching?`<p class="explanation" role="status">Переключаем на «${esc(policyName(state.transport?.settings?.policy))}». Обычно это занимает до ${TRANSPORT_WAIT_SECONDS} секунд, выбор пока закрыт.</p>`:phase==='failed'?`<p class="form-error" role="status">${esc(runtimeProblem(state.error||state.runtime?.error_code||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
+  const problem=switching?`<p class="explanation" role="status">Переключаем на «${esc(policyName(state.transport?.settings?.policy))}». Обычно это занимает до ${TRANSPORT_WAIT_SECONDS} секунд, выбор пока закрыт.</p>`:phase==='failed'?`<p class="form-error" role="status">${esc(runtimeProblem(state.error||runtimeError(state.runtime)||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
   const routes=(status?.listen_addresses||[]).filter(address=>String(address).includes('/p2p-circuit'));
   return`<div class="detail-row"><span>Узел на устройстве</span><strong>${esc(runtimeText)}</strong></div><div class="detail-row"><span>Текущий способ соединения</span><strong>${esc(active)}</strong></div><div class="detail-row"><span>Доступных relay</span><strong>${status?.relay_reservations??'—'}</strong></div>${problem}${!switching&&status?.transport_policy==='https_only'&&status.transport_degraded?'<p class="explanation">Очередь сообщений сохранена. Повторим подключение «Через веб» без автоматического перехода на «Прямое».</p>':''}${routes.length?`<details class="theme-file"><summary>Активные relay-маршруты</summary>${routes.map(route=>`<div class="id-code">${esc(route)}</div>`).join('')}</details>`:''}`;
 }

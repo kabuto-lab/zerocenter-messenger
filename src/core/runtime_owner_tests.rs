@@ -190,6 +190,7 @@ async fn failure_requires_explicit_reacquire_and_preserves_generation_boundary()
         .await
         .unwrap();
     assert_eq!(failed.error_code, Some("node_failed"));
+    assert_eq!(failed.error_reason, Some("unknown"), "raw text must not leave the owner");
     let gen = failed.generation;
 
     tokio::time::sleep(Duration::from_millis(80)).await;

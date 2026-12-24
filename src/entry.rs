@@ -32,7 +32,16 @@ pub async fn run() -> Result<()> {
     // Parse CLI arguments. A double-click on ME55AGUI.exe supplies no
     // `--profile`, and clap would then open "default" — a legacy folder
     // whose at-rest DEK often does not match the working "main" profile.
-    let mut cli = Cli::parse();
+    let mut cli = match <Cli as clap::Parser>::try_parse() {
+        Ok(cli) => cli,
+        // ME55AGUI has no console: a mistyped shortcut would just vanish. The
+        // message goes to the log; the caller shows a dialog.
+        Err(error) if is_agui() && error.use_stderr() => {
+            eprintln!("{error}");
+            anyhow::bail!("invalid launch options");
+        }
+        Err(error) => error.exit(),
+    };
     if agui_launched_without_profile() {
         cli.profile = "main".to_string();
     }
@@ -456,7 +465,7 @@ async fn run_owned_gui(
     let factory: WorkerFactory = Arc::new(move |commands, events, ready| {
         let mut config = base_config.clone();
         let dek = dek.clone();
-        Box::pin(async move {
+        let worker = async move {
             let lock = ProfileLock::acquire(&config.data_dir)?;
             config.data_dir = lock.directory().to_path_buf();
             let settings = TransportSettings::for_start(&config.data_dir, explicit_transport)?;
@@ -466,7 +475,11 @@ async fn run_owned_gui(
             node.set_gui_event_sender(events);
             node.start().await?;
             let _ = ready.send(());
-            let result = P2PNode::run_with_commands(node, commands).await;
+            P2PNode::run_with_commands(node, commands).await
+        };
+        // Start-up errors as well: the window shows only a code from a fixed list.
+        Box::pin(async move {
+            let result = worker.await;
             if let Err(error) = &result { error!("GUI node failed: {error:#}"); }
             result
         })
@@ -558,14 +571,17 @@ fn parse_group_id_hex(s: &str) -> Result<[u8; 32]> {
 /// True when this process is `ME55AGUI` and the user did not pass
 /// `--profile` / `-p`. The console binary keeps clap's "default".
 fn agui_launched_without_profile() -> bool {
-    let is_agui = std::env::current_exe()
+    is_agui() && !args_set_profile(std::env::args().skip(1))
+}
+
+fn is_agui() -> bool {
+    std::env::current_exe()
         .ok()
         .and_then(|p| {
             p.file_stem()
                 .map(|s| s.to_string_lossy().eq_ignore_ascii_case("ME55AGUI"))
         })
-        .unwrap_or(false);
-    is_agui && !args_set_profile(std::env::args().skip(1))
+        .unwrap_or(false)
 }
 
 fn args_set_profile<I, S>(args: I) -> bool
