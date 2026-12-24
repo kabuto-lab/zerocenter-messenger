@@ -1,0 +1,61 @@
+/* Voice messages. Only existing Lumen / Orbit / custom-theme tokens are used. */
+.voice-button{height:44px;width:44px;flex:none;display:grid;place-items:center;border-radius:13px;color:var(--muted);transition:background-color .16s ease,color .16s ease}
+.voice-button svg{width:22px;height:22px}
+.voice-button:hover:not(:disabled){color:var(--ink);background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.voice-button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.voice-button.voice-danger,.voice-button.voice-danger:hover:not(:disabled){color:var(--error)}
+.voice-button.voice-primary,.voice-button.voice-primary:hover:not(:disabled){background:var(--accent);color:var(--accent-text)}
+body.theme-custom[data-world] .voice-button{border-radius:var(--theme-control-radius,12px)}
+
+/* The microphone replaces "send" while the text field is empty. */
+.composer .voice-mic{display:none}
+.composer.voice-empty .voice-mic{display:grid}
+.composer.voice-empty .send-button{display:none}
+.composer.voice-active{padding-left:8px}
+.composer.voice-active>:not(.voice-panel){display:none}
+
+.voice-panel{display:flex;align-items:center;gap:8px;flex:1;min-width:0;border-radius:13px;touch-action:pan-y;transform:translateX(var(--voice-swipe,0));user-select:none;-webkit-user-select:none}
+.voice-panel:focus{outline:none}
+.voice-panel.voice-swiping{opacity:.5}
+.voice-panel-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;line-height:1.4}
+.voice-timer{font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums}
+.voice-hint,.voice-target{font-size:11px;color:var(--muted)}
+.voice-target{display:none;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.voice-ending .voice-timer,.voice-ending .voice-hint{color:var(--warn)}
+.voice-dot{width:9px;height:9px;flex:none;border-radius:50%;background:var(--muted)}
+.voice-panel[data-phase=recording] .voice-dot{background:var(--error);animation:voice-pulse 1.4s ease-in-out infinite}
+@keyframes voice-pulse{50%{opacity:.35}}
+
+/* A live microphone stays visible while its chat is not on screen. */
+.voice-strip{position:fixed;z-index:20;left:50%;transform:translateX(-50%);top:12px;width:min(440px,calc(100vw - 24px));padding:8px;border-radius:18px;background:var(--control);color:var(--ink);box-shadow:0 12px 32px -12px #00000066,0 0 0 1px var(--line)}
+.voice-strip[hidden]{display:none}
+.voice-strip .voice-target{display:block}
+.voice-strip .voice-hint{display:none}
+/* Same status-bar allowance as .chat-header in messenger.css. */
+@media(max-width:760px){.voice-strip{top:max(56px,calc(env(safe-area-inset-top,0px) + 16px))}}
+
+.voice-tray{max-width:740px;margin:0 auto 10px;display:flex;flex-direction:column;gap:8px}
+.voice-note,.voice-item{border-radius:14px;padding:8px 8px 8px 14px;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.voice-note{display:flex;align-items:center;gap:8px;background:var(--warn-bg);color:var(--warn)}
+.voice-note-body{flex:1;min-width:0}
+.voice-note .secondary{margin-top:8px}
+.voice-note p,.voice-item p{margin:0;flex:1;min-width:0}
+.voice-note .voice-button{color:inherit}
+.voice-item{background:color-mix(in srgb,var(--ink) 6%,transparent);color:var(--muted)}
+.voice-item-text{padding-top:4px}
+.voice-item p.voice-failed{color:var(--error)}
+.voice-item-controls{display:flex;align-items:center;gap:4px;margin-left:-8px}
+.voice-item-controls .voice-player{flex:1;width:auto}
+
+/* About the height of a one-line text bubble, so decorating barely moves the list. */
+.bubble.voice-bubble{padding:0 16px 0 4px;min-height:48px;height:calc(26px + 1.6em);display:flex;align-items:center;white-space:normal}
+.voice-player{display:flex;align-items:center;gap:10px;min-width:0;width:min(250px,60vw)}
+.voice-play,.voice-play:hover:not(:disabled){color:var(--accent);background:none}
+.mine .voice-bubble .voice-play,.mine .voice-bubble .voice-play:hover:not(:disabled){color:inherit}
+.mine .voice-bubble .voice-play:focus-visible{outline-color:currentColor;outline-offset:-3px}
+.voice-player[data-phase=loading] .voice-play{opacity:.5}
+.voice-track{flex:1;min-width:40px;height:4px;border-radius:2px;overflow:hidden;background:color-mix(in srgb,currentColor 24%,transparent)}
+.voice-fill{display:block;height:100%;background:currentColor;transform:scaleX(0);transform-origin:left;transition:transform .25s linear}
+.voice-time{flex:none;font-size:11px;font-variant-numeric:tabular-nums}
+.voice-progress{font-size:10px;color:var(--muted)}
+@media(prefers-reduced-motion:reduce){.voice-dot,.voice-fill,.voice-button{animation:none!important;transition:none!important}}

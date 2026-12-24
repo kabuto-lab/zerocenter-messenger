@@ -4,6 +4,14 @@ use crate::network::PrekeyResponse;
 use crate::protocol::{EncryptedPayload, ProtocolMessage};
 
 impl MessageStore {
+    /// The owner says that it no longer has this key: ask for a new one before
+    /// the next X3DH. The generation floor stays.
+    pub fn forget_prekey_bundle(&self, peer: &[u8]) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM prekey_bundle_cache WHERE peer_id=?1", [peer])?;
+        Ok(())
+    }
+
     /// Remember a signed reply address from a durably accepted hello. This is
     /// not a capability bundle and cannot establish a new session or PQ suite.
     pub fn remember_return_prekey(
@@ -12,8 +20,19 @@ impl MessageStore {
         reference: &crate::protocol::prekey::SignedPrekeyRef,
         authored_at: i64,
     ) -> Result<()> {
-        reference.verify(&libp2p::PeerId::from_bytes(peer)?, authored_at)?;
         let tx = self.conn.unchecked_transaction()?;
+        self.remember_return_prekey_in(&tx, peer, reference, authored_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn remember_return_prekey_in(
+        &self,
+        tx: &rusqlite::Connection,
+        peer: &[u8],
+        reference: &crate::protocol::prekey::SignedPrekeyRef,
+        authored_at: i64,
+    ) -> Result<()> {
+        reference.verify(&libp2p::PeerId::from_bytes(peer)?, authored_at)?;
         let Some(mut anchor) = self.session_anchor(peer)? else {
             return Ok(());
         };
@@ -53,7 +72,6 @@ impl MessageStore {
                 self.encrypt_at_rest(&serde_json::to_vec(&anchor)?)
             ],
         )?;
-        tx.commit()?;
         Ok(())
     }
     pub fn return_prekey(

@@ -435,6 +435,12 @@ If all four pass, the sender PeerId is authenticated and the message proceeds th
 
 ---
 
+Voice parts (`kind = 4`) use the same chain, signature domain and AD; only the
+body encoding is binary (CRYPTO §12H). They pass the same epoch, roster and
+chain-identity checks (`group_dependency`) before anything is decrypted.
+
+---
+
 ## §25. Group membership state is only valid under founder Ed25519 signature (Phase 5)
 
 **Statement.** Three protocol points enforce the founder authority model:
@@ -626,6 +632,12 @@ outbox. DHT availability, session repair, simultaneous-init bursts beyond the
 first message and UI status presentation remain separate work. Exclusive profile
 ownership is enforced by §32. Receipts cannot be reconstructed for pre-upgrade history.
 
+Voice (kind 3 and 4, schema v11) keeps the rule per part: Applied means that this
+part, its receipt and the ratchet step are committed. The Applied of the last
+missing part additionally means that the whole file matched its SHA-256 and its
+container, and that the history row exists (§43). "Delivered" at the sender is
+the acknowledgement of every part.
+
 ---
 
 ## §32. One process owns a profile; identity replacement never truncates keys
@@ -705,6 +717,17 @@ Boundaries: P04 signed onboarding into an existing group and P05 automatic
 missing-state recovery are not implemented by P03. Old v3 group receivers do not
 produce the new group commit ACK; updated senders retain pending/failure rather
 than claiming delivery. DHT keeper durability and physical Android remain open.
+
+A refused voice part that opens the session is the one case in which the outer DR
+advances without its content being applied: the content is kept in the same commit
+or the sender encrypts it again (§43).
+
+Voice in a group (kind 4) does not go through `group_fanout`. The sender checks
+membership in every scheduling round, and the key or invitation queued for a
+member must be confirmed (or held by a keeper, on the keeper route) first. A
+part whose key is missing at the receiver is not buffered there: it answers
+RetryLater, asks for the missing state and keeps the ratchet where it was, so
+audio cannot use up the dependency quota of §38.
 
 ## 35. Optional local IPC bridge requires shell authentication (P14)
 
@@ -963,6 +986,108 @@ Tests cover concurrent duplicate publishers, page snapshots, restart, write/COMM
 failure, wrong Noise peer, forged ACK, schema/identity/DEK and row substitution.
 These are P11 storage/format tests; runtime cutover, two deployed keeper copies and
 application receive/ACK lifecycle require P12/P13. No full offline-delivery claim.
+
+## §43. Voice messages: bounded, whole or absent, and never in the way of texts
+
+**Assembly.** A recording is keyed by HMAC(chat, authenticated sender, voice_id);
+the sender chooses `voice_id`, so it is never a key by itself and never reaches
+the interface. Every part repeats the same description. A part with another
+description, and every part of a refused recording, gets `InvalidContent`. The
+first stored copy of a part wins. The last part commits atomically with the
+hash and container check, the history row, receipt, ratchet state and one-time
+prekey; a mismatch writes nothing but the mark of refusal. Unfinished recordings
+produce no history row and no event.
+
+**Limits against a hostile sender.** Size is one of three values, checked before
+allocation. At most 4 unfinished recordings per sender and 16 in all, 256 MiB of
+audio in all; the full size is reserved by the first part. Shares keep one sender
+from taking what the others need: received audio leaves 64 MiB for our own; one
+sender has 96 MiB, a stranger 8 MiB, strangers together 64 MiB and 8 unfinished
+recordings. A stranger is a sender we have neither named, nor written to, nor met
+in a group where we wrote; being written to changes nothing. Beyond a limit the
+answer is RetryLater and nothing changes; a part that opens a session is kept
+apart (below). 32 refusals are remembered per sender.
+
+Downloaded but unaccepted keeper records take at most 4 MiB, a quarter of that per
+sender, apart from the quota of texts. The sender with the fewest downloads goes
+first, so a long queue hides nobody. A record refused 4 times gives its room to
+others that wait and is downloaded again later. An answer that cannot change
+(content, membership, replaced session, outdated prekey) ends the record.
+
+At most 16 incoming streams are read at once, 2 per peer over all its connections;
+10 seconds of silence end a stream. After 3 failed connections in a row our parts
+go through a keeper, if there is one.
+
+**Rows.** At-rest AEAD does not bind its row (§11). Each frame carries `voice_id`
+and index and is decoded and compared with the description when it is read; the
+description is compared with the HMAC tag of its row; the whole file is hashed
+again before it is played. A swapped blob is an error, not somebody else's audio.
+
+**Deletion.** Triggers on `messages` and `group_messages` delete the recording
+with its history row in the same transaction, whether by expiry or by contact
+deletion. Deleting a contact also removes its unfinished recordings and, unlike
+texts, the recordings not sent yet. Of an unfinished incoming recording a mark
+without audio or description stays, so that its other parts are refused and the
+sender never sees "delivered" for a recording nobody has. A part that carries an
+unconfirmed session opening stays queued as ciphertext without its audio, because
+the peer could not open any later message without it; the same holds when its
+recording fails for good or its group changes.
+
+**Session openings.** A voice part may open the session. (1) The recipient keeps
+an authenticated session even if it refuses the recording, for now or for good.
+The ordinary ratchet step, the one-time prekey, the reply prekey and the opened
+part commit in one transaction; memory follows that commit and nothing else. The
+part waits under the at-rest AEAD until its envelope expires, outside the 256 MiB:
+4 MiB in all, 2 MiB for strangers, two parts per sender. Its answer is `Deferred`.
+The same bytes are known by their receipt tag before any decryption; they store
+the waiting part if there is room now, and otherwise write nothing. Without room
+to wait only the tag stays, and the answer `SessionReplaced` makes the sender
+encrypt the part again in the session it has just opened. Content refused for
+good leaves the tag and gets `InvalidContent`. At most 1024 tags without content
+are kept, those of strangers go first. None of these answers is an ACK, so the
+sender never sees "delivered" before the recording has the part. A keeper record
+is acknowledged only then. (2) Until the
+recipient answers, or, if it is away, until a keeper has the part, our texts for
+it are neither encrypted nor sent; a RetryLater meanwhile costs them no attempt.
+RetryLater does not prove that the recipient has the session, for it may have
+failed to store it; after three in a row texts stop waiting. Any other answer to
+the opening is remembered on disk; a confirmed later message or
+anything received in the session confirms the opening as well. (3) If the
+recipient turns out not to support voice, or reports an outdated prekey, an
+opening without any such sign is dropped together with its session, and the next
+message opens another one; an outdated prekey is fetched again first. A session
+the recipient is known to have is never dropped. A copy in a keeper is no such
+sign: a version without voice refuses schema 11, so it has none of our sessions.
+
+**Sending.** Prepared bytes are immutable and repeated exactly. A part is
+encrypted again only when its recipient can no longer open it: the session or
+its PQ policy was replaced, or the group epoch or our chain generation changed.
+The receiver keeps one copy whatever happens. Acknowledged parts stay done.
+Every path that repeats prepared bytes checks the PQ policy (§41) first. A part
+whose encryption replaced our group key waits until that key has been delivered.
+`outbox` ids are never reused: the migration to v11 moves the AUTOINCREMENT
+counter, since delivery rows outlive the queue.
+
+**Texts first.** Voice rows are invisible to the text queue and its mailbox
+import. A text not encrypted yet goes before the next part. Parts leave one at a
+time per recipient with a random pause of 1 to 3 seconds; keeper uploads,
+downloads and receipt questions do the same. A keeper that has given its receipt
+never gets the record again. In a keeper our voice takes at most 1.5 MiB per
+recipient and 3 MiB in all, under its quotas of 2 and 4 MiB, so that texts still
+fit. Copies of parts encrypted anew count until their recipient fetches them or
+they expire; a recording without room waits and says so. Of the 16 requests a
+keeper grants at once, voice leaves 6 to texts. A silent keeper holds the request
+slot of a text for 15 seconds, only that of a voice record for 60.
+
+**HttpsOnly.** Voice has no dialling of its own: it uses the existing swarm
+connections, relay dialling and trusted keeper routes, all behind §37 admission.
+
+**Logs.** The wire type prints only its length, and audio types have no `Debug`.
+
+**Tests.** `storage::store::voice::tests`, `core::node::voice::tests`,
+`network::voice::tests`, `tests/voice_e2e.rs`.
+
+---
 
 ## 2026-12-15 local hardening and API clarification
 

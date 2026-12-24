@@ -55,7 +55,7 @@ pub struct OfflineJob {
 impl MessageStore {
     pub fn mailbox_import_prepared(&self, limit: usize, now: i64) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
-        let mut select=tx.prepare("SELECT id,ciphertext,created_at+ttl,peer_id FROM outbox o WHERE is_wire_bytes=1
+        let mut select=tx.prepare("SELECT id,ciphertext,created_at+ttl,peer_id FROM outbox o WHERE is_wire_bytes=1 AND kind<3
             AND NOT EXISTS(SELECT 1 FROM mailbox_jobs j WHERE j.source_kind=0 AND j.source_id=o.id) ORDER BY id LIMIT ?1")?;
         let rows = select
             .query_map([limit.min(128) as i64], |r| {
@@ -195,6 +195,9 @@ impl MessageStore {
                 [candidate],
             )?;
             let source = candidate_body.source_id;
+            if candidate_body.source_kind == 0 && self.voice_ack_in(&tx, source)? {
+                continue;
+            }
             if candidate_body.source_kind == 1 {
                 tx.execute(
                     "UPDATE mailbox_drops SET acknowledged_at=?2 WHERE id=?1",
@@ -484,48 +487,56 @@ impl MessageStore {
         now: i64,
         limit: usize,
     ) -> Result<Vec<OfflineJob>> {
-        let mut select=self.conn.prepare("SELECT id FROM mailbox_jobs WHERE state='queued' AND expires_at>?1 AND next_attempt<=?1 ORDER BY next_attempt,id LIMIT ?2")?;
+        let mut select=self.conn.prepare("SELECT id FROM mailbox_jobs WHERE state='queued' AND expires_at>?1 AND next_attempt<=?1
+            AND NOT EXISTS(SELECT 1 FROM voice_outbox v WHERE source_kind=0 AND v.outbox_id=source_id) ORDER BY next_attempt,id LIMIT ?2")?;
         let ids = select
             .query_map(params![now, limit.min(128) as i64], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(select);
         let mut out = Vec::new();
         for id in ids {
-            let attempt = (|| -> Result<OfflineJob> {
-                let mut body = self.load_offline_body(id)?;
-                let record = match &body.content {
-                    Content::Signed { record } => record.clone(),
-                    Content::Wire { wire } => {
-                        MailboxRecord::with_deadline(wire.clone(), key, now, body.expires_at)?
-                    }
-                    Content::RequiresResend => anyhow::bail!("offline job requires resend"),
-                };
-                record.validate(now, Some(&key.public().to_peer_id().to_bytes()))?;
-                if matches!(body.content, Content::Wire { .. }) {
-                    body.content = Content::Signed {
-                        record: record.clone(),
-                    };
-                    self.conn.execute(
-                        "UPDATE mailbox_jobs SET body=?2 WHERE id=?1",
-                        params![id, self.encrypt_at_rest(&encode(&body)?)],
-                    )?;
-                }
-                Ok(OfflineJob {
-                    id,
-                    source_kind: body.source_kind,
-                    source_id: body.source_id,
-                    expires_at: body.expires_at,
-                    suite: body.suite,
-                    record,
-                })
-            })();
-            match attempt {
+            match self.mailbox_signed_job(id, key, now) {
                 Ok(job) => out.push(job),
                 Err(e) if e.downcast_ref::<rusqlite::Error>().is_some() => return Err(e),
                 Err(_) => self.mailbox_job_error(id, "offline_job_invalid", true)?,
             }
         }
         Ok(out)
+    }
+
+    /// One job with its signed record, whatever its schedule.
+    pub fn mailbox_signed_job(
+        &self,
+        id: i64,
+        key: &libp2p::identity::Keypair,
+        now: i64,
+    ) -> Result<OfflineJob> {
+        let mut body = self.load_offline_body(id)?;
+        let record = match &body.content {
+            Content::Signed { record } => record.clone(),
+            Content::Wire { wire } => {
+                MailboxRecord::with_deadline(wire.clone(), key, now, body.expires_at)?
+            }
+            Content::RequiresResend => anyhow::bail!("offline job requires resend"),
+        };
+        record.validate(now, Some(&key.public().to_peer_id().to_bytes()))?;
+        if matches!(body.content, Content::Wire { .. }) {
+            body.content = Content::Signed {
+                record: record.clone(),
+            };
+            self.conn.execute(
+                "UPDATE mailbox_jobs SET body=?2 WHERE id=?1",
+                params![id, self.encrypt_at_rest(&encode(&body)?)],
+            )?;
+        }
+        Ok(OfflineJob {
+            id,
+            source_kind: body.source_kind,
+            source_id: body.source_id,
+            expires_at: body.expires_at,
+            suite: body.suite,
+            record,
+        })
     }
 
     pub fn mailbox_record_replica(

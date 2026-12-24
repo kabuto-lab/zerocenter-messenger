@@ -70,12 +70,23 @@ impl MessageStore {
         now: i64,
         limit: usize,
     ) -> Result<Vec<FetchTask>> {
+        self.mailbox_due_fetches_of(recipient, now, limit, None)
+    }
+    /// `bulk`: records of a voice size, which are downloaded one at a time, or
+    /// everything else. The size is only a hint: the parser decides.
+    pub fn mailbox_due_fetches_of(
+        &self,
+        recipient: &[u8],
+        now: i64,
+        limit: usize,
+        bulk: Option<bool>,
+    ) -> Result<Vec<FetchTask>> {
         let mut select = self.conn.prepare(
             "SELECT keeper_tag,db_epoch,sequence,record_tag,expires_at,body FROM mailbox_fetch
             WHERE state IN ('pending','deferred') AND expires_at>?1 AND next_attempt<=?1
-            ORDER BY (state='deferred') DESC,next_attempt,sequence LIMIT ?2",
+            AND (?3 IS NULL OR bulk=?3) ORDER BY (state='deferred') DESC,next_attempt,sequence LIMIT ?2",
         )?;
-        let rows = select.query_map(params![now, limit.min(128) as i64], Self::fetch_row)?;
+        let rows = select.query_map(params![now, limit.min(128) as i64, bulk], Self::fetch_row)?;
         let mut tasks = Vec::new();
         for row in rows {
             let (key, body) = self.decode_fetch(row?)?;
@@ -90,6 +101,101 @@ impl MessageStore {
             });
         }
         Ok(tasks)
+    }
+    /// Voice records that can be worked on now. `local`: already downloaded and
+    /// refused for the moment. Otherwise records to download, only of senders
+    /// with room left for them. The sender we have downloaded the fewest records
+    /// of goes first, so that a long queue of one does not hide the others.
+    pub fn voice_due_fetches(
+        &self,
+        recipient: &[u8],
+        now: i64,
+        limit: usize,
+        local: bool,
+    ) -> Result<Vec<FetchTask>> {
+        let mut select = self.conn.prepare(
+            "WITH held AS (SELECT sender_tag AS sender,sum(length(body)) AS bytes FROM mailbox_fetch
+                WHERE bulk=1 AND state='deferred' GROUP BY sender_tag),
+             tried AS (SELECT sender_tag AS sender,sum(attempts>0) AS n FROM mailbox_fetch
+                WHERE bulk=1 GROUP BY sender_tag),
+             due AS (SELECT *,(SELECT n FROM tried WHERE sender IS sender_tag)
+                +row_number() OVER (PARTITION BY sender_tag ORDER BY next_attempt,sequence) AS turn
+                FROM mailbox_fetch WHERE bulk=1 AND expires_at>?1 AND next_attempt<=?1
+                AND CASE WHEN ?3 THEN state='deferred' ELSE state='pending'
+                    AND coalesce((SELECT bytes FROM held WHERE sender=sender_tag),0)<?5
+                    AND coalesce((SELECT sum(bytes) FROM held),0)<?4 END)
+             SELECT keeper_tag,db_epoch,sequence,record_tag,expires_at,body FROM due
+             ORDER BY turn,next_attempt,sequence LIMIT ?2",
+        )?;
+        let rows = select.query_map(
+            params![
+                now,
+                limit.min(128) as i64,
+                local,
+                voice::MAX_HELD_FETCH_BYTES,
+                voice::MAX_HELD_FETCH_BYTES / 4
+            ],
+            Self::fetch_row,
+        )?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            let (key, body) = self.decode_fetch(row?)?;
+            ensure!(
+                body.recipient == recipient,
+                "fetch recipient differs from active identity"
+            );
+            tasks.push(FetchTask {
+                key,
+                entry: body.entry,
+                record: body.record,
+            });
+        }
+        Ok(tasks)
+    }
+    /// Downloads wait for room: put back the record that has been refused most
+    /// often. It is downloaded again later. Returns false if none was refused
+    /// often enough, or if nothing waits for the room.
+    pub fn voice_fetch_make_room(&self, now: i64) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let row = tx
+            .query_row(
+                "WITH held AS (SELECT sender_tag AS sender,sum(length(body)) AS bytes FROM mailbox_fetch
+                    WHERE bulk=1 AND state='deferred' GROUP BY sender_tag),
+                 waiting AS (SELECT DISTINCT sender_tag AS sender FROM mailbox_fetch
+                    WHERE bulk=1 AND state='pending' AND expires_at>?1 AND next_attempt<=?1)
+                 SELECT keeper_tag,db_epoch,sequence,record_tag,expires_at,body FROM mailbox_fetch
+                 WHERE bulk=1 AND state='deferred' AND attempts>=?2 AND EXISTS(SELECT 1 FROM waiting)
+                 AND ((SELECT sum(bytes) FROM held)>=?3
+                    OR (sender_tag IN (SELECT sender FROM waiting)
+                        AND (SELECT bytes FROM held WHERE sender=sender_tag)>=?4))
+                 ORDER BY (SELECT bytes FROM held WHERE sender=sender_tag) DESC,attempts DESC,sequence LIMIT 1",
+                params![
+                    now,
+                    voice::REFUSALS_BEFORE_PUT_BACK,
+                    voice::MAX_HELD_FETCH_BYTES,
+                    voice::MAX_HELD_FETCH_BYTES / 4
+                ],
+                Self::fetch_row,
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let (key, mut body) = self.decode_fetch(row)?;
+        body.record = None;
+        tx.execute(
+            "UPDATE mailbox_fetch SET body=?4,state='pending',next_attempt=min(expires_at,?5)
+             WHERE keeper_tag=?1 AND db_epoch=?2 AND record_tag=?3",
+            params![
+                self.keeper_index(&key.keeper),
+                &key.epoch[..],
+                key.tag,
+                self.encrypt_at_rest(&encode(&body)?),
+                now.saturating_add(voice::PUT_BACK_SECS)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
     pub fn mailbox_fetch_attempt(&self, key: &FetchKey, now: i64) -> Result<bool> {
         let tx = self.conn.unchecked_transaction()?;
@@ -145,6 +251,12 @@ impl MessageStore {
         if terminal {
             tx.execute("UPDATE mailbox_fetch SET state='rejected' WHERE keeper_tag=?1 AND db_epoch=?2 AND record_tag=?3",
             params![self.keeper_index(&key.keeper),&key.epoch[..],key.tag])?;
+            // A refused voice record would otherwise hold its room until expiry.
+            if crate::protocol::voice::TIERS.iter().any(|t| t.wire == body.entry.wire_len as usize) {
+                body.record = None;
+                tx.execute("UPDATE mailbox_fetch SET body=?4 WHERE keeper_tag=?1 AND db_epoch=?2 AND record_tag=?3",
+                    params![self.keeper_index(&key.keeper),&key.epoch[..],key.tag,self.encrypt_at_rest(&encode(&body)?)])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -178,9 +290,12 @@ impl MessageStore {
             .as_ref()
             .ok_or_else(|| anyhow!("no fetched record"))?;
         record.validate(now, None)?;
-        let envelope: crate::protocol::ProtocolMessage = serde_json::from_slice(&record.wire)?;
-        let payload = crate::protocol::EncryptedPayload::from_bytes(&envelope.payload)?;
-        let receipt = self.dm_receipt_tag(&record.sender, &record.recipient, &payload.to_bytes()?);
+        let (envelope, payload) = crate::protocol::voice::open_wire(&record.wire)?;
+        let receipt = self.dm_receipt_tag(
+            &record.sender,
+            &record.recipient,
+            &crate::protocol::voice::receipt_payload(&payload)?,
+        );
         let expiry = envelope
             .timestamp
             .checked_add(envelope.ttl)

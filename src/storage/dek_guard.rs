@@ -57,6 +57,9 @@ impl MessageStore {
             ("mailbox_fetch", "body"),
             ("mailbox_ack_intents", "body"),
             ("mailbox_cursors", "body"),
+            ("voice_files", "body"),
+            ("voice_chunks", "body"),
+            ("voice_targets", "body"),
         ] {
             if !self.table_exists(table)? {
                 continue;

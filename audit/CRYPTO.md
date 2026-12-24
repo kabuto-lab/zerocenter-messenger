@@ -377,6 +377,7 @@ blob = u8(AT_REST_VERSION = 1)
 - `ratchet_sessions.state_blob` — serialized RatchetState (contains current chain keys + root key + skipped MKs).
 - `my_otpks.x25519_priv` — one-time prekey private bytes.
 - `outbox.ciphertext` — unprepared outgoing plaintexts or prepared immutable wire bytes.
+- `voice_files.body`, `voice_chunks.body`, `voice_chunks.group_body`, `voice_targets.body` (schema v11) — description, chat and sender of a recording, its frames with audio, the group ciphertext of each frame, the recipient PeerId. The same v1 blob format and empty AAD; see INVARIANTS §43 for how a row swap is detected. `voice_kept_openings.body` — receipt tag and opened part of a refused session opening, until its envelope expires. `voice_keeper_use.body` — recipient and drop id of a record of ours that a keeper still holds.
 
 ### 10.4 What's NOT encrypted at rest
 
@@ -385,6 +386,7 @@ blob = u8(AT_REST_VERSION = 1)
 - `contacts.public_key` (public by definition).
 - `prekeys_seen.x25519_pub` / `.signature` (public).
 - Timestamps and TTLs.
+- For recordings: number of parts, stored size, per-recipient part masks, delivery state, whether the sender was a stranger, size and expiry of our records in each keeper. `voice_tag`, `chat_tag`, `sender_tag` and `source_tag` are HMAC-SHA256 under the DEK through the existing `repair_index` construction with the purposes `voice-file`, `voice-chat`, `voice-sender`, `voice-group-part`; these are local index labels, never sent and never used as keys.
 
 ### 10.5 Durable DM receipts (schema v3)
 
@@ -515,6 +517,8 @@ The construction is layered on top of the existing 1:1 Double Ratchet (`§8`): b
 kind = 0  — text DM (default; backward-compatible — pre-Phase-5 senders omit the field, recipients default it to 0).
 kind = 1  — GroupControl  (cbor-or-json — currently json; see §12.4).
 kind = 2  — GroupMessageEnvelope (§12.5).
+kind = 3  — one part of a voice message, DM (§12H).
+kind = 4  — one part of a voice message, group sender chain (§12H).
 ```
 
 `#[serde(default)]` + `skip_serializing_if = "is_zero_u8"` keeps the wire bytes byte-identical for kind=0, so a non-Phase-5 peer still parses our text DMs and we still parse theirs. The discriminator is read AFTER ratchet-decrypt and routed in `src/core/node.rs::dispatch_decrypted_content`.
@@ -675,6 +679,7 @@ group_members     ((group_id, peer_id) PK, joined_at)                        -- 
 my_sender_keys    (group_id PK, state_blob AEAD, updated_at)                 -- SECRET — chain state
 their_sender_keys ((group_id, peer_id) PK, state_blob AEAD, updated_at)      -- SECRET — chain state
 group_messages    (id PK, group_id, sender, ciphertext AEAD, ts, ttl)        -- decrypted plaintext history
+voice_chain_use   (group_id PK, gen, used)                                   -- voice indexes in the current generation (schema v11)
 ```
 
 PeerId columns stay in clear (same query-efficiency-over-metadata-privacy trade-off as §6 / §10). The chain state blobs use the same `encrypt_at_rest` AEAD as `ratchet_sessions.state_blob`.
@@ -1084,6 +1089,56 @@ refresh commit time for the same record after keeper restore without extending
 retention. Full application catch-up/commit ACK remains P13; physical retention
 acceptance remains P24. Binary rollback preserves current ratchet/profile data;
 an advanced schema requires a compatible roll-forward, never a stale DB reset.
+
+## 12H. Voice messages (kind 3 and 4)
+
+Format and limits: `src/protocol/voice.rs`; decisions: `plans/VOICE_MESSAGES/reports/V0_ADR.md`.
+
+No primitive, KDF, signature domain or AD layout is new. A part is a fixed
+binary frame (`VoiceInfo`, index, length, audio, zero padding) that takes the
+place of the text plaintext:
+
+- **kind=3:** frame → Double Ratchet (§8) → `EncryptedPayload` with `ad_ver=2`.
+  `associated_data_v2` already covers `kind`, so a part cannot be relabelled as
+  a text or the reverse.
+- **kind=4:** frame → own sender chain, `encrypt_v2` under `ME55-group-msg-v2`
+  and `build_group_ad_v2` (§12.3) → binary group body → Double Ratchet as above.
+  All parts of a recording are encrypted once; every member gets the same body.
+
+Only the encoding differs: the payload is binary instead of JSON and the outer
+JSON envelope is padded with spaces to exactly 16384, 49152 or 122880 bytes.
+The signed or sealed envelope of §5 covers the binary payload bytes. Padding
+inside the frame is covered by the AEAD; padding outside must be spaces, any
+other byte is refused. Kinds 3 and 4 in the older JSON payload are refused with
+`InvalidContent` before decryption, so a ciphertext has one accepted encoding.
+
+The replay receipt (§10.5) of a part hashes the binary payload
+(`voice::receipt_payload`) under the same domain. Text receipts are unchanged.
+
+**Chain use.** A member without voice support never opens kind 4, so every voice
+index is a gap for it, and `ReceiverChain` refuses gaps above 1000. The sender
+replaces its chain by the ordinary rotation of §12.6 after 500 voice indexes as
+soon as no text of the old generation is unconfirmed, and always before the
+count passes 900. The check also runs before a text (`voice_rotation_due`).
+
+**A refused session opening.** A part may carry the X3DH hello of §7. If the
+recipient cannot store its content now, it still commits the session. The ratchet
+itself is not touched: the ordinary decryption spends the message key, and the
+opened part is stored in `voice_kept_openings` under the at-rest AEAD (§11) in
+the transaction that saves the session, the reply prekey and the consumed one-time
+prekey. Its row is named by the receipt tag of §10.5 (HMAC under the DEK, same
+domain), which the body repeats, so that a swapped row is an error. The identical
+ciphertext is recognised by that tag and never decrypted again. A failed
+authentication changes nothing. Limits and answers: INVARIANTS §43.
+
+**What an observer sees.** A keeper and the recipient's network see `kind` (it
+was never encrypted), one of three sizes and the number of parts, hence an
+approximate length. A relay sees only Noise traffic. The content, the exact
+length, the duration label and `voice_id` are inside the ratchet ciphertext.
+
+**Capability.** Support is the protocol name `/ME55/voice-message/1.0.0` in an
+Identify message authenticated by Noise, or a valid recording from that peer. A
+peer without it gets an ordinary text (kind 0); voice is not encrypted for it.
 
 ## 13. Random number generation
 

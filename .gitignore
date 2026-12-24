@@ -9,6 +9,8 @@
 /PUB/**/*.aab
 /PUB/**/*.zip
 /PUB/**/*.msi
+/PUB/VOICE/**/*.exe
+/PUB/VOICE/**/*.apk
 **/*.rs.bk
 # NOTE: Cargo.lock is committed for binary crates (reproducible builds).
 

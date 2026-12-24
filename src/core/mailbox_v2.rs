@@ -7,13 +7,32 @@ use crate::protocol::mailbox::{
 pub(super) struct PendingRpc {
     pub(super) request: MailboxRequest,
     pub(super) work: MailboxWork,
+    pub(super) sent: std::time::Instant,
 }
+impl PendingRpc {
+    pub(super) fn new(request: MailboxRequest, work: MailboxWork) -> Self {
+        Self {
+            request,
+            work,
+            sent: std::time::Instant::now(),
+        }
+    }
+}
+
+/// How long anything but a voice record may occupy a request slot. The protocol
+/// itself waits longer, because a voice record needs it on a slow uplink.
+const TEXT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) enum MailboxWork {
     Sender(i64),
     List,
     Fetch(crate::storage::FetchKey),
     Ack(crate::storage::AckTask),
+    /// Any keeper request of the voice scheduler, see `voice.rs`.
+    Voice(super::voice::VoiceRpc),
+    VoiceFetch(crate::storage::FetchKey),
+    /// Whether the copy of this job has been picked up, see `voice.rs`.
+    VoiceRoom(i64),
 }
 
 impl P2PNode {
@@ -62,7 +81,17 @@ impl P2PNode {
             .collect())
     }
 
+    /// A silent keeper must not hold the slots of texts as long as it may hold
+    /// the one of a voice record. A late answer is ignored.
+    pub(super) fn expire_mailbox_requests(&mut self) {
+        self.inflight_mailbox.retain(|_, rpc| {
+            matches!(rpc.work, MailboxWork::Voice(_) | MailboxWork::VoiceFetch(_))
+                || rpc.sent.elapsed() < TEXT_REQUEST_TIMEOUT
+        });
+    }
+
     pub(super) fn maintain_mailbox_sender(&mut self, swarm: &mut Swarm<Behaviour>) {
+        self.expire_mailbox_requests();
         if self.inflight_mailbox.len() >= 16 {
             return;
         }
@@ -136,13 +165,9 @@ impl P2PNode {
                         .behaviour_mut()
                         .mailbox
                         .send_request(&peer, request.clone());
-                    self.inflight_mailbox.insert(
-                        id,
-                        PendingRpc {
-                            request,
-                            work: MailboxWork::Sender(job.id),
-                        },
-                    );
+                    self.voice.keeper_asked(peer);
+                    self.inflight_mailbox
+                        .insert(id, PendingRpc::new(request, MailboxWork::Sender(job.id)));
                 }
             }
             if self.inflight_mailbox.len() >= 16 {
@@ -162,10 +187,21 @@ impl P2PNode {
             return;
         };
         let now = unix_seconds_now();
-        if response
+        let valid = response
             .verify(&pending.request, &peer.to_bytes(), now)
-            .is_err()
-        {
+            .is_ok();
+        if let MailboxWork::Voice(rpc) = pending.work {
+            self.voice_keeper_answer(swarm, peer, rpc, valid.then_some(response.body));
+            return;
+        }
+        if let MailboxWork::VoiceRoom(job_id) = pending.work {
+            self.voice_room_answer(peer, job_id, valid.then_some(response.body));
+            return;
+        }
+        if matches!(pending.work, MailboxWork::VoiceFetch(_)) {
+            self.voice_fetch_finished();
+        }
+        if !valid {
             return;
         }
         let Some(store) = &self.message_store else {
@@ -219,9 +255,20 @@ impl P2PNode {
             } => {
                 self.accept_mailbox_response(swarm, peer, request_id, response);
                 self.maintain_mailbox_receiver(swarm);
+                // A new page may list voice records.
+                self.voice.wake_now();
             }
-            request_response::Event::OutboundFailure { request_id, .. } => {
-                self.inflight_mailbox.remove(&request_id);
+            request_response::Event::OutboundFailure { peer, request_id, .. } => {
+                match self.inflight_mailbox.remove(&request_id).map(|rpc| rpc.work) {
+                    Some(MailboxWork::Voice(rpc)) => {
+                        self.voice_keeper_answer(swarm, peer, rpc, None)
+                    }
+                    Some(MailboxWork::VoiceRoom(job_id)) => {
+                        self.voice_room_answer(peer, job_id, None)
+                    }
+                    Some(MailboxWork::VoiceFetch(_)) => self.voice_fetch_finished(),
+                    _ => {}
+                }
             }
             event => self.handle_mailbox_request(swarm, event),
         }

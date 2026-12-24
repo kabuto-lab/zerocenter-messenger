@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
@@ -15,8 +17,18 @@ class MainActivity : TauriActivity() {
     private const val REQ_POST_NOTIFICATIONS = 1001
   }
 
+  // A field, not created later: it registers a permission launcher.
+  private val voice = VoiceController(this)
+  private lateinit var wryChromeClient: RustWebChromeClient
+
   override fun onWebViewCreate(webView: WebView) {
     webView.addJavascriptInterface(ThemeShareBridge(this), "ME55Theme")
+    voice.attach(webView)
+    // wry installs its own client right after this callback, within the same
+    // main-loop message, and starts loading the page in later ones.
+    Handler(Looper.getMainLooper()).post {
+      if (!isDestroyed) webView.webChromeClient = VoiceChromeClient(wryChromeClient, voice)
+    }
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,6 +43,10 @@ class MainActivity : TauriActivity() {
 
     super.onCreate(savedInstanceState)
 
+    // WebView.getWebChromeClient() needs API 26, so the wrapper gets an
+    // instance of its own; it registers launchers and must exist before start.
+    wryChromeClient = RustWebChromeClient(this)
+
     try {
       NodeRuntime.ensureLoaded(this)
       NodeRuntime.acquireActivity(this)
@@ -44,6 +60,7 @@ class MainActivity : TauriActivity() {
 
   override fun onStart() {
     super.onStart()
+    voice.onStart()
     startME55Service(ME55Service.ACTION_UI_VISIBLE)
     try {
       NodeRuntime.acquireActivity(this)
@@ -52,6 +69,8 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onStop() {
+    // First, so that the page can still close its recorder.
+    voice.onStop()
     // UI no longer visible: Service keeps the only lease with a 10-minute budget.
     try {
       NodeRuntime.releaseActivity()
@@ -59,6 +78,11 @@ class MainActivity : TauriActivity() {
     }
     startME55Service(ME55Service.ACTION_UI_HIDDEN)
     super.onStop()
+  }
+
+  override fun onDestroy() {
+    voice.onDestroy()
+    super.onDestroy()
   }
 
   private fun startME55Service(action: String) {

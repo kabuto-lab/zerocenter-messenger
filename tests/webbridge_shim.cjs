@@ -45,6 +45,13 @@ function shell(authenticatedBootstrap = true) {
   socket.receive({id: socket.sent[1].id, ok: true, result: 'test-peer'});
   assert.equal(await result, 'test-peer');
 
+  // Voice: options meant for Tauri are ignored and the largest part fits one request.
+  const part = app.invoke('voice_upload_part', {client_id: 'f'.repeat(32), index: 23, bytes_b64: 'A'.repeat(60000)}, {headers: {'me55-voice': 'x'}});
+  assert.deepEqual(Object.keys(socket.sent[2]).sort(), ['id', 'method', 'params']);
+  assert.ok(JSON.stringify(socket.sent[2]).length <= 64 * 1024);
+  socket.receive({id: socket.sent[2].id, ok: false, error: 'synthetic'});
+  await assert.rejects(part, /synthetic/);
+
   const reconnect = shell();
   const first = reconnect.sockets[0];
   first.onopen();

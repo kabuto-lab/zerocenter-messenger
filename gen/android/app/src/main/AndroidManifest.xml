@@ -12,6 +12,12 @@
     <!-- Allow short wake-locks so the node can finish receiving while dozing. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Voice messages: asked at runtime on the first tap of the microphone.
+         Chromium opens an input device only with both permissions held. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 

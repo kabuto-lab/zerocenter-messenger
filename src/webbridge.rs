@@ -18,6 +18,8 @@
 //!
 //! `method` names and `params` keys match the Tauri commands one-for-one
 //! (both camelCase — as the webview sends — and snake_case are accepted).
+//! The one exception is `send_voice_message`: a recording does not fit into one
+//! request, so it is uploaded in parts, see `webbridge_voice.rs`.
 //!
 //! ## Scope / security
 //!
@@ -44,10 +46,15 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use crate::core::{GuiEvent, NodeCommand};
+use crate::voice_ipc;
 
 #[path = "webbridge_auth.rs"]
 mod auth;
 use auth::BridgeAuth;
+
+#[path = "webbridge_voice.rs"]
+mod voice;
+use voice::Uploads;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -77,6 +84,11 @@ pub async fn serve(
                     GuiEvent::GroupMessageReceived { group_id, sender } => json!({
                         "event": "group-msg-received",
                         "payload": { "group_id": group_id, "sender": sender }
+                    }),
+                    GuiEvent::VoiceProgress { client_id, voice_id, sent_parts, total_parts } => json!({
+                        "event": "voice-send-progress",
+                        "payload": { "client_id": client_id, "voice_id": voice_id,
+                            "sent_parts": sent_parts, "total_parts": total_parts }
                     }),
                 };
                 // Err just means no clients are connected yet; drop it.
@@ -135,8 +147,10 @@ async fn handle_conn(
     let (mut write, mut read) = ws.split();
     let mut window = tokio::time::Instant::now();
     let mut requests = 0_u32;
+    let mut uploads = Uploads::default();
 
     loop {
+        let upload_deadline = uploads.next_deadline();
         tokio::select! {
             incoming = read.next() => {
                 let Some(msg) = incoming else { break };
@@ -147,7 +161,7 @@ async fn handle_conn(
                         }
                         requests += 1;
                         anyhow::ensure!(requests <= 64, "bridge request rate exceeded");
-                        let resp = tokio::time::timeout(Duration::from_secs(5), dispatch(&cmd_tx, &txt)).await?;
+                        let resp = tokio::time::timeout(Duration::from_secs(5), dispatch(&cmd_tx, &mut uploads, &txt)).await?;
                         anyhow::ensure!(resp.len() <= MAX_RESPONSE_BYTES, "bridge response limit exceeded");
                         write.send(Message::Text(resp)).await?;
                     }
@@ -159,6 +173,10 @@ async fn handle_conn(
                     }
                     _ => {}
                 }
+            }
+            // An abandoned upload must not wait for the next request to be freed.
+            _ = tokio::time::sleep_until(upload_deadline.unwrap_or(window)), if upload_deadline.is_some() => {
+                uploads.expire(tokio::time::Instant::now());
             }
             evt = evt_rx.recv() => {
                 match evt {
@@ -178,7 +196,7 @@ async fn handle_conn(
 mod tests;
 
 /// Parse one request frame and return the serialized response frame.
-async fn dispatch(cmd_tx: &mpsc::Sender<NodeCommand>, txt: &str) -> String {
+async fn dispatch(cmd_tx: &mpsc::Sender<NodeCommand>, uploads: &mut Uploads, txt: &str) -> String {
     let req: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
         Err(e) => return json!({ "id": Value::Null, "ok": false, "error": format!("bad json: {e}") }).to_string(),
@@ -187,7 +205,17 @@ async fn dispatch(cmd_tx: &mpsc::Sender<NodeCommand>, txt: &str) -> String {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    match handle_method(cmd_tx, method, &params).await {
+    let now = tokio::time::Instant::now();
+    let result = match method {
+        "voice_upload_begin" => uploads.begin(&params, now),
+        "voice_upload_part" => uploads.part(&params, now),
+        "voice_upload_finish" => match uploads.finish(&params, now) {
+            Ok(voice) => query_result(cmd_tx, |reply| NodeCommand::SendVoiceStored(voice, reply)).await,
+            Err(e) => Err(e),
+        },
+        _ => handle_method(cmd_tx, method, &params).await,
+    };
+    match result {
         Ok(result) => json!({ "id": id, "ok": true, "result": result }).to_string(),
         Err(e) => json!({ "id": id, "ok": false, "error": e }).to_string(),
     }
@@ -232,6 +260,18 @@ where
     let (tx, rx) = oneshot::channel();
     cmd_tx.send(build(tx)).await.map_err(|e| e.to_string())?;
     let val = rx.await.map_err(|e| e.to_string())?;
+    serde_json::to_value(val).map_err(|e| e.to_string())
+}
+
+/// Like [`query`] for commands whose reply can itself be an error.
+async fn query_result<T, F>(cmd_tx: &mpsc::Sender<NodeCommand>, build: F) -> Result<Value, String>
+where
+    T: serde::Serialize,
+    F: FnOnce(oneshot::Sender<Result<T, String>>) -> NodeCommand,
+{
+    let (tx, rx) = oneshot::channel();
+    cmd_tx.send(build(tx)).await.map_err(|e| e.to_string())?;
+    let val = rx.await.map_err(|e| e.to_string())??;
     serde_json::to_value(val).map_err(|e| e.to_string())
 }
 
@@ -307,6 +347,18 @@ async fn handle_method(
             let (reply, response) = oneshot::channel();
             cmd_tx.send(NodeCommand::GroupSendStored(gid, content, reply)).await.map_err(|e| e.to_string())?;
             response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
+        }
+
+        "get_voice_blob" => {
+            let id = voice_ipc::parse_voice_id(pstr(params, &["voiceId", "voice_id"])?)?;
+            let (reply, response) = oneshot::channel();
+            cmd_tx.send(NodeCommand::QueryVoiceBlob(id, reply)).await.map_err(|e| e.to_string())?;
+            let blob = response.await.map_err(|e| e.to_string())??;
+            Ok(json!({ "mime": blob.codec.mime(), "bytes_b64": voice_ipc::base64_encode(&blob.bytes) }))
+        }
+        "retry_voice" => {
+            let id = voice_ipc::parse_voice_id(pstr(params, &["voiceId", "voice_id"])?)?;
+            query_result(cmd_tx, |reply| NodeCommand::RetryVoice(id, reply)).await
         }
 
         "add_contact" => {

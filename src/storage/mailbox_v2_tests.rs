@@ -94,7 +94,7 @@ fn v10_migration_keeps_exact_wire_expiry_unknown_suite_and_invalid_legacy_source
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        10
+        11
     );
     let jobs = store.mailbox_jobs_due(&a, now, 128).unwrap();
     assert_eq!(jobs.len(), 2);

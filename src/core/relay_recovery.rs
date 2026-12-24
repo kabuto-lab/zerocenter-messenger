@@ -403,6 +403,7 @@ impl P2PNode {
     ) {
         self.connected_peers.insert(peer, addr.clone());
         self.connections.insert(id, (peer, addr, relayed));
+        self.voice.connection_open(id, peer, relayed);
     }
 
     pub(super) fn record_connection_closed(
@@ -412,6 +413,7 @@ impl P2PNode {
         remaining: u32,
     ) {
         self.connections.remove(&id);
+        self.voice.connection_closed(id);
         if remaining == 0 {
             self.connected_peers.remove(&peer);
         } else if let Some((_, address, _)) =
@@ -440,7 +442,7 @@ impl P2PNode {
             .map(|store| -> Result<Vec<PeerId>> {
                 let mut pending = Vec::new();
                 for (bytes, _, _) in store.get_contacts()? {
-                    if store.has_pending_outbox_for(&bytes)? {
+                    if store.needs_connection(&bytes)? {
                         if let Ok(peer) = PeerId::from_bytes(&bytes) {
                             pending.push(peer);
                         }

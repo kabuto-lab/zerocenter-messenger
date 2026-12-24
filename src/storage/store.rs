@@ -19,6 +19,8 @@ pub mod group_delivery;
 pub mod mailbox_v2;
 #[path = "mailbox_receive.rs"]
 pub mod mailbox_receive;
+#[path = "voice.rs"]
+pub mod voice;
 #[path = "keeper.rs"]
 pub mod keeper;
 #[path = "pq_policy.rs"]
@@ -98,7 +100,7 @@ impl MessageStore {
         conn.pragma_update(None, "foreign_keys", true)?;
         let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(
-            schema_version <= 10,
+            schema_version <= 11,
             "message database was created by a newer client"
         );
         // Check the existing database before any DDL, retagging or version bump.
@@ -612,6 +614,7 @@ impl MessageStore {
         store.migrate_prekey_rotation()?;
         store.migrate_pq_policy()?;
         store.migrate_mailbox_v2()?;
+        store.migrate_voice()?;
         Ok(store)
     }
 
@@ -774,10 +777,8 @@ impl MessageStore {
             "outbox intent missing, expired, or already prepared"
         );
         self.save_session_in(&tx, peer, state)?;
-        if crate::protocol::ProtocolMessage::from_bytes(wire)
-            .ok()
-            .and_then(|m| crate::protocol::EncryptedPayload::from_bytes(&m.payload).ok())
-            .is_some_and(|p| p.x3dh_eph.is_some())
+        if crate::protocol::voice::open_wire(wire)
+            .is_ok_and(|(_, payload)| payload.x3dh_eph.is_some())
         {
             tx.execute(
                 "INSERT INTO group_bootstrap_lane(peer_tag,outbox_id,ready) VALUES(?1,?2,0)
@@ -936,6 +937,7 @@ impl MessageStore {
             "DELETE FROM group_messages WHERE timestamp + ttl <= ?1",
             [now],
         )?;
+        self.voice_cleanup(now)?;
 
         let deleted = self.conn.execute(
             "DELETE FROM messages WHERE timestamp + ttl < ?1",
@@ -978,6 +980,7 @@ impl MessageStore {
         let tx = self.conn.unchecked_transaction()?;
         tx
             .execute("DELETE FROM contacts WHERE peer_id = ?1", params![peer_id])?;
+        self.voice_delete_chat_in(&tx, peer_id)?;
         tx.execute(
             "DELETE FROM messages WHERE sender = ?1 OR recipient = ?1",
             params![peer_id],
@@ -1349,7 +1352,7 @@ impl MessageStore {
     pub fn outbox_get_for(&self, peer_id: &[u8]) -> Result<Vec<(i64, Vec<u8>, bool)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ciphertext, is_wire_bytes
-             FROM outbox WHERE peer_id = ?1 AND created_at + ttl > ?2 ORDER BY id ASC",
+             FROM outbox WHERE peer_id = ?1 AND created_at + ttl > ?2 AND kind < 3 ORDER BY id ASC",
         )?;
         let rows: Vec<(i64, Vec<u8>, bool)> = stmt
             .query_map(
@@ -2873,7 +2876,7 @@ mod tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            10
+            11
         );
         assert!(store
             .commit_received_dm(

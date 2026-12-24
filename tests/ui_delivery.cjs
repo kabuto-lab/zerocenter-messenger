@@ -20,10 +20,43 @@ const {harness}=require('./ui_transport.cjs');
   assert.match(h.run('messageDelivery(message,true)'),/Сохранено на устройстве/);
   message.delivery={state:'failed',expires_at:now+3600,error_code:'pq_policy_requires_resend'};
   assert.match(h.run('messageDelivery(message)'),/data-action="prepare-resend"/);
+  // The text queue repeats the same bytes, and the peer refused exactly those bytes.
+  message.delivery={state:'failed',expires_at:now+3600,error_code:'invalid_content'};
+  assert.match(h.run('messageDelivery(message)'),/Нужна новая отправка.*data-action="prepare-resend"/);
+  assert.doesNotMatch(h.run('messageDelivery(message)'),/retry-message/);
+  // A group roster is no reason for a text in a direct chat: its wording stays.
+  message.delivery={state:'failed',expires_at:now+3600,error_code:'membership_changed'};
+  assert.match(h.run('messageDelivery(message)'),/Получение не подтверждено.*data-action="retry-message"/);
   message.delivery.expires_at=now-1;
   assert.doesNotMatch(h.run('messageDelivery(message)'),/data-action=/);
   message.delivery={state:'<img onerror=x>',expires_at:now+3600,error_code:'<img onerror=x>'};
   assert.doesNotMatch(h.run('messageDelivery(message)'),/<img/);
+
+  // Voice: the status comes from voice.delivery, never from the text queue.
+  const voice=delivery=>{h.context.voiceMessage={id:8,is_own:true,expires_at:now+3600,delivery:{state:'acknowledged'},voice:{voice_id:'42',delivery:delivery&&{sent_parts:3,total_parts:11,delivered_to:0,recipients:1,error_code:null,...delivery}}};return group=>h.run(`messageDelivery(voiceMessage,${group})`);};
+  for(const [value,text] of [['waiting_peer','Ждём собеседника'],['needs_update','Нужна новая версия у собеседника'],['sending','Передано 3 из 11'],['in_mailbox','В хранилище'],['acknowledged','Доставлено'],['failed','Ошибка отправки'],['expired','Срок отправки истёк'],['unknown','Сохранено на устройстве']]){
+    html=voice({state:value})(false);
+    assert.equal(/data-voice-status="">([^<]*)</.exec(html)[1],text);
+    assert.equal(/data-action="retry-voice" data-voice-key="42"/.test(html),value==='failed');
+    assert.doesNotMatch(html,/прочитано|retry-message|prepare-resend/i);
+  }
+  assert.match(voice({state:'acknowledged',recipients:3,delivered_to:3})(true),/Доставлено 3 из 3/);
+  assert.match(voice({state:'failed',error_code:'pq_policy_requires_resend'})(true),/Нужна новая отправка.*data-voice-action="resend"/);
+  html=voice({state:'failed',error_code:'invalid_content'})(false);
+  assert.match(html,/Нужна новая отправка.*data-voice-action="resend"/);assert.doesNotMatch(html,/retry-voice/);
+  html=voice({state:'failed',error_code:'membership_changed',recipients:3,delivered_to:2})(true);
+  assert.equal(/data-voice-status="">([^<]*)</.exec(html)[1],'Доставлено 2 из 3 · получателя или вас больше нет в группе');
+  assert.match(html,/data-action="retry-voice" data-voice-key="42">Повторить, если участника вернули</);
+  assert.doesNotMatch(html,/data-voice-action="resend"/);
+  // Refused by one member while others are still being served: the state decides.
+  html=voice({state:'sending',error_code:'membership_changed',recipients:3})(true);
+  assert.match(html,/Передано 3 из 11/);assert.doesNotMatch(html,/<button/);
+  // The share of voice in the mailbox is used up: the recording waits by itself.
+  html=voice({state:'sending',error_code:'mailbox_full'})(false);
+  assert.equal(/data-voice-status="">([^<]*)</.exec(html)[1],'Ждём места в хранилище');assert.doesNotMatch(html,/<button/);
+  assert.match(voice(null)(false),/Сохранено на устройстве/);
+  h.context.voiceMessage.expires_at=now-1;h.context.voiceMessage.voice.delivery={state:'failed'};
+  assert.doesNotMatch(h.run('messageDelivery(voiceMessage)'),/<button/);
 
   const state=h.state();
   state.contacts=[{key:'d:friend',id:'friend',name:'Friend',group:false}];

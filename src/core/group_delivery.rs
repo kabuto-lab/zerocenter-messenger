@@ -23,7 +23,7 @@ impl P2PNode {
             if !matches!(
                 self.message_store
                     .as_ref()
-                    .map(|store| store.has_pending_outbox_for(&peer.to_bytes())),
+                    .map(|store| store.needs_connection(&peer.to_bytes())),
                 Some(Ok(true))
             ) {
                 continue;

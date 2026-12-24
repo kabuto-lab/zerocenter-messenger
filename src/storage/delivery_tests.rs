@@ -254,7 +254,7 @@ fn final_crashed_attempt_recovers_as_failed_and_future_schema_is_refused() {
     );
     store
         .conn
-        .execute_batch("PRAGMA user_version = 11;")
+        .execute_batch("PRAGMA user_version = 12;")
         .unwrap();
     drop(store);
     assert!(MessageStore::open(dir.path(), [7; 32]).is_err());
@@ -262,7 +262,7 @@ fn final_crashed_attempt_recovers_as_failed_and_future_schema_is_refused() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        11
+        12
     );
 }
 

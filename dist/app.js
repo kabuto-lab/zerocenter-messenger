@@ -17,14 +17,14 @@ const state = {
   reduced:preferences.get('motion','system')==='reduced',drafts:new Map(),histories:new Map(),
   pending:new Set(),sendErrors:new Map(),reads:{},searchConversation:'',viewGeneration:0,loadSequence:new Map(),
   uiRevision:0,
-  runtime:null,transport:null,transportBusy:false,transportEpoch:0,transportRequest:0,transportMinGeneration:0,
+  runtime:null,transport:null,transportBusy:false,transportWaiting:false,transportEpoch:0,transportRequest:0,transportMinGeneration:0,
 };
 const app=$('#app');
 let toastTimer,returnFocus,syncing=null,syncAgain=false;
 const unlisteners=[];
-function invoke(command,params={}) {
+function invoke(command,params={},options) {
   const api=window.__TAURI__?.core;
-  return api?.invoke ? api.invoke(command,params) : Promise.reject(new Error('Для переписки запустите приложение ME55. В браузере узел не подключён.'));
+  return api?.invoke ? api.invoke(command,params,options) : Promise.reject(new Error('Для переписки запустите приложение ME55. В браузере узел не подключён.'));
 }
 function keyFor(group,id){return(group?'g:':'d:')+id;}
 function allChats(){return[...state.contacts,...state.groups];}
@@ -57,8 +57,10 @@ function runtimeProblem(error){
   return text||'Узел недоступен';
 }
 function connectionReady(){return !state.booting&&!state.error&&!!state.status&&!state.status.transport_degraded&&(state.status.transport_policy!=='https_only'||state.status.strict_active)&&state.status.connected_peers>0;}
+function transportLocked(){return state.transportBusy||state.transportWaiting;}
 function connectionText(){
   if(state.transportBusy)return'Применяем способ соединения…';
+  if(state.transportWaiting)return'Переключаем способ соединения…';
   if(state.booting)return'Подключение к узлу…';
   if(state.error)return shortError(state.error);
   if(state.status?.transport_policy==='https_only')return state.status.transport_degraded?'Через веб: соединение недоступно':state.status.strict_active?'Через веб: соединение доступно':'Через веб: подключение…';
@@ -100,10 +102,46 @@ function renderInbox(){
     :`<header class="inbox-heading"><h1>${sections[state.section]}</h1>${state.section==='profile'?'':button('plus',state.section==='groups'?'create-group':'add-contact',state.section==='groups'?'Создать группу':'Добавить контакт')}</header>${state.section==='profile'?'<div class="profile-aside"><h2>Ваше пространство.</h2><p>Контактный код и настройки этого устройства.</p><button class="primary wide" data-action="profile-open">Открыть профиль</button></div>':`<label class="search-wrap">${icon('search')}<input id="list-search" type="search" placeholder="Найти разговор" aria-label="Поиск в списке" value="${esc(state.query)}"></label><div class="chat-list" id="chat-list"></div>`}<div class="inbox-foot">${connectionButton()}</div>`;
   renderRows();
 }
-const resendRequiredCodes=new Set(['protocol_upgrade_requires_resend','session_replaced_requires_resend','expired_prekey','unknown_prekey_generation','pq_policy_requires_resend']);
+const resendRequiredCodes=new Set(['protocol_upgrade_requires_resend','session_replaced_requires_resend','expired_prekey','unknown_prekey_generation','pq_policy_requires_resend','invalid_content']);
+// One line for our own recording, direct or group. The node sums up all recipients
+// in voice.delivery; there is no "read" or "listened" state.
+const leftGroup=(delivery,group)=>group&&delivery.error_code==='membership_changed';
+function voiceStatus(voice,group){
+  const delivery=voice.delivery,count=value=>Number.isSafeInteger(value)&&value>0?value:0;
+  const total=count(delivery.total_parts),sent=Math.min(total,count(delivery.sent_parts));
+  const recipients=count(delivery.recipients),delivered=Math.min(recipients,count(delivery.delivered_to));
+  const partly=recipients>1?`Доставлено ${delivered} из ${recipients}`:'';
+  const label={
+    waiting_peer:group?'Ждём участников':'Ждём собеседника',
+    needs_update:group?'Нужна новая версия у участников':'Нужна новая версия у собеседника',
+    sending:delivery.error_code==='mailbox_full'?'Ждём места в хранилище':total?`Передано ${sent} из ${total}`:'Отправляется',
+    in_mailbox:'В хранилище',acknowledged:partly||'Доставлено',
+    failed:leftGroup(delivery,group)?'Получателя или вас больше нет в группе':resendRequiredCodes.has(delivery.error_code)?'Нужна новая отправка':'Ошибка отправки',expired:'Срок отправки истёк',
+  }[delivery.state]||'Сохранено на устройстве';
+  return delivery.state!=='acknowledged'&&partly&&delivered?`${partly} · ${label[0].toLocaleLowerCase()}${label.slice(1)}`:label;
+}
+function voiceDelivery(message,group){
+  const {delivery,voice_id}=message.voice,failed=delivery.state==='failed'&&message.expires_at>Date.now()/1000;
+  const title=delivery.state==='acknowledged'?'Запись сохранена на устройстве получателя. Это не отметка о прослушивании.':`Состояние отправки. Отсутствие подтверждения не доказывает, что голосовое не получено.${delivery.error_code?` Код: ${delivery.error_code}`:''}`;
+  const retry=!failed?'':resendRequiredCodes.has(delivery.error_code)
+    ?`<button class="secondary" data-voice-action="resend" data-history-id="${esc(message.id)}">Вернуть запись для отправки</button>`
+    :`<button class="secondary" data-action="retry-voice" data-voice-key="${esc(voice_id)}">${leftGroup(delivery,group)?'Повторить, если участника вернули':'Повторить отправку'}</button>`;
+  return`<span class="status-label" title="${esc(title)}">${icon(delivery.state==='acknowledged'?'check':'clock')}<span data-voice-status="">${esc(voiceStatus(message.voice,group))}</span></span>${retry}`;
+}
+// The node still holds the recording: only its key goes back, the bytes stay the same.
+async function retryVoice(voiceId){
+  const chat=currentChat();if(!chat)return;
+  const message=state.histories.get(chat.key)?.rows.find(m=>m.is_own&&m.voice?.voice_id===voiceId);
+  if(message?.voice.delivery?.state!=='failed')return;
+  const operation=`retry:voice:${voiceId}`;if(state.pending.has(operation))return;
+  state.pending.add(operation);
+  try{await invoke('retry_voice',{voice_id:voiceId});await loadThread(chat.key);}
+  finally{state.pending.delete(operation);}
+}
 function messageDelivery(message,group=false){
+  if(message.voice?.delivery)return voiceDelivery(message,group);
   const saved=`<span class="status-label" title="Сохранено на вашем устройстве. Получение и прочтение здесь не подтверждаются.">${icon('clock')}Сохранено на устройстве</span>`;
-  if(group||!message.delivery)return saved;
+  if(group||message.voice||!message.delivery)return saved;
   const delivery=message.delivery;
   const labels={queued:'В очереди',awaiting_keys:'Ожидает ключей',sending:'Ожидает подтверждения',waiting_dependency:'Ожидает данных сеанса',acknowledged:'Получено устройством',failed:'Получение не подтверждено',expired:'Срок отправки истёк'};
   const label=labels[delivery.state];if(!label)return saved;
@@ -432,7 +470,7 @@ async function snapshotOnce(){
   if(state.selected&&!currentChat()){state.selected=null;state.detail=false;state.viewGeneration++;app.classList.remove('detail');renderConversation();}
   // Update list/status only: a snapshot must not replace the textarea/caret.
   if(!$('#chat-list')&&state.section!=='profile')renderInbox();else renderRows();
-  const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
+  refreshConnectionUi();
   if(state.selected&&state.section!=='profile'){
     const key=state.selected,generation=state.viewGeneration;
     try{await loadThread(key);}catch(e){if(key===state.selected&&generation===state.viewGeneration){state.historyError=String(e.message||e);renderMessages();}}
@@ -470,7 +508,7 @@ function sync(){
           const ensureErr=await ensureNodeReady();
           if(ensureErr&&attempt>=3){
             state.booting=false;state.status=null;state.error=ensureErr;
-            renderRows();const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
+            renderRows();refreshConnectionUi();
             break;
           }
         }
@@ -486,7 +524,7 @@ function sync(){
         }
         const hint=await runtimeHint();
         state.booting=false;state.status=null;state.error=hint||String(e.message||e);
-        renderRows();const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
+        renderRows();refreshConnectionUi();
         break;
       }
     }
@@ -506,19 +544,41 @@ function transportDetails(){
   const phase=state.runtime?.phase;
   const runtimeText={starting:'Запускается',running:'Работает',stopping:'Останавливается',stopped:'Остановлен',failed:'Не удалось запустить',desktop:'Работает'}[phase]||'Проверяем состояние';
   const active=status?policyName(status.transport_policy):'Пока не подтверждён';
-  const problem=phase==='failed'?`<p class="form-error" role="status">${esc(runtimeProblem(state.error||state.runtime?.error_code||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
+  const switching=transportLocked();
+  const problem=switching?`<p class="explanation" role="status">Переключаем на «${esc(policyName(state.transport?.settings?.policy))}». Обычно это занимает до ${TRANSPORT_WAIT_SECONDS} секунд, выбор пока закрыт.</p>`:phase==='failed'?`<p class="form-error" role="status">${esc(runtimeProblem(state.error||state.runtime?.error_code||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
   const routes=(status?.listen_addresses||[]).filter(address=>String(address).includes('/p2p-circuit'));
-  return`<div class="detail-row"><span>Узел на устройстве</span><strong>${esc(runtimeText)}</strong></div><div class="detail-row"><span>Текущий способ соединения</span><strong>${esc(active)}</strong></div><div class="detail-row"><span>Доступных relay</span><strong>${status?.relay_reservations??'—'}</strong></div>${problem}${status?.transport_policy==='https_only'&&status.transport_degraded?'<p class="explanation">Очередь сообщений сохранена. Повторим подключение «Через веб» без автоматического перехода на «Прямое».</p>':''}${routes.length?`<details class="theme-file"><summary>Активные relay-маршруты</summary>${routes.map(route=>`<div class="id-code">${esc(route)}</div>`).join('')}</details>`:''}`;
+  return`<div class="detail-row"><span>Узел на устройстве</span><strong>${esc(runtimeText)}</strong></div><div class="detail-row"><span>Текущий способ соединения</span><strong>${esc(active)}</strong></div><div class="detail-row"><span>Доступных relay</span><strong>${status?.relay_reservations??'—'}</strong></div>${problem}${!switching&&status?.transport_policy==='https_only'&&status.transport_degraded?'<p class="explanation">Очередь сообщений сохранена. Повторим подключение «Через веб» без автоматического перехода на «Прямое».</p>':''}${routes.length?`<details class="theme-file"><summary>Активные relay-маршруты</summary>${routes.map(route=>`<div class="id-code">${esc(route)}</div>`).join('')}</details>`:''}`;
 }
+const TRANSPORT_WAIT_SECONDS=25;
 function refreshConnectionUi(){
   const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
-  const effective=$('#transport-effective');if(effective)effective.innerHTML=transportDetails();
+  const effective=$('#transport-effective'),details=effective&&transportDetails();
+  // Rewriting equal text would close an opened list and repeat the announcement.
+  if(effective&&effective.shownDetails!==details){effective.shownDetails=details;effective.innerHTML=details;}
+  const locked=transportLocked()||!state.transport?.can_change;
+  const fields=$('#transport-fields'),save=$('#transport-save'),retry=$('#transport-retry');
+  if(fields)fields.disabled=locked;
+  if(save){save.disabled=locked;save.textContent=transportLocked()?'Переключаем…':'Сохранить и переподключить';}
+  if(retry)retry.disabled=transportLocked();
+}
+// The command returns when the node restarts; the route comes up seconds later.
+// Keep the switch closed until then, but never longer than the limit: a dead
+// network must not take away the way back to the other mode.
+async function waitForTransport(){
+  const deadline=Date.now()+TRANSPORT_WAIT_SECONDS*1000;
+  try{
+    for(let i=0;i<TRANSPORT_WAIT_SECONDS;i++){
+      await sync();
+      if(state.error||connectionReady()&&state.status.relay_reservations>0||Date.now()>=deadline)break;
+      await new Promise(r=>setTimeout(r,1000));
+    }
+  }finally{state.transportWaiting=false;refreshConnectionUi();}
 }
 function renderTransportSheet(){
   const view=state.transport;if(!view)return;
   const settings=view.settings,locked=!view.can_change;
   const fields=[['bootstraps','Адреса для поиска сети'],['relays','Relay для передачи сообщений'],['mailbox_keepers','Хранители временных сообщений']];
-  showSheet('Способ соединения',`<div id="transport-effective" aria-live="polite">${transportDetails()}</div>${view.load_error?`<p class="form-error" role="alert">${esc(view.load_error)}</p><p class="explanation">Существующая настройка не изменена. Выберите режим и явно сохраните новую настройку, чтобы заменить повреждённый файл.</p>`:''}<form id="transport-form"><fieldset class="transport-options" ${locked||state.transportBusy?'disabled':''}><legend>${view.load_error?'Новая настройка':'Сохранённый выбор'}</legend><label class="member-choice"><span>Прямое</span><input type="radio" name="policy" value="legacy" ${!view.load_error&&settings.policy==='legacy'?'checked':''}></label><label class="member-choice"><span>Через веб</span><input type="radio" name="policy" value="https_only" ${!view.load_error&&settings.policy==='https_only'?'checked':''} ${view.https_supported?'':'disabled'}></label>${view.https_supported?'':'<p class="explanation">В этой сборке режим «Через веб» недоступен.</p>'}<details class="theme-file"><summary>Адреса серверов</summary><p class="explanation">Оставьте поля пустыми для встроенного поиска сети. Если вам выдали адреса серверов, вставьте каждый в отдельную строку. Для режима «Через веб» нужен полный WSS-адрес с ID узла.</p>${fields.map(([key,label])=>`<label class="field">${label}<textarea name="${key}" rows="3" maxlength="65536" spellcheck="false" autocomplete="off">${esc((settings[key]||[]).join('\n'))}</textarea></label>`).join('')}</details></fieldset>${locked?`<p class="explanation">${esc(view.locked_reason||'Способ соединения задан при запуске приложения.')}</p>`:''}<p class="form-error" role="alert"></p><button type="submit" class="primary wide" ${locked||state.transportBusy?'disabled':''}>Сохранить и переподключить</button></form><p class="explanation">Настройка действует на этом устройстве, в том числе после перезапуска. Профиль и очередь сообщений сохраняются.</p><button class="secondary wide" data-action="retry-transport" ${state.transportBusy?'disabled':''}>Повторить подключение</button>`);
+  showSheet('Способ соединения',`<div id="transport-effective" aria-live="polite">${transportDetails()}</div>${view.load_error?`<p class="form-error" role="alert">${esc(view.load_error)}</p><p class="explanation">Существующая настройка не изменена. Выберите режим и явно сохраните новую настройку, чтобы заменить повреждённый файл.</p>`:''}<form id="transport-form"><fieldset id="transport-fields" class="transport-options" ${locked||transportLocked()?'disabled':''}><legend>${view.load_error?'Новая настройка':'Сохранённый выбор'}</legend><label class="member-choice"><span>Прямое</span><input type="radio" name="policy" value="legacy" ${!view.load_error&&settings.policy==='legacy'?'checked':''}></label><label class="member-choice"><span>Через веб</span><input type="radio" name="policy" value="https_only" ${!view.load_error&&settings.policy==='https_only'?'checked':''} ${view.https_supported?'':'disabled'}></label>${view.https_supported?'':'<p class="explanation">В этой сборке режим «Через веб» недоступен.</p>'}<details class="theme-file"><summary>Адреса серверов</summary><p class="explanation">Оставьте поля пустыми для встроенного поиска сети. Если вам выдали адреса серверов, вставьте каждый в отдельную строку. Для режима «Через веб» нужен полный WSS-адрес с ID узла.</p>${fields.map(([key,label])=>`<label class="field">${label}<textarea name="${key}" rows="3" maxlength="65536" spellcheck="false" autocomplete="off">${esc((settings[key]||[]).join('\n'))}</textarea></label>`).join('')}</details></fieldset>${locked?`<p class="explanation">${esc(view.locked_reason||'Способ соединения задан при запуске приложения.')}</p>`:''}<p class="form-error" role="alert"></p><button id="transport-save" type="submit" class="primary wide" ${locked||transportLocked()?'disabled':''}>${transportLocked()?'Переключаем…':'Сохранить и переподключить'}</button></form><p class="explanation">Настройка действует на этом устройстве, в том числе после перезапуска. Профиль и очередь сообщений сохраняются.</p><button id="transport-retry" class="secondary wide" data-action="retry-transport" ${transportLocked()?'disabled':''}>Повторить подключение</button>`);
 }
 async function openTransportSettings(){
   const request=++state.transportRequest;
@@ -532,7 +592,7 @@ async function openTransportSettings(){
   }
 }
 async function applyTransportSettings(form,data){
-  if(state.transportBusy)return;
+  if(transportLocked())return;
   if(!state.transport?.can_change)throw new Error(state.transport?.locked_reason||'Настройка задана при запуске приложения.');
   const settings={...state.transport.settings,policy:String(data.get('policy')||'')};
   if(!['https_only','legacy'].includes(settings.policy))throw new Error('Выберите способ соединения.');
@@ -544,24 +604,24 @@ async function applyTransportSettings(form,data){
   try{
     const view=await invoke('set_transport_settings',{settings});
     state.transport=view;state.runtime=view.runtime;state.transportRequest++;
-    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';
+    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';state.transportWaiting=true;
   }finally{
     state.transportEpoch++;state.transportBusy=false;
-    if(fields?.isConnected)fields.disabled=!state.transport?.can_change;
+    if(fields?.isConnected)fields.disabled=state.transportWaiting||!state.transport?.can_change;
     refreshConnectionUi();
   }
   if(transportSheetVisible())renderTransportSheet();
-  await sync();refreshConnectionUi();
+  await waitForTransport();
 }
 async function retryTransport(){
-  if(state.transportBusy)return;
+  if(transportLocked())return;
   const nextGeneration=(Number(state.runtime?.generation)||0)+1;
   saveDraft();state.transportBusy=true;state.transportEpoch++;refreshConnectionUi();
   try{
     await invoke('retry_transport');
-    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';
+    state.transportMinGeneration=nextGeneration;state.status=null;state.booting=true;state.error='';state.transportWaiting=true;
   }finally{state.transportEpoch++;state.transportBusy=false;refreshConnectionUi();}
-  await sync();refreshConnectionUi();
+  await waitForTransport();
 }
 function contactSheet(){
   showSheet('Новый контакт',`<p>Попросите человека открыть «Мой контактный код» в профиле и передать вам его ID.</p><form id="contact-form"><label class="field">Имя<input name="alias" maxlength="60" placeholder="Как зовут человека" autofocus autocomplete="off"></label><label class="field">Контактный ID<input name="peer" maxlength="180" required spellcheck="false" autocomplete="off" placeholder="12D3KooW…"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Добавить контакт</button></form>`);
@@ -625,6 +685,7 @@ async function submitForm(form,submitter){
 }
 async function action(name,element=null){
   if(name==='retry-message'||name==='prepare-resend'){await retryMessage(element?.dataset.historyId,name==='prepare-resend');return;}
+  if(name==='retry-voice'){await retryVoice(element?.dataset.voiceKey);return;}
   if(name==='transport-settings'){await openTransportSettings();return;}
   if(name==='retry-transport'){await retryTransport();return;}
   if(name==='back'){saveDraft();state.viewGeneration++;state.detail=false;app.classList.remove('detail');return;}
@@ -651,7 +712,7 @@ async function action(name,element=null){
   if(name==='apply-theme'){if(!state.pendingTheme){toast('Сначала выберите файл темы.');return;}applyCustomTheme(state.pendingTheme);closeSheet();toast('Оформление применено');$('[data-action="import-theme"]')?.focus();return;}
   if(name==='edit-profile'){showSheet('Имя на этом устройстве',`<form id="profile-form"><label class="field">Имя<input name="name" maxlength="60" autofocus placeholder="Как вас видеть здесь" value="${esc(profileIdentity().stored)}"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Сохранить</button></form>`);return;}
   if(name==='search-conversation'){showSheet('Поиск в переписке',`<form id="conversation-search-form"><label class="field">Текст сообщения<input name="query" autofocus value="${esc(state.searchConversation)}"></label><p class="explanation">Поиск среди загруженных сообщений. Очистите поле, чтобы показать всё.</p><button class="primary wide" type="submit">Найти</button></form>`);return;}
-  if(name==='delivery-info'){showSheet('Статусы сообщений',`<p>«В очереди» и «Ожидает подтверждения» описывают работу отправителя. «Получено устройством» означает, что устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.</p><p>Если подтверждения нет, сообщение всё равно могло быть получено. При ошибке можно повторить попытку; когда нужна новая отправка, верните исходный текст в поле ввода и отправьте его сами.</p><p class="explanation">Для групп и старых записей без данных очереди показывается только «Сохранено на устройстве».</p>`);return;}
+  if(name==='delivery-info'){showSheet('Статусы сообщений',`<p>«В очереди» и «Ожидает подтверждения» описывают работу отправителя. «Получено устройством» означает, что устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.</p><p>Если подтверждения нет, сообщение всё равно могло быть получено. При ошибке можно повторить попытку; когда нужна новая отправка, верните исходный текст в поле ввода и отправьте его сами.</p><p>У голосовых статус есть и в группах. «Ждём собеседника»: ещё не известно, поддерживает ли его версия ME55 голосовые. «Передано 3 из 11»: часть записи уже ушла. «В хранилище»: запись целиком у хранителя, но устройство собеседника её ещё не подтвердило. «Доставлено»: она сохранена на его устройстве. О прослушивании ME55 не сообщает.</p><p class="explanation">Для текста в группах и старых записей без данных очереди показывается только «Сохранено на устройстве».</p>`);return;}
   if(name==='connection'){showSheet('Подключение',`<div class="detail-row"><span>Состояние</span><strong>${esc(connectionText())}</strong></div>${transportDetails()}<div class="detail-row"><span>Активных соединений</span><strong>${state.status?.connected_peers??'—'}</strong></div><p class="explanation">Соединение с сетью не означает, что собеседник сейчас онлайн или получил сообщение.</p>${state.status?.platform==='android'?'<p class="explanation">Android может ограничивать работу в фоне. Откройте приложение, чтобы проверить связь и новые сообщения.</p>':''}<button class="secondary wide" data-action="refresh">Обновить состояние</button><button class="secondary wide" data-action="transport-settings">Способ соединения</button>`);return;}
   if(name==='confirm-delete'){showSheet('Удалить контакт?',`<p>Контакт и локальная история этого разговора будут удалены с устройства.</p><p>Удаление не отменяет отправку: сообщения, оставшиеся в очереди или у хранителя, ещё могут быть доставлены собеседнику.</p><div class="form-footer"><button class="secondary" data-action="close-sheet">Отмена</button><button class="primary destructive" data-action="delete-contact">Удалить</button></div>`);return;}
   if(name==='delete-contact'){const c=currentChat();await invoke('delete_contact',{peerId:c.id});state.histories.delete(c.key);state.drafts.delete(c.key);state.selected=null;state.detail=false;state.viewGeneration++;closeSheet();await sync();renderAll();return;}
@@ -691,5 +752,6 @@ async function init(){
   try{if(window.__TAURI__?.event?.listen)for(const event of['dm-received','group-msg-received'])unlisteners.push(await window.__TAURI__.event.listen(event,()=>void sync()));}catch{/* Snapshot remains usable without push. */}
   await sync();
 }
-const poll=setInterval(()=>{if(!document.hidden&&!$('#sheet').open)void sync();},10000);
+const poll=setInterval(()=>{if(!document.hidden&&(!$('#sheet').open||transportSheetVisible()))void sync();},10000);
 void init();
+document.head?.append(Object.assign(document.createElement('script'),{src:'voice.js',onload:()=>window.ME55VoiceUI?.mount({state,invoke,currentChat,chatByKey,sync,toast,icon,preferences,voiceStatus})}));
