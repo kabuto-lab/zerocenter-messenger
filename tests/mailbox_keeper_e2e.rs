@@ -65,6 +65,7 @@ struct Server {
     dir: tempfile::TempDir,
     identity: Identity,
     enabled: bool,
+    metadata: ME55_messenger::core::MetadataPrivacy,
     keepers: Vec<String>,
     listen_port: u16,
     response_observer: Option<tracing::Dispatch>,
@@ -77,6 +78,7 @@ impl Server {
             dir: tempfile::tempdir().unwrap(),
             identity: Identity::generate(),
             enabled,
+            metadata: Default::default(),
             keepers: Vec::new(),
             listen_port: 0,
             response_observer: None,
@@ -102,6 +104,7 @@ impl Server {
             disable_mdns: true,
             enable_mailbox_keeper: self.enabled,
             mailbox_keepers: self.keepers.clone(),
+            metadata: self.metadata,
             listen_port: self.listen_port,
             ..Config::default()
         };
@@ -1472,4 +1475,132 @@ async fn message_written_during_a_retry_pause_still_reaches_the_keeper() {
     .unwrap();
     send_text(&alice, bob.identity.peer_id(), "second".into()).await;
     await_count_within(alice.dir.path(), replicas, 2, Duration::from_secs(60)).await;
+}
+
+/// Who published the records a keeper holds for `recipient`.
+async fn publishers(keeper: &Server, recipient: &Identity) -> Vec<Vec<u8>> {
+    let answer = Client::new(recipient.keypair().clone())
+        .rpc(
+            keeper.address().await,
+            RequestBody::List {
+                recipient: recipient.peer_id().to_bytes(),
+                after: 0,
+                upper: None,
+                limit: 128,
+            },
+        )
+        .await
+        .unwrap();
+    let ResponseBody::Page { page } = answer else {
+        panic!("keeper gave no page")
+    };
+    page.entries.into_iter().map(|e| e.sender).collect()
+}
+async fn delivery_state(node: &Server, source: i64) -> String {
+    let db = rusqlite::Connection::open(node.dir.path().join("messages.db")).unwrap();
+    db.query_row(
+        "SELECT state FROM dm_deliveries WHERE outbox_id=?1",
+        [source],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+async fn send_offline(node: &Server, peer: libp2p::PeerId, text: &str) -> i64 {
+    let (tx, rx) = oneshot::channel();
+    node.tx
+        .send(NodeCommand::SendStored(peer, text.into(), tx))
+        .await
+        .unwrap();
+    let source = rx.await.unwrap().unwrap();
+    await_count(node.dir.path(), &format!("SELECT count(*) FROM mailbox_replicas r JOIN mailbox_jobs j ON j.id=r.job_id WHERE j.source_kind=0 AND j.source_id={source}"), 1).await;
+    source
+}
+/// Alice and Bob on one unmodified keeper, with a session, Bob switched off.
+async fn metadata_pair(alice: &str, bob: &str) -> (Server, Server, Server) {
+    let keeper = Server::new(true).await;
+    let mut a = Server::new(false).await;
+    let mut b = Server::new(false).await;
+    for (node, options) in [(&mut a, alice), (&mut b, bob)] {
+        node.keepers = vec![keeper.address().await.to_string()];
+        if !options.is_empty() {
+            node.metadata = options.parse().unwrap();
+        }
+        node.restart().await;
+    }
+    a.tx.send(NodeCommand::Connect(b.address().await))
+        .await
+        .unwrap();
+    send_text(&a, b.identity.peer_id(), "warm".into()).await;
+    await_count(b.dir.path(), "SELECT count(*) FROM messages", 1).await;
+    await_count(a.dir.path(), "SELECT count(*) FROM outbox", 0).await;
+    b.stop().await;
+    (keeper, a, b)
+}
+
+#[tokio::test]
+async fn a_keeper_never_learns_who_wrote_and_the_sender_still_gets_the_receipt() {
+    let (keeper, alice, mut bob) = metadata_pair("all", "all").await;
+    let peer = bob.identity.peer_id();
+    let first = send_offline(&alice, peer, "hidden one").await;
+    let second = send_offline(&alice, peer, "hidden two").await;
+    let seen = publishers(&keeper, &bob.identity).await;
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0], seen[1], "two messages are linked");
+    assert!(!seen.contains(&alice.identity.peer_id().to_bytes()));
+    bob.restart().await;
+    await_count(bob.dir.path(), "SELECT count(*) FROM messages", 3).await;
+    // Bob goes away: only the keeper can tell Alice, through the same aliases.
+    bob.stop().await;
+    await_count_within(
+        alice.dir.path(),
+        "SELECT count(*) FROM outbox",
+        0,
+        Duration::from_secs(240),
+    )
+    .await;
+    for source in [first, second] {
+        assert_eq!(delivery_state(&alice, source).await, "acknowledged");
+    }
+}
+
+#[tokio::test]
+async fn an_old_recipient_gets_the_old_record_through_the_keeper() {
+    let (keeper, alice, mut bob) = metadata_pair("all", "").await;
+    send_offline(&alice, bob.identity.peer_id(), "for the old client").await;
+    assert_eq!(
+        publishers(&keeper, &bob.identity).await,
+        vec![alice.identity.peer_id().to_bytes()]
+    );
+    bob.restart().await;
+    await_count(bob.dir.path(), "SELECT count(*) FROM messages", 2).await;
+}
+
+#[tokio::test]
+async fn a_recipient_downgraded_while_offline_loses_nothing_silently() {
+    let (keeper, alice, mut bob) =
+        metadata_pair("accept,sealed-mailbox", "accept,sealed-mailbox").await;
+    let source = send_offline(&alice, bob.identity.peer_id(), "sent before the downgrade").await;
+    assert_ne!(
+        publishers(&keeper, &bob.identity).await,
+        vec![alice.identity.peer_id().to_bytes()]
+    );
+    bob.metadata = Default::default();
+    bob.restart().await;
+    await_count(
+        bob.dir.path(),
+        "SELECT count(*) FROM mailbox_fetch WHERE state='rejected'",
+        1,
+    )
+    .await;
+    await_count(bob.dir.path(), "SELECT count(*) FROM messages", 1).await;
+    assert_ne!(delivery_state(&alice, source).await, "acknowledged");
+    // The direct path carries the same bytes, which the old client reads.
+    alice
+        .tx
+        .send(NodeCommand::Connect(bob.address().await))
+        .await
+        .unwrap();
+    await_count(bob.dir.path(), "SELECT count(*) FROM messages", 2).await;
+    await_count(alice.dir.path(), "SELECT count(*) FROM outbox", 0).await;
+    assert_eq!(delivery_state(&alice, source).await, "acknowledged");
 }

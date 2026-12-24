@@ -514,11 +514,19 @@ const HAS_REPAIR: u8 = 16;
 /// Binary form of a kind-3/4 `EncryptedPayload`. These bytes are
 /// `ProtocolMessage.payload`: the envelope signature covers them as usual.
 pub fn encode_payload(payload: &EncryptedPayload) -> Result<Vec<u8>> {
+    if payload.ad_ver != 2 {
+        return Err(VoiceError::BadEnvelope);
+    }
+    check_payload_ct(payload.kind, payload.ct.len())?;
+    encode_binary(payload)
+}
+
+/// The encoding itself. The caller has checked the kind and the size.
+pub(super) fn encode_binary(payload: &EncryptedPayload) -> Result<Vec<u8>> {
     let bad = VoiceError::BadEnvelope;
     if payload.ad_ver != 2 {
         return Err(bad);
     }
-    check_payload_ct(payload.kind, payload.ct.len())?;
     let authored_at = payload.authored_at.ok_or(bad.clone())?;
     let hello = match (
         &payload.x3dh_eph,
@@ -584,6 +592,15 @@ pub fn decode_payload(bytes: &[u8]) -> Result<EncryptedPayload> {
     if bytes.len() > MAX_VOICE_WIRE {
         return Err(VoiceError::BadSize);
     }
+    decode_binary(bytes, &[KIND_VOICE_DM, KIND_VOICE_GROUP], check_payload_ct)
+}
+
+/// `check` sees the kind and the ciphertext length before anything is copied.
+pub(super) fn decode_binary(
+    bytes: &[u8],
+    kinds: &[u8],
+    check: impl Fn(u8, usize) -> Result<()>,
+) -> Result<EncryptedPayload> {
     let mut input = Reader(bytes);
     input.magic(PAYLOAD_MAGIC)?;
     let flags = input.u8()?;
@@ -592,7 +609,7 @@ pub fn decode_payload(bytes: &[u8]) -> Result<EncryptedPayload> {
         return Err(VoiceError::BadEnvelope);
     }
     let kind = input.u8()?;
-    if !matches!(kind, KIND_VOICE_DM | KIND_VOICE_GROUP) {
+    if !kinds.contains(&kind) {
         return Err(VoiceError::BadEnvelope);
     }
     let mut payload = EncryptedPayload {
@@ -632,7 +649,7 @@ pub fn decode_payload(bytes: &[u8]) -> Result<EncryptedPayload> {
         payload.repair_tag = Some(input.array()?);
     }
     let len = input.u32()? as usize;
-    check_payload_ct(kind, len)?;
+    check(kind, len)?;
     let ct = input.take(len)?;
     input.finish()?;
     payload.ct = ct.to_vec();
@@ -742,6 +759,9 @@ pub fn open_wire(wire: &[u8]) -> anyhow::Result<(ProtocolMessage, EncryptedPaylo
     if is_voice_wire(wire) {
         return Ok(decode_wire(wire)?);
     }
+    if super::metadata::is_padded_wire(wire) {
+        return Ok(super::metadata::decode_wire(wire)?);
+    }
     let message = ProtocolMessage::from_bytes(wire)?;
     let payload = EncryptedPayload::from_bytes(&message.payload)?;
     if payload.kind >= KIND_VOICE_DM {
@@ -752,7 +772,9 @@ pub fn open_wire(wire: &[u8]) -> anyhow::Result<(ProtocolMessage, EncryptedPaylo
 
 /// Canonical payload bytes: the identity of a message in its receipt.
 pub fn receipt_payload(payload: &EncryptedPayload) -> anyhow::Result<Vec<u8>> {
-    if payload.kind >= KIND_VOICE_DM {
+    if payload.kind == super::metadata::KIND_PADDED {
+        Ok(super::metadata::encode_payload(payload)?)
+    } else if payload.kind >= KIND_VOICE_DM {
         Ok(encode_payload(payload)?)
     } else {
         Ok(payload.to_bytes()?)
@@ -818,7 +840,7 @@ impl<'a> Reader<'a> {
 // dependency here, and the decoder must accept exactly one spelling.
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_encode(data: &[u8]) -> String {
+pub(super) fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let word = chunk
@@ -832,7 +854,7 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-fn base64_decode(text: &str) -> Result<Vec<u8>> {
+pub(super) fn base64_decode(text: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
     for chunk in text.as_bytes().chunks(4) {
         let mut word = 0u32;

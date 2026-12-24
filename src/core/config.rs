@@ -11,6 +11,58 @@ pub const DEFAULT_RELAYS: &[&str] = &[
     "/ip4/46.21.250.147/tcp/4001/p2p/12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1",
 ];
 
+/// R4, `plans/RELEASE_100/reports/R4_ADR.md`. Everything is off by default, and
+/// then behaviour and wire bytes are those of the previous release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetadataPrivacy {
+    /// Understand the new formats and say so. Ship this before any sender.
+    pub accept: bool,
+    /// Publish texts at keepers under a one-time alias to peers that accept it.
+    pub sealed_mailbox: bool,
+    /// Send texts and group messages in a few fixed sizes.
+    pub padding: bool,
+    /// Random pings and polls instead of exact periods. Local, no peer support.
+    pub jitter: bool,
+}
+
+impl MetadataPrivacy {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.accept || !(self.sealed_mailbox || self.padding),
+            "metadata privacy: sending requires accept"
+        );
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for MetadataPrivacy {
+    type Err = anyhow::Error;
+    /// Comma-separated: `accept`, `sealed-mailbox`, `padding`, `jitter`, `all`.
+    fn from_str(list: &str) -> anyhow::Result<Self> {
+        let mut out = Self::default();
+        for name in list.split(',').map(str::trim) {
+            match name {
+                "accept" => out.accept = true,
+                "sealed-mailbox" => out.sealed_mailbox = true,
+                "padding" => out.padding = true,
+                "jitter" => out.jitter = true,
+                "all" => {
+                    out = Self {
+                        accept: true,
+                        sealed_mailbox: true,
+                        padding: true,
+                        jitter: true,
+                    }
+                }
+                _ => anyhow::bail!("unknown metadata privacy option {name:?}"),
+            }
+        }
+        out.validate()?;
+        Ok(out)
+    }
+}
+
 /// Configuration for a ME55 node
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -77,6 +129,10 @@ pub struct Config {
     /// downstream ratchet AEAD. Off by default for wire-compatibility
     /// with peers still on the legacy signed path.
     pub deniable_dm: bool,
+
+    /// Metadata protection, off until the owner decides.
+    #[serde(default)]
+    pub metadata: MetadataPrivacy,
 
     /// Disable mDNS loopback/LAN discovery. Off (mDNS enabled) by
     /// default. Useful for testing the public-bootstrap path with two
@@ -147,6 +203,7 @@ impl Default for Config {
             mailbox_keepers: vec![],
             use_default_bootstraps: true,
             deniable_dm: false,
+            metadata: MetadataPrivacy::default(),
             disable_mdns: false,
             pq_mandatory: true,
             enforce_min_version: false,

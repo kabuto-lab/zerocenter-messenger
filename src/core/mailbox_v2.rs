@@ -107,21 +107,36 @@ impl P2PNode {
             warn!("Cannot import offline jobs: {}", e);
             return;
         }
-        let jobs = match store.mailbox_jobs_due(self.identity.keypair(), now, 16) {
+        let jobs = match store.mailbox_jobs_due_as(
+            self.identity.keypair(),
+            now,
+            16,
+            self.config.metadata.sealed_mailbox,
+        ) {
             Ok(jobs) => jobs,
             Err(e) => {
                 warn!("Cannot read offline jobs: {}", e);
                 return;
             }
         };
+        let own = self.peer_id().to_bytes();
         for job in jobs {
             let Ok(recipient) = PeerId::from_bytes(&job.record.recipient) else {
                 continue;
             };
             if self.check_session_suite(recipient, job.suite).is_err() {
-                let _ = store.mailbox_job_error(job.id, "pq_policy_requires_resend", true);
+                if let Some(store) = &self.message_store {
+                    let _ = store.mailbox_job_error(job.id, "pq_policy_requires_resend", true);
+                }
                 continue;
             }
+            if job.record.sender != own {
+                self.send_alias_job(&job, &peers);
+                continue;
+            }
+            let Some(store) = &self.message_store else {
+                return;
+            };
             let ready: Vec<_> = peers
                 .iter()
                 .filter(|(peer, _)| {
@@ -204,9 +219,6 @@ impl P2PNode {
         if !valid {
             return;
         }
-        let Some(store) = &self.message_store else {
-            return;
-        };
         let MailboxWork::Sender(job_id) = pending.work else {
             self.accept_mailbox_receive_response(
                 swarm,
@@ -217,7 +229,16 @@ impl P2PNode {
             );
             return;
         };
-        let result = match response.body {
+        self.commit_sender_answer(peer, job_id, response.body);
+    }
+
+    /// Verified answer of a keeper about one of our offline jobs.
+    pub(super) fn commit_sender_answer(&self, peer: PeerId, job_id: i64, body: ResponseBody) {
+        let now = unix_seconds_now();
+        let Some(store) = &self.message_store else {
+            return;
+        };
+        let result = match body {
             ResponseBody::Stored { receipt } | ResponseBody::AlreadyStored { receipt } => {
                 store.mailbox_record_replica(job_id, &receipt, &peer.to_bytes(), now)
             }

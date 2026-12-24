@@ -503,6 +503,16 @@ impl ProtocolMessage {
         &self,
         recipient_x25519_priv: &StaticSecret,
     ) -> Result<PeerId, ProtocolError> {
+        self.verify_sealed_author(recipient_x25519_priv)
+            .map(|(peer, _)| peer)
+    }
+
+    /// [`Self::verify_sealed`] that also tells whether the author signed. Without
+    /// a signature nothing outside the ratchet AEAD is authenticated.
+    pub fn verify_sealed_author(
+        &self,
+        recipient_x25519_priv: &StaticSecret,
+    ) -> Result<(PeerId, bool), ProtocolError> {
         self.validate_version()?;
         if !self.is_sealed() {
             return Err(ProtocolError::EnvelopeNotSealed);
@@ -539,13 +549,13 @@ impl ProtocolMessage {
         // the auth, and either participant could have produced this
         // envelope, so no third party can prove authorship.
         if sig_bytes.is_empty() {
-            return Ok(peer_id);
+            return Ok((peer_id, false));
         }
 
         let public_key = extract_inline_pubkey(&peer_id)?;
         let signing_bytes = self.sealed_signing_bytes(&sender_pid_bytes);
         if public_key.verify(&signing_bytes, &sig_bytes) {
-            Ok(peer_id)
+            Ok((peer_id, true))
         } else {
             Err(ProtocolError::BadSignature)
         }

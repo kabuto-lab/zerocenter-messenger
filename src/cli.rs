@@ -107,6 +107,11 @@ pub struct Cli {
     #[arg(long = "deniable-dm")]
     pub deniable_dm: bool,
 
+    /// Experimental metadata protection (R4), off by default. Comma-separated:
+    /// accept, sealed-mailbox, padding, jitter, all.
+    #[arg(long = "metadata-privacy", hide = true)]
+    pub metadata_privacy: Option<crate::core::MetadataPrivacy>,
+
     /// Require hybrid establishment (the default). Conflicts with --allow-classical.
     #[arg(long = "pq-mandatory", conflicts_with = "allow_classical")]
     pub pq_mandatory: bool,

@@ -205,7 +205,28 @@ pub struct Behaviour {
     /// in ~30–90s; without this the phone flaps off the relay every
     /// minute even when `idle_connection_timeout` is hours, and
     /// circuit reservations die before a DM can land.
-    pub ping: ping::Behaviour,
+    pub ping: Toggle<ping::Behaviour>,
+    /// The same ping at random moments, instead of `ping`, see `jitter_ping`.
+    pub jitter_ping: Toggle<super::jitter_ping::Behaviour>,
+    /// Only a name in Identify: the proof that this client accepts the formats of
+    /// `protocol::metadata`. Off unless `Config::metadata.accept`.
+    pub metadata: Toggle<request_response::cbor::Behaviour<(), ()>>,
+}
+
+/// The offline RPC, for a node and for the connection of an alias.
+pub(crate) fn mailbox_behaviour(
+) -> request_response::Behaviour<super::mailbox_codec::MailboxCodec> {
+    request_response::Behaviour::with_codec(
+        super::mailbox_codec::MailboxCodec::default(),
+        [(
+            StreamProtocol::new("/ME55/mailbox/1.0.0"),
+            request_response::ProtocolSupport::Full,
+        )],
+        // A 120 KiB voice record needs more than 15 s on a slow uplink.
+        request_response::Config::default()
+            .with_request_timeout(Duration::from_secs(60))
+            .with_max_concurrent_streams(16),
+    )
 }
 
 impl Behaviour {
@@ -316,17 +337,7 @@ impl Behaviour {
                 .with_max_concurrent_streams(16),
         );
 
-        let mailbox = request_response::Behaviour::with_codec(
-            super::mailbox_codec::MailboxCodec::default(),
-            [(
-                StreamProtocol::new("/ME55/mailbox/1.0.0"),
-                request_response::ProtocolSupport::Full,
-            )],
-            // A 120 KiB voice record needs more than 15 s on a slow uplink.
-            request_response::Config::default()
-                .with_request_timeout(Duration::from_secs(60))
-                .with_max_concurrent_streams(16),
-        );
+        let mailbox = mailbox_behaviour();
 
         // Separate request-response instance for the prekey-fetch protocol.
         let prekey = request_response::cbor::Behaviour::new(
@@ -358,7 +369,7 @@ impl Behaviour {
         // Ping every 15s (libp2p default) so NAT mappings to the relay
         // stay warm. Failure is logged by the event handler; we do not
         // tear down on a single lost ping.
-        let ping = ping::Behaviour::new(ping::Config::new());
+        let ping = Some(ping::Behaviour::new(ping::Config::new())).into();
 
         Ok(Self {
             kademlia,
@@ -370,12 +381,33 @@ impl Behaviour {
             group_recovery,
             session_repair,
             mailbox,
+            jitter_ping: None.into(),
+            metadata: None.into(),
             voice: Some(super::voice::behaviour()).into(),
             relay_client,
             relay_server,
             dcutr,
             ping,
         })
+    }
+
+    /// Apply before the swarm is built. The default changes nothing.
+    pub fn with_metadata(mut self, privacy: crate::core::MetadataPrivacy) -> Self {
+        if privacy.jitter {
+            self.ping = None.into();
+            self.jitter_ping = Some(super::jitter_ping::Behaviour::default()).into();
+        }
+        if privacy.accept {
+            self.metadata = Some(request_response::cbor::Behaviour::new(
+                [(
+                    StreamProtocol::new(crate::protocol::metadata::METADATA_PROTOCOL),
+                    request_response::ProtocolSupport::Inbound,
+                )],
+                request_response::Config::default().with_max_concurrent_streams(1),
+            ))
+            .into();
+        }
+        self
     }
 
     /// Configure a freshly constructed server before the swarm is polled.

@@ -33,6 +33,8 @@ pub mod session_recovery;
 mod dek_guard;
 #[path = "otpk_limits.rs"]
 mod otpk_limits;
+#[path = "metadata.rs"]
+pub mod metadata;
 
 #[cfg(test)]
 #[path = "group_membership_tests.rs"]

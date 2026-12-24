@@ -8,7 +8,7 @@ pub mod transport_settings;
 pub mod voice_api;
 pub mod voice_pacing;
 
-pub use config::Config;
+pub use config::{Config, MetadataPrivacy};
 pub use node::{
     ContactDto, GroupDto, GroupMessageDto, GuiEvent, MessageDto, NodeCommand, NodeStatusDto, P2PNode,
 };

@@ -59,6 +59,8 @@ mod group_delivery;
 mod group_recovery;
 #[path = "mailbox_v2.rs"]
 mod mailbox_v2;
+#[path = "metadata.rs"]
+mod metadata;
 #[path = "mailbox_receive.rs"]
 mod mailbox_receive;
 #[path = "pq_policy.rs"]
@@ -115,6 +117,7 @@ pub struct P2PNode {
     https_authority: crate::network::https_transport::HttpsAuthority,
     inflight_mailbox: HashMap<request_response::OutboundRequestId,mailbox_v2::PendingRpc>,
     mailbox_next_list:HashMap<PeerId,i64>,
+    alias_rpc: metadata::AliasRpc,
     voice: voice::VoiceRuntime,
     /// Connected peers cache: PeerId -> Multiaddr
     connected_peers: HashMap<PeerId, Multiaddr>,
@@ -435,6 +438,11 @@ impl P2PNode {
             config.data_dir.canonicalize()? == profile_lock.directory(),
             "profile lock does not match node data directory"
         );
+        config.metadata.validate()?;
+        anyhow::ensure!(
+            !(config.metadata.sealed_mailbox && config.obfs_key.is_some()),
+            "metadata privacy: sealed-mailbox does not work with the obfuscated transport"
+        );
         let mut config = config;
         config.data_dir = profile_lock.directory().to_path_buf();
         for address in config.remove_revoked_peers() {
@@ -478,6 +486,7 @@ impl P2PNode {
             https_authority,
             inflight_mailbox: HashMap::new(),
             mailbox_next_list:HashMap::new(),
+            alias_rpc: Default::default(),
             voice: voice::VoiceRuntime::new(),
             connected_peers: HashMap::new(),
             connections: HashMap::new(),
@@ -626,7 +635,7 @@ impl P2PNode {
                 enable_relay_server,
                 disable_mdns,
                 relay_only,
-            ).map_err(anyhow::Error::from_boxed)?;
+            ).map_err(anyhow::Error::from_boxed)?.with_metadata(self.config.metadata);
             let behaviour = if let Some(ingress) = https_ingress.as_ref() {
                 behaviour.with_loopback_ingress_quotas(self.peer_id(), ingress)
                     .map_err(anyhow::Error::from_boxed)?
@@ -650,6 +659,7 @@ impl P2PNode {
                 disable_mdns,
                 relay_only,
                 https_ingress.clone(),
+                self.config.metadata,
             )?
         };
 
@@ -798,6 +808,7 @@ impl P2PNode {
         disable_mdns: bool,
         relay_only: bool,
         https_ingress: Option<Multiaddr>,
+        privacy: crate::core::MetadataPrivacy,
     ) -> Result<Swarm<Behaviour>> {
         // NOTE: .with_quic() is disabled while the "quic" libp2p feature is off.
         // Bypass `.with_tcp` to splice optional ScrambleStream before Noise
@@ -881,7 +892,8 @@ impl P2PNode {
                     enable_relay_server,
                     disable_mdns,
                     relay_only,
-                )?;
+                )?
+                .with_metadata(privacy);
                 if let Some(ingress) = https_ingress.as_ref() {
                     behaviour.with_loopback_ingress_quotas(identity_for_behaviour.peer_id(), ingress)
                 } else {
@@ -1543,7 +1555,11 @@ impl P2PNode {
                     self.evict_idle_sessions();
                 }
 
+                Some(reply) = self.alias_rpc.replies.recv() => self.accept_alias_reply(reply),
                 _ = outbox_retry_tick.tick() => {
+                    if let Some(pause) = self.jittered_retry() {
+                        outbox_retry_tick.reset_after(pause);
+                    }
                     self.maintain_mailbox_receiver(&mut swarm);
                     self.maintain_mailbox_sender(&mut swarm);
                     self.prune_pending_recvs();
@@ -1811,6 +1827,9 @@ impl P2PNode {
                     let voice = info.protocols.iter()
                         .any(|p| p.as_ref() == crate::protocol::voice::VOICE_PROTOCOL);
                     self.note_voice_support(swarm, peer_id, voice);
+                    let metadata = info.protocols.iter()
+                        .any(|p| p.as_ref() == crate::protocol::metadata::METADATA_PROTOCOL);
+                    self.note_metadata_support(peer_id, metadata, unix_seconds_now());
                     // Audit F7: full identify payload includes the
                     // peer's listening addresses, agent string, and
                     // protocol set. None is plaintext-secret but all
@@ -1935,6 +1954,13 @@ impl P2PNode {
                     debug!("Ping failure with {}: {:?}", peer, e);
                 }
             }
+            crate::network::BehaviourEvent::JitterPing(ev) => {
+                if let Err(e) = ev.result {
+                    debug!("Ping failure with {}: {:?}", ev.peer, e);
+                }
+            }
+            // Only the name matters: nobody sends anything over it.
+            crate::network::BehaviourEvent::Metadata(_) => {}
         }
         Ok(())
     }
@@ -2738,6 +2764,17 @@ impl P2PNode {
             .ok()?;
         let recipient_prekey = self.reply_prekey(&peer)?;
         let timestamp = unix_seconds_now();
+        // R4: one of a few fixed sizes, with the real kind inside, for a peer that
+        // has proven it reads them. Everybody else gets the ordinary envelope.
+        let padding = self.config.metadata.padding && kind < crate::protocol::voice::KIND_VOICE_DM;
+        let frame = (padding && self.peer_accepts_metadata(&peer))
+            .then(|| crate::protocol::metadata::seal_frame(kind, plaintext, hello.is_some()).ok())
+            .flatten();
+        let padded = frame.is_some();
+        let (plaintext, kind) = match &frame {
+            Some(frame) => (frame.as_slice(), crate::protocol::metadata::KIND_PADDED),
+            None => (plaintext, kind),
+        };
         let repair_tag = self
             .message_store
             .as_ref()?
@@ -2774,11 +2811,18 @@ impl P2PNode {
 
         // Audio would grow by a half in the JSON envelope, so kinds 3 and 4
         // have a binary one, padded to a few fixed sizes.
-        let voice = kind >= crate::protocol::voice::KIND_VOICE_DM;
+        let voice = !padded && kind >= crate::protocol::voice::KIND_VOICE_DM;
         let encoded = if voice {
             crate::protocol::voice::encode_payload(&payload).map_err(Into::into)
+        } else if padded {
+            crate::protocol::metadata::encode_payload(&payload).map_err(Into::into)
         } else {
-            payload.to_bytes().map_err(anyhow::Error::from)
+            payload.to_bytes().map_err(anyhow::Error::from).map(|mut json| {
+                if self.accepts_metadata() && !self.config.deniable_dm {
+                    crate::protocol::metadata::announce(&mut json);
+                }
+                json
+            })
         };
         let payload_bytes = match encoded {
             Ok(b) => b,
@@ -2810,8 +2854,15 @@ impl P2PNode {
         let ttl = proto_msg.ttl;
         let encoded = if voice {
             crate::protocol::voice::encode_wire(&proto_msg).map_err(Into::into)
+        } else if padded {
+            crate::protocol::metadata::encode_wire(&proto_msg).map_err(Into::into)
         } else {
-            proto_msg.to_bytes().map_err(anyhow::Error::from)
+            proto_msg.to_bytes().map_err(anyhow::Error::from).map(|mut wire| {
+                if padding {
+                    crate::protocol::metadata::pad_legacy_wire(&mut wire);
+                }
+                wire
+            })
         };
         let wire_bytes = match encoded {
             Ok(b) => b,
@@ -2875,8 +2926,8 @@ impl P2PNode {
             let suite=store.outbox_suite_for_wire(outbox_id,wire_bytes)?;
             self.check_session_suite(peer,suite)?;
             let now=unix_seconds_now();
-            let record=crate::protocol::mailbox::MailboxRecord::with_deadline(wire_bytes.to_vec(),
-                self.identity.keypair(),now,store.outbox_expires_at(outbox_id)?)?;
+            let record=store.mailbox_sign_record(wire_bytes.to_vec(),self.identity.keypair(),now,
+                store.outbox_expires_at(outbox_id)?,self.config.metadata.sealed_mailbox)?;
             anyhow::ensure!(record.recipient==peer.to_bytes(),"offline recipient mismatch");
             store.mailbox_enqueue_outbox(outbox_id,record,now)?;
             Ok(())
@@ -2915,7 +2966,7 @@ impl P2PNode {
                     self.message_store.as_ref().ok_or_else(||anyhow::anyhow!("missing store"))?
                         .remember_return_prekey(&sender.to_bytes(), reference, envelope.timestamp)?;
                 }
-                Ok(())
+                self.note_metadata_proof(&envelope, &payload)
             })();
             if let Err(error) = remember {
                 warn!("Cannot persist authenticated reply prekey: {}", error);
@@ -2933,15 +2984,23 @@ impl P2PNode {
     ) -> DirectMessageResponse {
         // Step 1: parse the outer envelope.
         let voice = self.voice_enabled() && crate::protocol::voice::is_voice_wire(request_bytes);
-        let mut voice_payload = None;
-        let proto_msg = if voice {
-            match crate::protocol::voice::decode_wire(request_bytes) {
+        let padded = !voice
+            && self.accepts_metadata()
+            && crate::protocol::metadata::is_padded_wire(request_bytes);
+        let mut binary_payload = None;
+        let proto_msg = if voice || padded {
+            let decoded = if voice {
+                crate::protocol::voice::decode_wire(request_bytes)
+            } else {
+                crate::protocol::metadata::decode_wire(request_bytes)
+            };
+            match decoded {
                 Ok((message, payload)) => {
-                    voice_payload = Some(payload);
+                    binary_payload = Some(payload);
                     message
                 }
                 Err(e) => {
-                    warn!("Malformed voice part from {}: {}", transport_peer, e);
+                    warn!("Malformed message of fixed size from {}: {}", transport_peer, e);
                     return DirectMessageResponse::Rejected {
                         reason: crate::network::RejectionReason::InvalidContent,
                     };
@@ -3007,7 +3066,7 @@ impl P2PNode {
         }
 
         // Step 4: parse the encrypted payload.
-        let payload = match voice_payload {
+        let payload = match binary_payload {
             Some(payload) => payload,
             None => match EncryptedPayload::from_bytes(&proto_msg.payload) {
                 Ok(p) => p,
@@ -3017,7 +3076,8 @@ impl P2PNode {
                 }
             },
         };
-        if !voice && self.voice_enabled() && payload.kind >= crate::protocol::voice::KIND_VOICE_DM {
+        if !voice && !padded && (self.voice_enabled() || self.accepts_metadata())
+            && payload.kind >= crate::protocol::voice::KIND_VOICE_DM {
             // The voice kinds exist only in the voice envelope, whose size and
             // structure are checked before anything is decrypted.
             return DirectMessageResponse::Rejected {
@@ -3038,7 +3098,7 @@ impl P2PNode {
             match store.buffered_response(
                 &verified_sender.to_bytes(),
                 &self.peer_id().to_bytes(),
-                &payload.to_bytes().unwrap_or_default(),
+                &crate::protocol::voice::receipt_payload(&payload).unwrap_or_default(),
             ) {
                 Ok(Some(response)) => return response,
                 Ok(None) => {}
@@ -3596,7 +3656,8 @@ impl P2PNode {
     }
 
     fn has_committed_dm(&self, peer: PeerId, payload: &EncryptedPayload) -> Result<bool> {
-        if payload.kind > crate::protocol::voice::KIND_VOICE_GROUP {
+        let padded = self.accepts_metadata() && payload.kind == crate::protocol::metadata::KIND_PADDED;
+        if payload.kind > crate::protocol::voice::KIND_VOICE_GROUP && !padded {
             return Ok(false);
         }
         let store = self
@@ -3623,7 +3684,8 @@ impl P2PNode {
         bootstrap: bool,
     ) -> DirectMessageResponse {
         let last_kind = if self.voice_enabled() { crate::protocol::voice::KIND_VOICE_GROUP } else { 2 };
-        if expires_at <= unix_seconds_now() || payload.kind > last_kind {
+        let padded = self.accepts_metadata() && payload.kind == crate::protocol::metadata::KIND_PADDED;
+        if expires_at <= unix_seconds_now() || (payload.kind > last_kind && !padded) {
             return DirectMessageResponse::rejected();
         }
         match self.has_committed_dm(peer, payload) {
@@ -3714,7 +3776,21 @@ impl P2PNode {
                 Err(_) => return DirectMessageResponse::rejected(),
             };
         }
-        if payload.kind >= crate::protocol::voice::KIND_VOICE_DM {
+        // From here on the message is what the frame carries.
+        let (kind, plaintext) = if padded {
+            match crate::protocol::metadata::open_frame(&plaintext) {
+                Ok((kind, content)) => (kind, content.to_vec()),
+                Err(e) => {
+                    warn!("Malformed padded message from {}: {}", peer, e);
+                    return DirectMessageResponse::Rejected {
+                        reason: crate::network::RejectionReason::InvalidContent,
+                    };
+                }
+            }
+        } else {
+            (payload.kind, plaintext)
+        };
+        if kind >= crate::protocol::voice::KIND_VOICE_DM {
             return self.commit_voice_part(swarm, peer, payload, &plaintext, candidate, branch, keep, otpk_id, expires_at, bootstrap);
         }
         let mut group_event = None;
@@ -3738,11 +3814,12 @@ impl P2PNode {
             } else {
                 crate::storage::ReceiveState::Active(&state)
             });
-            if payload.kind == 0 {
+            let receipt = crate::protocol::voice::receipt_payload(payload)?;
+            if kind == 0 {
                 store.commit_received_dm_state(
                     &peer.to_bytes(),
                     &self.identity.peer_id().to_bytes(),
-                    &payload.to_bytes()?,
+                    &receipt,
                     &plaintext,
                     state,
                     otpk_id,
@@ -3753,9 +3830,9 @@ impl P2PNode {
                     crate::storage::GroupReceived {
                         sender: &peer.to_bytes(),
                         recipient: &self.peer_id().to_bytes(),
-                        payload: &payload.to_bytes()?,
+                        payload: &receipt,
                         content: &plaintext,
-                        kind: payload.kind,
+                        kind,
                         state,
                         otpk_id,
                         expires_at,
@@ -3774,8 +3851,8 @@ impl P2PNode {
                     self.sessions
                         .insert(peer, candidate.expect("active candidate"));
                 }
-                if payload.kind == 0 {
-                    self.dispatch_decrypted_content(swarm, peer, payload.kind, &plaintext);
+                if kind == 0 {
+                    self.dispatch_decrypted_content(swarm, peer, kind, &plaintext);
                 } else {
                     if let Some(group) = group_event {
                         self.emit_gui(GuiEvent::GroupMessageReceived {
@@ -4620,7 +4697,7 @@ impl P2PNode {
                     match store.buffered_response(
                         &peer.to_bytes(),
                         &self.peer_id().to_bytes(),
-                        &payload.to_bytes().unwrap_or_default(),
+                        &crate::protocol::voice::receipt_payload(&payload).unwrap_or_default(),
                     ) {
                         Ok(Some(_)) => continue,
                         Err(_) => continue,

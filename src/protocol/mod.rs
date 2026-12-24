@@ -2,6 +2,7 @@ pub mod group;
 pub mod group_recovery;
 pub mod mailbox;
 pub(crate) mod message;
+pub mod metadata;
 pub mod prekey;
 pub mod session_repair;
 pub mod voice;
