@@ -3,5 +3,6 @@ mod app;
 // every target (it exposes a no-op stub off-Android) so the forwarder call
 // site in `app.rs` needs no `cfg`; the JNI body inside is Android+gui gated.
 pub(crate) mod android_notify;
+mod windows_notify;
 
 pub use app::{build_app, run, run_with_transport};

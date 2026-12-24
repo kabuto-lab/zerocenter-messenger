@@ -560,3 +560,34 @@ async fn history_rows_carry_the_voice_field_the_page_reads() {
         assert_eq!(serde_json::to_value(state).unwrap(), json!(name));
     }
 }
+
+#[tokio::test]
+async fn own_name_and_key_checks_reach_the_node_with_both_spellings() {
+    use crate::core::safety::{SafetyDto, Verification};
+    let peer = crate::Identity::generate().peer_id();
+    let ask = |method: &'static str, params: Value| async move {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let request = tokio::spawn(async move { handle_method(&commands, method, &params).await });
+        let answer = |number: Option<String>, verification| Ok(SafetyDto { safety_number: number.unwrap_or_default(), verification });
+        match receiver.recv().await.unwrap() {
+            NodeCommand::QueryDisplayName(reply) => { let _ = reply.send(Ok(Some("Анна".into()))); }
+            NodeCommand::SetDisplayName(name, reply) => { let _ = reply.send(if name == "bad" { Err("Имя".into()) } else { Ok(Some(name)) }); }
+            NodeCommand::QuerySafety(asked, reply) => { assert_eq!(asked, peer); let _ = reply.send(answer(None, Verification::Changed)); }
+            NodeCommand::SetVerified(asked, number, reply) => { assert_eq!(asked, peer); let _ = reply.send(answer(number, Verification::Verified)); }
+            _ => panic!("wrong command for {method}"),
+        }
+        request.await.unwrap()
+    };
+    assert_eq!(ask("get_display_name", json!({})).await.unwrap(), json!("Анна"));
+    assert_eq!(ask("set_display_name", json!({"name":"Олег"})).await.unwrap(), json!("Олег"));
+    assert_eq!(ask("set_display_name", json!({"name":"bad"})).await.unwrap_err(), "Имя");
+    let id = peer.to_string();
+    assert_eq!(ask("get_safety", json!({"peerId":id})).await.unwrap()["verification"], "changed");
+    for params in [json!({"peerId":id,"safetyNumber":"12"}), json!({"peer_id":id,"safety_number":"12"})] {
+        assert_eq!(ask("set_verified", params).await.unwrap(), json!({"safety_number":"12","verification":"verified"}));
+    }
+    assert_eq!(ask("set_verified", json!({"peerId":id})).await.unwrap()["safety_number"], "");
+    let (commands, _receiver) = mpsc::channel(1);
+    let info = handle_method(&commands, "get_app_info", &json!({})).await.unwrap();
+    assert_eq!((info["version"].as_str(), info["notifications"].as_bool()), (Some(env!("CARGO_PKG_VERSION")), Some(false)));
+}

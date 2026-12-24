@@ -43,7 +43,7 @@ ME55 --webbridge 8787  ──libp2p/relay──►  peers
    cp packaging/ubuntu-touch/www/me55-bridge.js stage/www/
    cp dist/index.html stage/www/index.html
    cp dist/qrcode.js dist/app.js dist/styles.css dist/materials.css dist/messenger.css stage/www/
-   cp dist/voice.js dist/voice.css stage/www/
+   cp dist/voice.js dist/voice.css dist/settings.js dist/settings.css stage/www/
    cp -r dist/assets stage/www/
    ```
 

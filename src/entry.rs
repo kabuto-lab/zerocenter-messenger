@@ -286,39 +286,12 @@ pub async fn run() -> Result<()> {
         Ok(())
     }));
 
-    let my_pid_bytes = peer_id.to_bytes();
     handlers.insert("safety".to_string(), Box::new(move |peer_str: &str| -> Result<()> {
         let their_pid: PeerId = peer_str.trim().parse()
             .map_err(|e| anyhow::anyhow!("Invalid peer ID '{}': {}", peer_str, e))?;
-        let their_bytes = their_pid.to_bytes();
-
-        let (a, b) = if my_pid_bytes <= their_bytes {
-            (&my_pid_bytes[..], &their_bytes[..])
-        } else {
-            (&their_bytes[..], &my_pid_bytes[..])
-        };
-
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(b"ME55-safety-v1");
-        h.update(&(a.len() as u32).to_be_bytes());
-        h.update(a);
-        h.update(&(b.len() as u32).to_be_bytes());
-        h.update(b);
-        let digest = h.finalize();
-
-        let hex_str: String = digest[..20]
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect();
-        let groups: Vec<String> = hex_str
-            .as_bytes()
-            .chunks(5)
-            .map(|c| std::str::from_utf8(c).unwrap().to_string())
-            .collect();
 
         println!("\n🔐 Safety number for {}", their_pid);
-        println!("    {}", groups.join(" "));
+        println!("    {}", crate::core::safety::safety_number(&peer_id, &their_pid));
         println!(
             "\nCompare with the output of `safety {}` on the peer's device —",
             peer_id

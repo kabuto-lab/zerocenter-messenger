@@ -376,6 +376,22 @@ async fn handle_method(
                 .map_err(|e| e.to_string())?;
             rx.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
         }
+        "get_display_name" => query_result(cmd_tx, NodeCommand::QueryDisplayName).await,
+        "set_display_name" => {
+            let name = pstr(params, &["name"])?.to_string();
+            query_result(cmd_tx, |reply| NodeCommand::SetDisplayName(name, reply)).await
+        }
+        "get_safety" => {
+            let peer = parse_peer(params, &["peerId", "peer_id"])?;
+            query_result(cmd_tx, |reply| NodeCommand::QuerySafety(peer, reply)).await
+        }
+        "set_verified" => {
+            let peer = parse_peer(params, &["peerId", "peer_id"])?;
+            let number = params.get("safetyNumber").or_else(|| params.get("safety_number"))
+                .and_then(Value::as_str).map(str::to_string);
+            query_result(cmd_tx, |reply| NodeCommand::SetVerified(peer, number, reply)).await
+        }
+        "get_app_info" => Ok(json!(crate::core::app_info::AppInfo::current(false))),
         "delete_contact" => {
             let peer = parse_peer(params, &["peerId", "peer_id"])?;
             let (tx, rx) = oneshot::channel();

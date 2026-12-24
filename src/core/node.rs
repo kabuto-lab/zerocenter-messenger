@@ -329,6 +329,14 @@ pub enum NodeCommand {
         peer_id: PeerId,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
+    /// The owner's own name, kept on this device only.
+    QueryDisplayName(tokio::sync::oneshot::Sender<Result<Option<String>, String>>),
+    /// Reply is the name as stored.
+    SetDisplayName(String, tokio::sync::oneshot::Sender<Result<Option<String>, String>>),
+    QuerySafety(PeerId, tokio::sync::oneshot::Sender<Result<super::safety::SafetyDto, String>>),
+    /// `Some(number)` marks the key as compared, and only if that is still the
+    /// current number; `None` removes the mark.
+    SetVerified(PeerId, Option<String>, tokio::sync::oneshot::Sender<Result<super::safety::SafetyDto, String>>),
     /// Phase 5 GUI: return all local groups as GroupDto rows.
     QueryGroups(tokio::sync::oneshot::Sender<Vec<GroupDto>>),
     QueryGroupMessagePage(
@@ -350,6 +358,7 @@ pub struct ContactDto {
     pub alias: Option<String>,
     pub latest_message: Option<MessageDto>,
     pub last_incoming_id: i64,
+    pub verification: super::safety::Verification,
 }
 
 /// DTO returned to the GUI by `QueryMessages`. `is_own` lets the
@@ -384,6 +393,8 @@ pub struct NodeStatusDto {
     pub server_list_expires_at: Option<i64>,
     /// Monotonic counter of UI-relevant commits/events for revision-based resync.
     pub ui_revision: u64,
+    /// Own text messages not yet confirmed; `None` if the store cannot tell.
+    pub pending_outgoing: Option<i64>,
 }
 
 /// DTO returned to the GUI by `QueryGroups`. `group_id` is lowercase
@@ -505,6 +516,26 @@ impl P2PNode {
     /// the CLI path leaves this `None`.
     pub fn set_gui_event_sender(&mut self, tx: mpsc::Sender<GuiEvent>) {
         self.gui_tx = Some(tx);
+    }
+
+    fn local_store(&self) -> Result<&MessageStore> {
+        self.message_store.as_ref().ok_or_else(|| anyhow::anyhow!("Message store unavailable"))
+    }
+
+    fn safety(&self, peer: &PeerId) -> Result<super::safety::SafetyDto> {
+        let safety_number = super::safety::safety_number(&self.identity.peer_id(), peer);
+        let mark = self.local_store()?.verified_number(&peer.to_bytes())?;
+        let verification = super::safety::Verification::of(mark.as_deref(), &safety_number);
+        Ok(super::safety::SafetyDto { safety_number, verification })
+    }
+
+    fn set_verified(&self, peer: &PeerId, number: Option<String>) -> Result<super::safety::SafetyDto> {
+        if let Some(number) = &number {
+            anyhow::ensure!(*peer != self.identity.peer_id() && *number == self.safety(peer)?.safety_number,
+                "Код безопасности изменился. Сверьте его ещё раз.");
+        }
+        self.local_store()?.set_verified_number(&peer.to_bytes(), number.as_deref())?;
+        self.safety(peer)
     }
 
     fn bump_ui_revision(&self) -> u64 {
@@ -1220,6 +1251,7 @@ impl P2PNode {
                                 server_list: self.discovery.as_ref().map(|d| d.list).unwrap_or_default(),
                                 server_list_expires_at: self.discovery.as_ref().and_then(|d| d.expires_at),
                                 ui_revision: self.ui_revision.load(Ordering::SeqCst),
+                                pending_outgoing: self.message_store.as_ref().and_then(|s| s.pending_outgoing().ok()),
                             });
                         }
                         Some(NodeCommand::QueryMessagePage(peer, before, reply)) => {
@@ -1313,7 +1345,9 @@ impl P2PNode {
                                                     content: String::from_utf8_lossy(&m.ciphertext).into_owned(), timestamp: m.timestamp,
                                                 });
                                             ContactDto { peer_id: pid.to_string(), alias, latest_message,
-                                                last_incoming_id: s.last_incoming_message_id(&me, &pid_bytes).unwrap_or(0) }
+                                                last_incoming_id: s.last_incoming_message_id(&me, &pid_bytes).unwrap_or(0),
+                                                // Unreadable is "not verified", never "verified".
+                                                verification: self.safety(&pid).map(|s| s.verification).unwrap_or_default() }
                                         })
                                     })
                                     .collect(),
@@ -1365,6 +1399,20 @@ impl P2PNode {
                                 Err("no message store".to_string())
                             };
                             let _ = reply.send(result);
+                        }
+                        Some(NodeCommand::QueryDisplayName(reply)) => {
+                            let _ = reply.send(self.local_store().and_then(|s| s.display_name()).map_err(|e| e.to_string()));
+                        }
+                        Some(NodeCommand::SetDisplayName(name, reply)) => {
+                            let _ = reply.send(self.local_store().and_then(|s| s.set_display_name(&name)).map_err(|e| e.to_string()));
+                        }
+                        Some(NodeCommand::QuerySafety(peer, reply)) => {
+                            let _ = reply.send(self.safety(&peer).map_err(|e| e.to_string()));
+                        }
+                        Some(NodeCommand::SetVerified(peer, number, reply)) => {
+                            let result = self.set_verified(&peer, number);
+                            if result.is_ok() { self.bump_ui_revision(); }
+                            let _ = reply.send(result.map_err(|e| e.to_string()));
                         }
                         Some(NodeCommand::DeleteContact { peer_id, reply }) => {
                             // Removes the contact row + the conversation

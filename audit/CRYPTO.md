@@ -341,7 +341,7 @@ Where `(a, b) = sort_ascending(my_pid_bytes, their_pid_bytes)` — order-indepen
 
 Displayed as 40 hex characters in 8 space-separated groups of 5: `1a2b3 c4d5e f6789 ...`.
 
-**File:** `src/main.rs` (safety handler closure)
+**File:** `src/core/safety.rs` (CLI and interface use the same function). The interface can mark the number as compared; the mark lives in `local_profile` (`src/storage/local_profile.rs`) under the at-rest AEAD and holds the number itself, so it stops applying as soon as the number differs.
 
 ## 10. At-rest encryption
 

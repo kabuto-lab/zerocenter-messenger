@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const read = name => fs.readFileSync(path.join(__dirname, '../dist', name), 'utf8');
-const files = {'app.js': read('app.js'), 'voice.js': read('voice.js'), 'index.html': read('index.html')};
+const files = {'app.js': read('app.js'), 'settings.js': read('settings.js'), 'voice.js': read('voice.js'), 'qrcode.js': read('qrcode.js'), 'index.html': read('index.html')};
 
 // ---------------------------------------------------------------- DOM double
 const decode = text => text.replace(/&(amp|lt|gt|quot|#39);/g, (_, n) => ({amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'"}[n]));
@@ -80,7 +80,7 @@ function createDom(onScript) {
     emit(name, extra = {}) { const event = {target: this, preventDefault() {}, ...extra}; for (let n = this; n; n = n.parentNode) n.fire(name, event); document.fire(name, event); }
     showModal() { this.open = true; }
     close() { this.open = false; this.fire('close', {}); }
-    getContext() { return null; }
+    getContext() { return {fillRect: () => { this.painted = (this.painted || 0) + 1; }}; }
   }
   for (const [property, attribute] of [['id', 'id'], ['className', 'class'], ['type', 'type'], ['content', 'content']])
     Object.defineProperty(Element.prototype, property, {get() { return this.getAttribute(attribute) ?? ''; }, set(v) { this.setAttribute(attribute, v); }});
@@ -141,7 +141,7 @@ const now = Math.floor(Date.now() / 1000);
 
 async function boot(options = {}) {
   let time = 0, timerId = 0;
-  const timers = new Map(), calls = [], streams = [], recorders = [], audios = [], urls = new Set(), events = {}, handlers = {}, messages = {};
+  const timers = new Map(), calls = [], streams = [], recorders = [], audios = [], urls = new Set(), events = {}, handlers = {...options.handlers}, messages = {};
   let urlCount = 0, urlPeak = 0, unlistened = 0;
   const contacts = options.contacts || [{peer_id: 'anna', alias: 'Анна'}, {peer_id: 'boris', alias: '<img src=x onerror=1>Борис'}];
   const groups = [{group_id: 'team', name: 'Команда', member_count: 3}];
@@ -177,7 +177,8 @@ async function boot(options = {}) {
       get_runtime_status: {phase: 'running', generation: 1}, ensure_node: {phase: 'running'}, get_peer_id: 'self', get_contacts: contacts, get_groups: groups,
       get_node_status: {connected_peers: 1, transport_policy: 'legacy', listen_addresses: [], ui_revision: 1, platform: options.platform || 'windows'},
       get_message_page: () => messages[params.contact] || [], get_group_message_page: () => messages[params.groupId] || [],
-      send_voice_message: {voice_id: 'stored'},
+      send_voice_message: {voice_id: 'stored'}, get_display_name: null,
+      get_app_info: {version: '0.0.0', source_id: null, build_date: null, platform: 'windows', notifications: false},
     };
     assert.ok(command in defaults, 'unexpected IPC: ' + command);
     return structuredClone(typeof defaults[command] === 'function' ? defaults[command]() : defaults[command]);
@@ -193,8 +194,9 @@ async function boot(options = {}) {
   Object.assign(context, {
     window, document, console, MutationObserver: dom.MutationObserver, Audio: FakeAudio, Blob, btoa, atob, crypto: globalThis.crypto,
     performance: {now: () => time}, matchMedia: () => ({matches: false}), location: {href: 'tauri://localhost'}, queueMicrotask,
-    localStorage: {getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v)},
-    navigator: options.noDevices ? {} : {mediaDevices: {getUserMedia: async constraints => {
+    localStorage: {getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k)},
+    FormData: class { constructor(form) { this.form = form; } field(k) { return this.form.querySelector(`[name=${k}]`); } get(k) { return this.field(k)?.value ?? null; } getAll() { return []; } },
+    navigator: options.noDevices ? {} : {...options.navigator, mediaDevices: {getUserMedia: async constraints => {
       calls.push({command: 'getUserMedia', params: constraints});
       if (options.microphone) await options.microphone();
       const tracks = [new Track()], stream = {tracks, getTracks: () => tracks, getAudioTracks: () => tracks};
@@ -207,7 +209,9 @@ async function boot(options = {}) {
   });
   if (!options.noRecorder) context.MediaRecorder = MediaRecorder;
 
+  vm.runInContext(files['qrcode.js'], context, {filename: 'dist/qrcode.js'});
   vm.runInContext(files['app.js'], context, {filename: 'dist/app.js'});
+  vm.runInContext(files['settings.js'], context, {filename: 'dist/settings.js'});
   await flush();
   const $ = s => document.querySelector(s);
   const ui = {
@@ -238,7 +242,7 @@ async function boot(options = {}) {
     note: () => $('.voice-note')?.textContent || '', tray: () => $('.voice-item')?.textContent || '', toast: () => $('#toast').textContent,
     idle: () => !$('.voice-panel') && $('.voice-strip').hidden && streams.every(s => s.tracks.every(t => t.stopped)),
   };
-  await ui.open('d:anna');
+  if (!options.closed) await ui.open('d:anna');
   return ui;
 }
 // What VoiceDeliveryDto looks like for our own recording.
@@ -423,8 +427,8 @@ const tests = {
     await ui.open('d:boris'); await ui.type('черновик Борису'); await ui.open('d:anna');
     await ui.record(); await ui.open('d:boris');
     assert.equal(ui.$('#message-input').value, 'черновик Борису'); assert.equal(ui.$('.voice-strip').hidden, false);
-    assert.equal(ui.$('.voice-strip .voice-target').textContent, 'Для «Анна»'); assert.ok(!ui.$('#composer').classList.contains('voice-active'));
-    await ui.type(''); await ui.click('.voice-mic'); assert.match(ui.toast(), /Уже идёт запись для «Анна»/); assert.equal(ui.streams.length, 1);
+    assert.equal(ui.$('.voice-strip .voice-target').textContent, 'Для "Анна"'); assert.ok(!ui.$('#composer').classList.contains('voice-active'));
+    await ui.type(''); await ui.click('.voice-mic'); assert.match(ui.toast(), /Уже идёт запись для "Анна"/); assert.equal(ui.streams.length, 1);
     await ui.type('черновик Борису');
     await ui.act('finish'); await until(() => ui.sent().length === 1, 'send'); await flush();
     assert.equal(ui.sent()[0].chat.id, 'anna'); assert.equal(ui.$('#message-input').value, 'черновик Борису'); assert.ok(ui.idle());
@@ -652,7 +656,8 @@ const tests = {
   },
 };
 
-(async () => {
+module.exports = {boot, flush, deferred};
+if (require.main === module) (async () => {
   let failed = 0;
   for (const [name, run] of Object.entries(tests)) {
     try { await run(); console.log('PASS ' + name); } catch (error) { failed++; console.error('FAIL ' + name); console.error(error); }

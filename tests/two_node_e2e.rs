@@ -1773,3 +1773,56 @@ async fn group_create_and_message() {
     .await;
     assert!(got.is_ok(), "Bob never decrypted the group message");
 }
+
+async fn ask<T>(node: &TestNode, build: impl FnOnce(oneshot::Sender<T>) -> NodeCommand) -> T {
+    let (tx, rx) = oneshot::channel();
+    node.cmd_tx.send(build(tx)).await.unwrap();
+    timeout(Duration::from_secs(5), rx).await.unwrap().unwrap()
+}
+
+/// What the interface sees about a contact's key, through the same commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verified_key_is_never_inherited_by_another_key() {
+    use ME55_messenger::core::safety::Verification::*;
+    async fn contact(node: &TestNode, peer: PeerId) -> ME55_messenger::core::ContactDto {
+        let contacts = ask(node, NodeCommand::QueryContacts).await;
+        contacts.into_iter().find(|c| c.peer_id == peer.to_string()).expect("contact")
+    }
+    let mut alice = spawn_node("verify_alice").await;
+    let anna = spawn_node("verify_anna").await;
+    for (node, peer) in [(&alice, anna.peer_id), (&anna, alice.peer_id)] {
+        ask(node, |reply| NodeCommand::AddContact { peer_id: peer, alias: Some("Name".into()), reply })
+            .await
+            .unwrap();
+    }
+    let seen = ask(&alice, |reply| NodeCommand::QuerySafety(anna.peer_id, reply)).await.unwrap();
+    let theirs = ask(&anna, |reply| NodeCommand::QuerySafety(alice.peer_id, reply)).await.unwrap();
+    assert_eq!(seen.safety_number, theirs.safety_number);
+    assert_eq!(seen.verification, Unverified);
+
+    // Only the number that is current right now can be confirmed.
+    let mark = |number: &str| Some(number.to_string());
+    ask(&alice, |reply| NodeCommand::SetVerified(anna.peer_id, mark("00000"), reply)).await.unwrap_err();
+    assert_eq!(contact(&alice, anna.peer_id).await.verification, Unverified);
+    ask(&alice, |reply| NodeCommand::SetVerified(anna.peer_id, mark(&seen.safety_number), reply)).await.unwrap();
+    alice.restart().await;
+    assert_eq!(contact(&alice, anna.peer_id).await.verification, Verified);
+    assert_eq!(contact(&anna, alice.peer_id).await.verification, Unverified);
+
+    // Anna reinstalls: her new key writes to Alice and is a separate, unverified contact.
+    let new_anna = spawn_node("verify_anna_new").await;
+    connect(&new_anna, &alice).await;
+    ask(&new_anna, |reply| NodeCommand::SendStored(alice.peer_id, "new phone".into(), reply)).await.unwrap();
+    await_dm(&alice, new_anna.peer_id, "new phone").await;
+    let stranger = contact(&alice, new_anna.peer_id).await;
+    assert_eq!((stranger.verification, stranger.alias), (Unverified, None));
+    assert_eq!(contact(&alice, anna.peer_id).await.verification, Verified);
+
+    // Our own key changed under the same database: the old comparison is void.
+    alice.identity = Identity::generate();
+    alice.peer_id = alice.identity.peer_id();
+    alice.restart().await;
+    assert_eq!(contact(&alice, anna.peer_id).await.verification, Changed);
+    ask(&alice, |reply| NodeCommand::SetVerified(anna.peer_id, None, reply)).await.unwrap();
+    assert_eq!(contact(&alice, anna.peer_id).await.verification, Unverified);
+}

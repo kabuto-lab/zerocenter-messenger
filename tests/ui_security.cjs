@@ -26,6 +26,9 @@ async function fixture(page) {
       core:{invoke:async(command,p={})=>{
         window.calls.push({command,params:p});
         if(command==='get_peer_id') return '12D3KooWUITestProfile';
+        if(command==='get_display_name') return db.name||null;
+        if(command==='set_display_name') { db.name=p.name;return db.name||null; }
+        if(command==='get_app_info') return {version:'0.0.0',source_id:null,build_date:null,platform:'windows',notifications:true};
         if(command==='get_contacts') return structuredClone(db.contacts);
         if(command==='get_groups') return structuredClone(db.groups);
         if(command==='get_node_status') {
@@ -58,8 +61,9 @@ async function fixture(page) {
 }
 async function waitReady(page){await page.waitForFunction(()=>document.querySelectorAll('#chat-list [data-chat]').length===3);await page.evaluate(()=>document.fonts.ready);}
 async function back(page){if(page.viewportSize().width<=760&&await page.locator('#app').evaluate(el=>el.classList.contains('detail')))await page.locator('#conversation [data-action=back]').click();}
+async function openPane(page,pane){await back(page);await page.locator('[data-section=profile]').click();await page.locator(`.settings-item[data-pane=${pane}]`).click();}
 async function chooseTheme(page,theme){
-  await back(page);await page.locator('[data-section=profile]').click();await page.locator(`[data-theme=${theme}]`).click();
+  await back(page);await openPane(page,'appearance');await page.locator(`[data-theme=${theme}]`).click();
   assert.equal(await page.locator('body').getAttribute('data-world'),theme);
   assert.equal(await page.evaluate(()=>document.activeElement?.dataset.theme),theme);
   await back(page);await page.locator('[data-section=chats]').click();
@@ -100,13 +104,13 @@ async function main(){
         await back(page);
       }
       // QR uses the live ID; no synthetic QR asset ships.
-      await page.locator('[data-section=profile]').click();await page.locator('[data-action=my-qr]').click();
-      assert.equal(await page.locator('.id-code').textContent(),'12D3KooWUITestProfile');
-      assert.ok(await page.locator('#profile-qr').evaluate(canvas=>canvas.getContext('2d').getImageData(0,0,240,240).data.some((v,i)=>i%4!==3&&v===0)));
+      await openPane(page,'profile');await page.locator('#conversation [data-action=my-qr]').click();
+      assert.equal(await page.locator('#sheet .id-code').textContent(),'12D3KooWUITestProfile');
+      assert.ok(await page.locator('#profile-qr').evaluate(canvas=>canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data.some((v,i)=>i%4!==3&&v===0)));
       await page.locator('[data-action=close-sheet]').click();
-      await page.locator('[data-action=motion]').focus();await page.locator('[data-action=motion]').press('Space');
+      await openPane(page,'appearance');await page.locator('[data-action=motion]').focus();await page.locator('[data-action=motion]').press('Space');
       assert.equal(await page.evaluate(()=>document.activeElement?.dataset.action),'motion');
-      await page.locator('#conversation [data-action=connection]').click();await page.evaluate(()=>window.nodePeers=0);
+      await back(page);await page.locator('[data-section=chats]').click();await page.locator('#inbox [data-action=connection]').click();await page.evaluate(()=>window.nodePeers=0);
       await page.locator('#sheet [data-action=refresh]').click();
       await page.waitForFunction(()=>[...document.querySelectorAll('#sheet .detail-row')].some(el=>el.textContent.includes('Активных соединений')&&el.querySelector('strong').textContent==='0'));
       assert.equal(await page.evaluate(()=>document.activeElement?.dataset.action),'refresh');
@@ -162,7 +166,13 @@ async function main(){
       await page.waitForFunction(()=>document.querySelector('.header-person strong')?.textContent==='Новая группа');
       assert.equal(await page.evaluate(()=>window.auditXss),undefined);
       assert.deepEqual(errors,[]);
-      if(policy==='on')for(const size of [320,760]){await back(page);await page.setViewportSize({width:size,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);}
+      if(policy==='on')for(const size of [320,760,1100,1920]){await back(page);await page.setViewportSize({width:size,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+        // Every settings section: nothing wider than its pane, readable in both themes by the screenshots.
+        for(const pane of ['profile','connection','backup','privacy','notifications','appearance','about']){
+          await openPane(page,pane);
+          assert.deepEqual(await page.evaluate(()=>['#conversation','.settings-pane','#settings-column'].filter(s=>{const el=document.querySelector(s);return el&&el.scrollWidth>el.clientWidth;})),[],`${pane} at ${size}`);
+          await capture(page,`settings-${pane}-${size}.png`);
+        }}
       await page.close();
     }
     console.log('PASS: both themes × mobile/desktop × CSP on/off; IPC, QR, XSS, paging, drafts, send errors, races, groups and 320/760 widths.');

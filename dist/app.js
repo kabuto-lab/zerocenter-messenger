@@ -8,6 +8,7 @@ const sections = {chats:'Чаты',groups:'Группы',contacts:'Контак�
 const preferences = {
   get(key, fallback) { try { return localStorage.getItem('me55.' + key) ?? fallback; } catch { return fallback; } },
   set(key, value) { try { localStorage.setItem('me55.' + key, String(value)); } catch { /* Private-storage restrictions must not block messaging. */ } },
+  remove(key) { try { localStorage.removeItem('me55.' + key); } catch { /* As above. */ } },
 };
 const savedTheme=preferences.get('theme',matchMedia('(prefers-color-scheme: dark)').matches?'orbit':'lumen');
 const state = {
@@ -17,6 +18,7 @@ const state = {
   reduced:preferences.get('motion','system')==='reduced',drafts:new Map(),histories:new Map(),
   pending:new Set(),sendErrors:new Map(),reads:{},searchConversation:'',viewGeneration:0,loadSequence:new Map(),
   uiRevision:0,
+  settingsPane:'profile',displayName:null,appInfo:null,transportError:'',safety:null,notified:new Map(), // displayName null: not read yet, '': not set
   runtime:null,transport:null,transportBusy:false,transportWaiting:false,transportEpoch:0,transportRequest:0,transportMinGeneration:0,
 };
 const app=$('#app');
@@ -46,7 +48,7 @@ function avatar(c){return`<div class="avatar ${c.group?'group':c.color||'a'}" ar
 function button(name,action,label,extra=''){return`<button type="button" class="icon-button ${extra}" data-action="${action}" aria-label="${esc(label)}" title="${esc(label)}">${icon(name)}</button>`;}
 function toast(text){clearTimeout(toastTimer);$('#toast').textContent=text;$('#toast').classList.add('visible');toastTimer=setTimeout(()=>$('#toast').classList.remove('visible'),4500);}
 const transportProblems={policy_denied:'Адрес не разрешён выбранным режимом.',endpoint_missing:'Нет доступного HTTPS-адреса.',dns_failed:'Не удалось найти HTTPS-сервер.',tcp_failed:'Не удалось связаться с HTTPS-сервером.',tls_certificate_invalid:'Сертификат HTTPS-сервера не прошёл проверку.',tls_policy_mismatch:'HTTPS-сервер не поддерживает требуемую защиту соединения.',ws_upgrade_rejected:'HTTPS-сервер отклонил соединение.',noise_failed:'Не удалось подтвердить защищённое соединение с узлом.',peer_mismatch:'Сервер предъявил другой контактный ID.',ingress_unavailable:'HTTPS-сервер сейчас недоступен.',cancelled:'Подключение прервано.'};
-function policyName(policy){return policy==='https_only'?'Через веб':policy==='legacy'?'Прямое':'—';}
+function policyName(policy){return policy==='https_only'?'Через веб':policy==='legacy'?'Прямое':'нет данных';}
 function transportProblem(code){return transportProblems[code]||'Соединение пока недоступно. Повторите попытку.';}
 const runtimeProblems={node_failed:'Не удалось запустить узел. Проверьте способ соединения в профиле и повторите попытку.',node_panicked:'Узел неожиданно остановился. Повторите подключение.',node_stopped:'Узел остановлен. Повторите подключение.',not_started:'Узел ещё не запущен. Повторите подключение.'};
 // Codes of src/core/start_failure.rs. The node never sends the error text itself.
@@ -70,7 +72,34 @@ function connectionText(){
   if(state.status?.transport_policy==='https_only')return state.status.transport_degraded?'Через веб: соединение недоступно':state.status.strict_active?'Через веб: соединение доступно':'Через веб: подключение…';
   return state.status?.connected_peers>0?'Соединение доступно':'Поиск соединения';
 }
-function shortError(text){const t=runtimeProblem(text);return t.length>96?t.slice(0,93)+'…':t;}
+// Every error the user can see goes through here: what happened and what to do.
+// Unknown text stays available as a detail, without folder names.
+const errorTexts=[
+  [/timed out|outcome may require refresh/i,'Ответа не было слишком долго. Проверьте, выполнилось ли действие, и только потом повторите.'],
+  [/reply closed|command channel closed|coordinator closed|private bridge session|request limit/i,'Узел на устройстве не отвечает. Подождите немного и повторите, а если не поможет, перезапустите ME55.'],
+  [/unknown group|not a group member/i,'Вас или этой группы больше нет в списке. Обновите список групп.'],
+  [/group founder/i,'Менять состав может только создатель группы. Попросите его.'],
+  [/group name or member count/i,'Проверьте название группы и число участников.'],
+  [/group member limit/i,'В группе уже предельное число участников. Удалите кого-нибудь или создайте вторую группу.'],
+  [/message store unavailable|no message store/i,'База переписки недоступна. Перезапустите ME55.'],
+  [/database or disk is full|no space left/i,'На устройстве нет места. Освободите его и повторите.'],
+  [/database is locked/i,'База переписки занята. Закройте другие окна ME55 и повторите.'],
+  [/readonly database|permission denied|access is denied/i,'Нет доступа к папке профиля. Проверьте права на неё и повторите.'],
+  [/invalid endpoint multiaddr|endpoint must be|endpoint too long/i,'Адрес сервера записан неверно. Скопируйте его целиком, вместе с ID узла в конце.'],
+  [/duplicate .*endpoint|too many .*endpoint/i,'Адреса серверов повторяются или их слишком много. Оставьте по одной строке на адрес.'],
+  [/transport settings|settings directory|settings lock/i,'Не удалось прочитать или сохранить настройку соединения. Повторите, а если не поможет, перезапустите ME55.'],
+  [/peer ?id|multihash|base-?58|invalid group member ID/i,'Это не похоже на контактный ID. Скопируйте его целиком, он начинается с 12D3KooW.'],
+];
+function withoutPaths(text){return text.replace(/(?:[A-Za-z]:[\\/]|\\\\|\/(?:data|home|Users|storage|var|tmp)\/)[^\s"'<>|]*/g,'(папка)');}
+function humanError(error){
+  const text=String(error?.message||error||'').trim(),known=runtimeProblem(text);
+  if(known!==text)return known;
+  const found=errorTexts.find(([pattern])=>pattern.test(text));
+  if(found)return found[1];
+  if(/^[^A-Za-z]*[А-Яа-яЁё]/.test(text)&&!/[A-Za-z]:\\/.test(text))return text;
+  return`Не получилось. Повторите, а если не поможет, перезапустите ME55. Подробности: ${withoutPaths(text).slice(0,200)||'не указаны'}`;
+}
+function shortError(text){const t=humanError(text);return t.length>96?t.slice(0,93)+'…':t;}
 function unread(c){return c.lastIncoming>(Number(state.reads[c.key])||0);}
 function saveDraft(){const el=$('#message-input');if(el&&state.selected)state.drafts.set(state.selected,el.value);}
 function markRead(c){
@@ -93,7 +122,7 @@ function renderRows(){
   const items=listItems();
   if(!items.length){
     const title=state.booting?'Загружаем разговоры…':state.error?'Не удалось подключиться':state.query?'Никого не нашли':state.filter==='unread'?'Вы всё прочитали':state.section==='groups'?'Пока нет групп':'Начните свой первый разговор';
-    target.innerHTML=`<div class="empty-list"><strong>${title}</strong><p>${esc(state.error?runtimeProblem(state.error):(state.query?'Попробуйте другое имя.':'Добавьте человека по его контактному ID или обменяйтесь QR-кодами.'))}</p>${state.booting?'':`<button class="secondary" data-action="${state.error?'refresh':state.section==='groups'?'create-group':'add-contact'}">${state.error?'Повторить подключение':state.section==='groups'?'Создать группу':'Добавить контакт'}</button>${state.error&&state.runtime?.phase==='failed'?'<button class="secondary" data-action="transport-settings">Способ соединения</button>':''}`}</div>`;return;
+    target.innerHTML=`<div class="empty-list"><strong>${title}</strong><p>${esc(state.error?humanError(state.error):(state.query?'Попробуйте другое имя.':'Добавьте человека по его контактному ID или обменяйтесь QR-кодами.'))}</p>${state.booting?'':`<button class="secondary" data-action="${state.error?'refresh':state.section==='groups'?'create-group':'add-contact'}">${state.error?'Повторить подключение':state.section==='groups'?'Создать группу':'Добавить контакт'}</button>${state.error&&state.runtime?.phase==='failed'?'<button class="secondary" data-action="transport-settings">Способ соединения</button>':''}${state.error||state.query?'':'<button class="secondary" data-action="welcome">Как это работает</button>'}`}</div>`;return;
   }
   const focused=document.activeElement?.closest('[data-chat]')?.dataset.chat;
   target.innerHTML=items.map(c=>`<button type="button" class="chat-row ${state.selected===c.key?'selected':''}" data-chat="${esc(c.key)}" aria-label="${esc(c.name)}${unread(c)?', новые сообщения':''}" title="${esc(c.name)}" ${state.selected===c.key?'aria-current="true"':''}><span class="row-identity"><span class="compact-name" aria-hidden="true">${esc(c.name)}</span><span class="row-avatar">${avatar(c)}${unread(c)&&state.section!=='contacts'?'<b class="unread dot" aria-hidden="true"></b>':''}</span><time class="compact-time" aria-hidden="true">${esc(timeText(c.latest?.timestamp))}</time></span><span class="row-text"><span class="row-top"><strong>${esc(c.name)}</strong><time>${esc(timeText(c.latest?.timestamp))}</time></span><span class="row-bottom"><p>${esc(state.section==='contacts'?c.id:c.latest?.content||(c.group?`${c.member_count} участников`:'Нажмите, чтобы написать'))}</p></span></span></button>`).join('');
@@ -102,8 +131,9 @@ function renderRows(){
 function connectionButton(){return`<button class="connection-button" data-action="connection"><i class="status-dot ${connectionReady()?'':'warn'}"></i><span>${esc(connectionText())}</span>${icon('arrow')}</button>`;}
 function renderInbox(){
   const compact=state.section==='chats';$('#inbox').classList.toggle('compact-chats',compact);
+  if(state.section==='profile'){renderSettingsList();return;}
   $('#inbox').innerHTML=compact?`<header class="compact-toolbar ${state.searchOpen?'search-open':''}"><div class="compact-tools" ${state.searchOpen?'inert':''}><h1>Чаты</h1><button class="compact-control all-control ${state.filter==='all'?'active':''}" data-filter="all" aria-pressed="${state.filter==='all'}">Все</button><button class="compact-control ${state.filter==='unread'?'active':''}" data-filter="unread" aria-label="Непрочитанные" aria-pressed="${state.filter==='unread'}">${icon('unread')}</button><button class="compact-control" data-action="add-contact" aria-label="Добавить контакт">${icon('plus')}</button><button class="compact-control" data-action="open-list-search" aria-label="Найти разговор" aria-expanded="${state.searchOpen}">${icon('search')}</button></div><div class="compact-search" ${state.searchOpen?'':'inert'}><button class="compact-control" data-action="close-list-search" aria-label="Закрыть поиск">${icon('back')}</button><label class="sr-only" for="compact-search-input">Найти разговор</label><input id="compact-search-input" type="search" placeholder="Найти разговор…" autocomplete="off" value="${esc(state.query)}"></div></header><header class="inbox-heading"><h1>Чаты</h1>${button("plus","add-contact","Добавить контакт")}</header><label class="search-wrap">${icon("search")}<input id="list-search" type="search" placeholder="Найти разговор" aria-label="Поиск в списке" value="${esc(state.query)}"></label><div class="filters" role="group" aria-label="Фильтр чатов"><button class="filter ${state.filter==="all"?"active":""}" data-filter="all" aria-pressed="${state.filter==="all"}">Все</button><button class="filter ${state.filter==="unread"?"active":""}" data-filter="unread" aria-pressed="${state.filter==="unread"}">Непрочитанные</button></div><div class="chat-list" id="chat-list"></div><div class="inbox-foot">${connectionButton()}</div>`
-    :`<header class="inbox-heading"><h1>${sections[state.section]}</h1>${state.section==='profile'?'':button('plus',state.section==='groups'?'create-group':'add-contact',state.section==='groups'?'Создать группу':'Добавить контакт')}</header>${state.section==='profile'?'<div class="profile-aside"><h2>Ваше пространство.</h2><p>Контактный код и настройки этого устройства.</p><button class="primary wide" data-action="profile-open">Открыть профиль</button></div>':`<label class="search-wrap">${icon('search')}<input id="list-search" type="search" placeholder="Найти разговор" aria-label="Поиск в списке" value="${esc(state.query)}"></label><div class="chat-list" id="chat-list"></div>`}<div class="inbox-foot">${connectionButton()}</div>`;
+    :`<header class="inbox-heading"><h1>${sections[state.section]}</h1>${button('plus',state.section==='groups'?'create-group':'add-contact',state.section==='groups'?'Создать группу':'Добавить контакт')}</header><label class="search-wrap">${icon('search')}<input id="list-search" type="search" placeholder="Найти разговор" aria-label="Поиск в списке" value="${esc(state.query)}"></label><div class="chat-list" id="chat-list"></div><div class="inbox-foot">${connectionButton()}</div>`;
   renderRows();
 }
 const resendRequiredCodes=new Set(['protocol_upgrade_requires_resend','session_replaced_requires_resend','expired_prekey','unknown_prekey_generation','pq_policy_requires_resend','invalid_content']);
@@ -169,6 +199,7 @@ async function retryMessage(historyId,prepareResend=false){
 }
 function renderMessages(scroll=false){
   const container=$('#message-wrap'),chat=currentChat();if(!container||!chat)return;
+  setLive($('#key-notice'),keyNotice(chat));setLive($('#chat-subtitle'),chatSubtitle(chat));
   const page=state.histories.get(chat.key),scroller=$('.conversation-scroll');
   const nearBottom=scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<100,oldTop=scroller.scrollTop,oldHeight=scroller.scrollHeight;
   const messages=(page?.rows||[]).filter(m=>!state.searchConversation||m.content.toLocaleLowerCase().includes(state.searchConversation.toLocaleLowerCase()));
@@ -176,17 +207,46 @@ function renderMessages(scroll=false){
   container.innerHTML=`<div class="privacy-note">${icon('lock')}Переписка защищена сквозным шифрованием</div>${page?.hasOlder?'<button class="load-older" data-action="older">Более ранние сообщения</button>':''}${state.historyError?`<div class="empty-list" role="alert"><p>${esc(state.historyError)}</p><button class="secondary" data-action="reload-history">Повторить загрузку</button></div>`:!page?'<div class="empty-list" role="status">Загружаем переписку…</div>':messages.length?messages.map(m=>{
     const date=new Date(m.timestamp*1000).toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric'}),heading=date!==day?`<p class="day-label">${esc(date)}</p>`:'';day=date;
     return`${heading}<article class="message ${m.is_own?'mine':''}" data-message-id="${esc(m.id)}"><div class="message-author">${esc(m.is_own?'Вы':chat.group?personName(m.sender):chat.name)}</div><div class="bubble">${esc(m.content)}</div><div class="message-meta"><time>${esc(timeText(m.timestamp))}</time>${m.is_own?messageDelivery(m,chat.group):''}</div></article>`;
-  }).join(''):`<div class="empty-list">${state.searchConversation?'В переписке нет таких слов.':'Начните с простого «привет».'}</div>`}${state.pending.has(chat.key)?'<p class="privacy-note" role="status">Сохраняем сообщение на устройстве…</p>':''}`;
+  }).join(''):`<div class="empty-list">${state.searchConversation?'В переписке нет таких слов.':'Начните с простого "привет".'}</div>`}${state.pending.has(chat.key)?'<p class="privacy-note" role="status">Сохраняем сообщение на устройстве…</p>':''}`;
   if(scroll===true||nearBottom)scroller.scrollTop=scroller.scrollHeight;else scroller.scrollTop=scroll==='older'?oldTop+Math.max(0,scroller.scrollHeight-oldHeight):oldTop;
   $('#send-error')?.remove();const error=state.sendErrors.get(chat.key);
   if(error){const el=document.createElement('p');el.id='send-error';el.className='send-error';el.setAttribute('role','alert');el.textContent=error;$('.composer-area')?.append(el);}
   markRead(chat);renderRows();
 }
+// Replace only what changed, and keep keyboard focus on the same control.
+const focusKeys=['policy','safety','pane','action','copy'];
+function setLive(target,html){
+  if(!target||target.shownHtml===html)return;
+  const active=document.activeElement,key=target.contains?.(active)?focusKeys.find(k=>active.dataset?.[k]):null,value=key&&active.dataset[key];
+  target.shownHtml=html;target.innerHTML=html;
+  if(key)$$('button',target).find(el=>el.dataset[key]===value)?.focus();
+}
+const verificationLabels={verified:'Ключ проверен',changed:'Ключ изменился',unverified:'Ключ не проверен'};
+function verificationOf(contact){return Object.hasOwn(verificationLabels,contact.verification||'')?contact.verification:'unverified';}
+function chatSubtitle(chat){return esc(chat.group?`${chat.member_count} участников`:`Личная переписка · ${verificationLabels[verificationOf(chat)].toLocaleLowerCase()}`);}
+const sameName=(a,b)=>!!a&&!!b&&a.trim().toLocaleLowerCase()===b.trim().toLocaleLowerCase();
+function namesake(id,alias){
+  const others=state.contacts.filter(c=>c.id!==id&&sameName(c.alias,alias));
+  return others.find(c=>c.verification==='verified')||others[0];
+}
+// A contact ID is the person's key. A changed key therefore arrives as another
+// contact: with no name, or with a name you already have.
+function keyNotice(chat){
+  if(chat.group)return'';
+  const mark=verificationOf(chat),twin=namesake(chat.id,chat.alias);
+  const check=`<button type="button" class="secondary" data-safety="${esc(chat.id)}">Сверить ключ</button>`;
+  if(mark==='changed')return`<div class="notice error" role="alert"><p><strong>Ключ не тот, который вы проверяли.</strong> Не пишите ничего важного, пока не сверите его заново.</p>${check}</div>`;
+  if(twin&&mark!=='verified')return`<div class="notice ${twin.verification==='verified'?'error':'warn'}" role="alert"><p><strong>${twin.verification==='verified'?`Это не тот ключ, который вы проверяли у "${esc(twin.name)}".`:`У вас два контакта с именем "${esc(chat.name)}", ключи у них разные.`}</strong> Так бывает после смены телефона или переустановки. Но так же выглядит и чужой человек под этим именем. Спросите по другому каналу и сверьте ключ.</p>${check}</div>`;
+  if(!chat.alias)return`<div class="notice warn"><p><strong>Контакт без имени.</strong> Если вы его не добавляли, это может быть кто угодно, даже если он называет себя знакомым.</p><button type="button" class="secondary" data-action="chat-info">Дать имя</button>${check}</div>`;
+  return'';
+}
+// The first screen depends on whether anyone is there yet, so it follows the state.
+function landing(){return`<div class="orb-mark">${icon('chats')}</div>${allChats().length||state.booting||state.error?`<h2>Хороший разговор начинается с человека.</h2><p>Выберите контакт в списке или обменяйтесь контактным кодом.</p><button class="primary" data-action="add-contact">${icon('plus')}Добавить контакт</button>`:`<h2>Добро пожаловать в ME55</h2><p>Здесь нет номера телефона и почты. Вместо них у вас контактный код: передайте его человеку, и он сможет вам написать.</p><button class="primary" data-action="my-qr">${icon('qr')}Показать мой код</button><button class="secondary" data-action="add-contact">${icon('plus')}Добавить контакт</button><button class="secondary" data-action="welcome">Как это работает</button>`}`;}
 function renderConversation(){
   if(state.section==='profile'){renderProfile();return;}
   const chat=currentChat(),panel=$('#conversation');
-  if(!chat){panel.innerHTML=`<div class="landing-content"><div class="orb-mark">${icon('chats')}</div><h2>Хороший разговор начинается с человека.</h2><p>Выберите контакт в списке или обменяйтесь контактным кодом.</p><button class="primary" data-action="add-contact">${icon('plus')}Добавить контакт</button></div>`;return;}
-  panel.innerHTML=`<header class="chat-header">${button('back','back','Назад к списку','back')}<button class="header-person" data-action="chat-info" aria-label="Информация: ${esc(chat.name)}">${avatar(chat)}<span><strong>${esc(chat.name)}</strong><small>${esc(chat.group?`${chat.member_count} участников`:'Личная переписка')}</small></span></button><div class="header-actions">${button('search','search-conversation','Поиск в переписке','desktop-action')}${button('info','chat-info','О разговоре')}</div></header><div class="conversation-scroll"><div class="message-wrap" id="message-wrap"></div></div><div class="composer-area"><form class="composer" id="composer"><label class="sr-only" for="message-input">Сообщение</label><textarea id="message-input" rows="1" maxlength="4000" placeholder="Написать сообщение…">${esc(state.drafts.get(chat.key)||'')}</textarea><button type="submit" class="send-button" aria-label="Отправить сообщение" ${!state.drafts.get(chat.key)?.trim()||state.pending.has(chat.key)?'disabled':''}>${icon('send')}</button></form><p class="composer-caption">Enter — отправить · Shift + Enter — новая строка</p></div>`;
+  if(!chat){panel.innerHTML=`<div class="landing-content" id="landing"></div>`;setLive($('#landing'),landing());return;}
+  panel.innerHTML=`<header class="chat-header">${button('back','back','Назад к списку','back')}<button class="header-person" data-action="chat-info" aria-label="Информация: ${esc(chat.name)}">${avatar(chat)}<span><strong>${esc(chat.name)}</strong><small id="chat-subtitle">${chatSubtitle(chat)}</small></span></button><div class="header-actions">${button('search','search-conversation','Поиск в переписке','desktop-action')}${button('info','chat-info','О разговоре')}</div></header><div id="key-notice"></div><div class="conversation-scroll"><div class="message-wrap" id="message-wrap"></div></div><div class="composer-area"><form class="composer" id="composer"><label class="sr-only" for="message-input">Сообщение</label><textarea id="message-input" rows="1" maxlength="4000" placeholder="Написать сообщение…">${esc(state.drafts.get(chat.key)||'')}</textarea><button type="submit" class="send-button" aria-label="Отправить сообщение" ${!state.drafts.get(chat.key)?.trim()||state.pending.has(chat.key)?'disabled':''}>${icon('send')}</button></form><p class="composer-caption">Enter - отправить · Shift + Enter - новая строка</p></div>`;
   renderMessages(true);
 }
 const THEME_COLOR_KEYS=['canvas','surface','side','ink','muted','line','accent','accentText','selected','incoming','outgoing','outgoingInk','warn','warnBg','error','errorBg','good','control'];
@@ -235,7 +295,7 @@ function normalizeTheme(data){
   if(data.base!=='lumen'&&data.base!=='orbit')throw new Error('Поле base должно быть "lumen" или "orbit".');
   if(data.colorScheme!=='light'&&data.colorScheme!=='dark')throw new Error('Поле colorScheme должно быть "light" или "dark".');
   const name=typeof data.name==='string'?data.name.trim():'';
-  if(!name||name.length>80||/[\u0000-\u001f]/.test(name))throw new Error('Поле name — название темы, до 80 символов.');
+  if(!name||name.length>80||/[\u0000-\u001f]/.test(name))throw new Error('Поле name - название темы, до 80 символов.');
   const fallback=builtinPack(data.base);
   const colors=themeObject(data.colors,'colors');
   for(const key of Object.keys(colors))if(!THEME_COLOR_KEYS.includes(key))throw new Error('Неизвестное поле colors.'+key+'.');
@@ -243,16 +303,16 @@ function normalizeTheme(data){
   const typeIn=data.type==null?{}:themeObject(data.type,'type');
   const type={fontFamily:typeIn.fontFamily??fallback.type.fontFamily,fontSize:typeIn.fontSize??fallback.type.fontSize,letterSpacing:typeIn.letterSpacing??fallback.type.letterSpacing,ease:typeIn.ease??fallback.type.ease};
   if(!themeFont(type.fontFamily))throw new Error('type.fontFamily содержит недопустимые символы.');
-  if(!themeLength(type.fontSize,12,28))throw new Error('type.fontSize — размер от 12px до 28px.');
-  if(!/^-?(?:0|[0-9]{1,2}(?:\.[0-9]{1,3})?)(?:px|em)$/.test(type.letterSpacing))throw new Error('type.letterSpacing — значение вроде -0.03em.');
-  if(!themeEase(type.ease))throw new Error('type.ease — функция cubic-bezier(...).');
+  if(!themeLength(type.fontSize,12,28))throw new Error('type.fontSize - размер от 12px до 28px.');
+  if(!/^-?(?:0|[0-9]{1,2}(?:\.[0-9]{1,3})?)(?:px|em)$/.test(type.letterSpacing))throw new Error('type.letterSpacing - значение вроде -0.03em.');
+  if(!themeEase(type.ease))throw new Error('type.ease - функция cubic-bezier(...).');
   const spaceIn=data.space==null?{}:themeObject(data.space,'space');
   const space={radius:spaceIn.radius??fallback.space.radius,controlRadius:spaceIn.controlRadius??fallback.space.controlRadius,bubbleRadius:spaceIn.bubbleRadius??fallback.space.bubbleRadius,pagePadding:spaceIn.pagePadding??fallback.space.pagePadding,profilePadding:spaceIn.profilePadding??fallback.space.profilePadding};
-  if(!themeLength(space.radius,0,40))throw new Error('space.radius — радиус от 0px до 40px.');
-  if(!themeLength(space.controlRadius,0,32))throw new Error('space.controlRadius — радиус от 0px до 32px.');
-  if(!themeLength(space.bubbleRadius,0,40))throw new Error('space.bubbleRadius — радиус от 0px до 40px.');
-  if(!themePadding(space.pagePadding))throw new Error('space.pagePadding — отступ CSS из 1–4 значений в px.');
-  if(!themeLength(space.profilePadding,0,80))throw new Error('space.profilePadding — один отступ от 0px до 80px.');
+  if(!themeLength(space.radius,0,40))throw new Error('space.radius - радиус от 0px до 40px.');
+  if(!themeLength(space.controlRadius,0,32))throw new Error('space.controlRadius - радиус от 0px до 32px.');
+  if(!themeLength(space.bubbleRadius,0,40))throw new Error('space.bubbleRadius - радиус от 0px до 40px.');
+  if(!themePadding(space.pagePadding))throw new Error('space.pagePadding - отступ CSS из 1-4 значений в px.');
+  if(!themeLength(space.profilePadding,0,80))throw new Error('space.profilePadding - один отступ от 0px до 80px.');
   const shadowIn=data.shadows==null?{}:themeObject(data.shadows,'shadows');
   const shadows={depth:shadowIn.depth??fallback.shadows.depth,surface:shadowIn.surface??fallback.shadows.surface,raised:shadowIn.raised??fallback.shadows.raised,pressed:shadowIn.pressed??fallback.shadows.pressed};
   for(const key of ['depth','surface','raised','pressed'])if(!themeShadow(shadows[key]))throw new Error('Тень shadows.'+key+' содержит недопустимые символы. Без url(), кавычек и точек с запятой.');
@@ -262,18 +322,18 @@ function normalizeTheme(data){
     for(const key of Object.keys(raw)){if(!THEME_SURFACE_KEYS.includes(key))throw new Error('Неизвестное поле surfaces.'+key+'.');if(!themeBackground(raw[key]))throw new Error('Фон surfaces.'+key+' не похож на цвет или градиент CSS.');surfaces[key]=raw[key].trim();}
   }
   const meta=data.metaThemeColor==null?colors.canvas:data.metaThemeColor;
-  if(!themeSolid(meta))throw new Error('metaThemeColor — цвет адресной строки, например #071614.');
+  if(!themeSolid(meta))throw new Error('metaThemeColor - цвет адресной строки, например #071614.');
   return {id:'custom',name,base:data.base,colorScheme:data.colorScheme,metaThemeColor:meta,colors,type,space,shadows,surfaces};
 }
 function decorateTheme(pack){
   return {
-    _comment:'Тема оформления ME55. Поля _comment можно удалять: программа их пропускает. Поправьте значения, сохраните файл, затем нажмите «Загрузить» и «Применить». Lumen и Orbit в профиле всегда возвращают встроенный вид.',
+    _comment:'Тема оформления ME55. Поля _comment можно удалять: программа их пропускает. Поправьте значения, сохраните файл, затем нажмите "Загрузить" и "Применить". Lumen и Orbit в профиле всегда возвращают встроенный вид.',
     format:'me55-theme',version:1,id:pack.id,name:pack.name,base:pack.base,colorScheme:pack.colorScheme,metaThemeColor:pack.metaThemeColor,
-    colors:{_comment:'accent красит кнопки, аватар профиля и значок непрочитанного. ink — основной текст, muted — вторичный, incoming и outgoing — пузыри сообщений. canvas — запасной фон страницы, если нет surfaces.body. Формат: #rrggbb, #rrggbbaa или rgb()/hsl().',...pack.colors},
+    colors:{_comment:'accent красит кнопки, аватар профиля и значок непрочитанного. ink - основной текст, muted - вторичный, incoming и outgoing - пузыри сообщений. canvas - запасной фон страницы, если нет surfaces.body. Формат: #rrggbb, #rrggbbaa или rgb()/hsl().',...pack.colors},
     type:{_comment:'Шрифт, корневой размер, трекинг заголовков и кривая анимации.',...pack.type},
-    space:{_comment:'radius — общий радиус. controlRadius — кнопки. bubbleRadius — сообщения. pagePadding — переписка (до 4 значений). profilePadding — одно значение для профиля.',...pack.space},
+    space:{_comment:'radius - общий радиус. controlRadius - кнопки. bubbleRadius - сообщения. pagePadding - переписка (до 4 значений). profilePadding - одно значение для профиля.',...pack.space},
     shadows:{_comment:'Тени CSS без url() и кавычек. none убирает тень.',...pack.shadows},
-    surfaces:{_comment:'Необязательные фоны. Цвет, transparent или градиент без url() и кавычек; слои через запятую, как background в CSS. body — страница, app — большое поле, navigation и inbox — панели, header — шапка, composer — ввод, dialog — окно, control — обычные кнопки, rowSelected — выбранный чат, nav — пункты меню. Удалите ключ, чтобы взять цвет из colors.',...pack.surfaces}
+    surfaces:{_comment:'Необязательные фоны. Цвет, transparent или градиент без url() и кавычек; слои через запятую, как background в CSS. body - страница, app - большое поле, navigation и inbox - панели, header - шапка, composer - ввод, dialog - окно, control - обычные кнопки, rowSelected - выбранный чат, nav - пункты меню. Удалите ключ, чтобы взять цвет из colors.',...pack.surfaces}
   };
 }
 function clearThemeStyle(){
@@ -320,15 +380,18 @@ function applyCustomTheme(pack,options={}){
 }
 function themeFileButton(action,label,path){return `<button type="button" class="theme-file-link" data-action="${action}">${label}</button>`;}
 function themeImportControl(){return `<label class="theme-file-link">Загрузить<input id="theme-file" class="theme-file-input" type="file" accept=".json,application/json,text/json,text/plain,application/octet-stream,*/*" aria-label="Загрузить тему"></label>`;}
-function profileIdentity(){
-  const stored=String(preferences.get('name.'+state.peer,'')||'').trim();
-  const unset=!stored||stored==='Мой профиль';
-  return {display:unset?'Без имени':stored,unset,stored:unset?'':stored};
-}
-function shortPeerId(id){
-  const s=String(id||'');
-  if(s.length<16)return s||'ID ещё загружается';
-  return s.slice(0,10)+'…'+s.slice(-6);
+// The name lives in the encrypted profile. Earlier versions kept it in the page's
+// own storage in clear text: move it once and remove the old copy.
+async function loadLocalProfile(){
+  try{state.appInfo??=await invoke('get_app_info');}catch{/* The screen says there is no data. */}
+  if(state.displayName!==null||!state.peer)return;
+  const peer=state.peer,legacy='name.'+peer,old=String(preferences.get(legacy,'')||'').trim();
+  try{
+    let name=await invoke('get_display_name')||'';
+    if(!name&&old&&old!=='Мой профиль')name=await invoke('set_display_name',{name:Array.from(old).slice(0,40).join('').trim()})||'';
+    if(peer!==state.peer)return;
+    preferences.remove(legacy);state.displayName=name;
+  }catch{/* Asked again on the next refresh. */}
 }
 function downloadThemeBlob(filename,text){
   const blob=new Blob([text],{type:'application/json'});
@@ -367,14 +430,14 @@ function exportTheme(){
   downloadThemeBlob(filename,text);
   toast(done);
 }
-function themeErrorSheet(message){showSheet('Не удалось загрузить тему',`<p role="alert">${esc(message)}</p><p class="explanation">Нужен JSON с "format": "me55-theme" и "version": 1. Скачайте образец кнопкой «Выгрузить» и меняйте значения, не устройство файла.</p><button type="button" class="secondary wide" data-action="close-sheet">Закрыть</button>`);}
+function themeErrorSheet(message){showSheet('Не удалось загрузить тему',`<p role="alert">${esc(message)}</p><p class="explanation">Нужен JSON с "format": "me55-theme" и "version": 1. Скачайте образец кнопкой "Выгрузить" и меняйте значения, не устройство файла.</p><button type="button" class="secondary wide" data-action="close-sheet">Закрыть</button>`);}
 function themePreviewSheet(pack,filename){
   const chips=['canvas','accent','ink','outgoing'].map(key=>`<i style="background:${pack.colors[key]}" title="${key}"></i>`).join('');
-  showSheet('Загрузить тему',`<p>Файл проверен. Вид ещё не менялся — «Применить» включит его на этом устройстве. Lumen и Orbit останутся в переключателе.</p><p class="theme-file-name">${esc(filename)}</p><div class="theme-swatches" aria-hidden="true">${chips}</div><div class="detail-row"><span>Название</span><strong>${esc(pack.name)}</strong></div><div class="detail-row"><span>Основа</span><strong>${pack.base==='lumen'?'Lumen':'Orbit'}</strong></div><div class="detail-row"><span>Акцент</span><strong>${esc(pack.colors.accent)}</strong></div><div class="detail-row"><span>Текст</span><strong>${esc(pack.colors.ink)}</strong></div><div class="form-footer"><button type="button" class="secondary" data-action="close-sheet">Отмена</button><button type="button" class="primary" data-action="apply-theme">Применить</button></div>`);
+  showSheet('Загрузить тему',`<p>Файл проверен. Вид ещё не менялся - "Применить" включит его на этом устройстве. Lumen и Orbit останутся в переключателе.</p><p class="theme-file-name">${esc(filename)}</p><div class="theme-swatches" aria-hidden="true">${chips}</div><div class="detail-row"><span>Название</span><strong>${esc(pack.name)}</strong></div><div class="detail-row"><span>Основа</span><strong>${pack.base==='lumen'?'Lumen':'Orbit'}</strong></div><div class="detail-row"><span>Акцент</span><strong>${esc(pack.colors.accent)}</strong></div><div class="detail-row"><span>Текст</span><strong>${esc(pack.colors.ink)}</strong></div><div class="form-footer"><button type="button" class="secondary" data-action="close-sheet">Отмена</button><button type="button" class="primary" data-action="apply-theme">Применить</button></div>`);
 }
 function readThemeFile(file){
   if(!file)return;
-  if(file.size>100000){themeErrorSheet('Файл больше 100 КБ. Тема ME55 — небольшой JSON.');return;}
+  if(file.size>100000){themeErrorSheet('Файл больше 100 КБ. Тема ME55 - небольшой JSON.');return;}
   const reader=new FileReader();
   reader.onload=()=>{
     try{
@@ -396,14 +459,6 @@ function bootAppearance(){
   }
   setTheme(savedTheme==='lumen'?'lumen':'orbit');
 }
-function renderProfile(){
-  const identity=profileIdentity();
-  const themePressed=w=>state.themeMode!=='custom'&&state.world===w;
-  const themeNote=state.themeMode==='custom'
-    ?`Своё оформление «${esc(state.customPack?.name||'без имени')}». Lumen и Orbit возвращают встроенный вид.`
-    :'Для тонкой настройки: выгрузите файл темы, правьте и загрузите обратно.';
-  $('#conversation').innerHTML=`<header class="chat-header">${button('back','back','Назад','back')}<strong>Профиль</strong><div class="header-actions">${button('edit','edit-profile','Изменить имя')}</div></header><div class="profile-content"><div class="profile-top"><div class="avatar"><span>${esc(initial(identity.display))}</span></div><div><h2 class="${identity.unset?'profile-name-unset':''}">${esc(identity.display)}</h2><p class="profile-sub">${esc(shortPeerId(state.peer))}</p>${identity.unset?`<button type="button" class="profile-name-cta" data-action="edit-profile">Задать имя</button>`:''}</div></div><h3>Оформление</h3><div class="theme-picker theme-segment" role="group" aria-label="Тема интерфейса">${['lumen','orbit'].map(w=>`<button type="button" class="theme-choice" data-theme="${w}" aria-pressed="${themePressed(w)}"><i class="swatch ${w}" aria-hidden="true"></i>${w==='lumen'?'Lumen':'Orbit'}</button>`).join('')}</div><details class="theme-file"><summary>Файл темы</summary><div class="theme-file-row" role="group" aria-label="Файл темы">${themeFileButton('export-theme','Выгрузить')}${themeImportControl()}</div><p class="theme-note">${themeNote}</p></details><div class="settings-list"><button class="setting" data-action="my-qr">${icon('qr')}<span><strong>Мой контактный код</strong><small>QR или скопировать ID</small></span>${icon('arrow')}</button><button class="setting" data-action="connection">${icon('signal')}<span><strong>Подключение</strong><small>${esc(connectionText())}</small></span>${icon('arrow')}</button><button class="setting" data-action="transport-settings">${icon('signal')}<span><strong>Способ соединения</strong><small>HTTPS или обычное соединение</small></span>${icon('arrow')}</button><button class="setting" data-action="delivery-info">${icon('lock')}<span><strong>Статусы сообщений</strong><small>Локальное сохранение, не доставка</small></span>${icon('arrow')}</button><button type="button" class="setting setting-toggle" data-action="motion" aria-pressed="${state.reduced}">${icon('motion')}<span><strong>Меньше движения</strong><small>${state.reduced?'Включено на этом устройстве':'Как в системе'}</small></span><span class="toggle" aria-hidden="true"></span></button></div><p class="profile-note">Имя и оформление сохраняются на этом устройстве. Собеседник называет ваш контакт у себя.</p></div>`;
-}
 function renderAll(){renderNavigation();renderInbox();app.classList.toggle('detail',state.detail);renderConversation();}
 function setTheme(theme){
   clearThemeStyle();
@@ -416,9 +471,9 @@ function setTheme(theme){
   }
 }
 function setSection(section){
-  if(!sections[section])return;saveDraft();state.viewGeneration++;state.section=section;state.query='';state.filter='all';state.searchOpen=false;state.searchConversation='';state.historyError='';state.detail=section==='profile';
+  if(!sections[section])return;saveDraft();state.viewGeneration++;state.section=section;state.query='';state.filter='all';state.searchOpen=false;state.searchConversation='';state.historyError='';state.detail=false;
   const selected=currentChat();if(section==='groups'&&!selected?.group||section==='contacts'&&selected?.group)state.selected=null;
-  renderAll();
+  renderAll();if(section==='profile')settingsOpened();
 }
 async function openChat(key){
   if(!chatByKey(key))return;saveDraft();const entering=app.clientWidth<=760&&!state.detail;
@@ -463,21 +518,22 @@ async function snapshotOnce(){
   state.runtime=runtime;
   if(before?.generation!==runtime?.generation||['starting','stopping','stopped','failed'].includes(runtime?.phase)||(Number(runtime?.generation)||0)<state.transportMinGeneration)throw new Error('node unavailable: runtime generation changed');
   state.transportMinGeneration=0;
-  if(state.peer!==peer){state.peer=peer;try{const value=JSON.parse(preferences.get('read.'+peer,'{}'));state.reads=value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch{state.reads={};}}
+  if(state.peer!==peer){state.peer=peer;state.displayName=null;try{const value=JSON.parse(preferences.get('read.'+peer,'{}'));state.reads=value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch{state.reads={};}}
   state.contacts=contacts.map((c,i)=>({...c,key:keyFor(false,c.peer_id),id:c.peer_id,name:c.alias||shortId(c.peer_id),color:['a','b','c','d','e'][i%5],latest:c.latest_message,lastIncoming:c.last_incoming_id||0}));
   state.groups=groups.map(g=>({...g,key:keyFor(true,g.group_id),id:g.group_id,group:true,latest:g.latest_message,lastIncoming:g.last_incoming_id||0}));
   const nextRev=Number(status?.ui_revision)||0;
   // Gap >1 means pushes were dropped (bounded event queue) or we missed a
-  // poll — drop cached threads so loadThread reloads from durable history.
+  // poll - drop cached threads so loadThread reloads from durable history.
   if(state.uiRevision&&nextRev>state.uiRevision+1)state.histories.clear();
   state.uiRevision=nextRev;state.status=status;state.error='';state.booting=false;
   if(state.selected&&!currentChat()){state.selected=null;state.detail=false;state.viewGeneration++;app.classList.remove('detail');renderConversation();}
   // Update list/status only: a snapshot must not replace the textarea/caret.
   if(!$('#chat-list')&&state.section!=='profile')renderInbox();else renderRows();
+  if(state.displayName===null||!state.appInfo)await loadLocalProfile();
   refreshConnectionUi();
   if(state.selected&&state.section!=='profile'){
     const key=state.selected,generation=state.viewGeneration;
-    try{await loadThread(key);}catch(e){if(key===state.selected&&generation===state.viewGeneration){state.historyError=String(e.message||e);renderMessages();}}
+    try{await loadThread(key);}catch(e){if(key===state.selected&&generation===state.viewGeneration){state.historyError=humanError(e);renderMessages();}}
   }
 }
 async function ensureNodeReady(){
@@ -540,24 +596,28 @@ function showSheet(title,html){
 }
 function closeSheet(){$('#sheet').close();}
 function transportSheetVisible(){return $('#sheet').open&&$('#sheet-title')?.textContent==='Способ соединения';}
+function runtimeText(){return {starting:'Запускается',running:'Работает',stopping:'Останавливается',stopped:'Остановлен',failed:'Не удалось запустить',desktop:'Работает'}[state.runtime?.phase]||'Проверяем состояние';}
+function transportNotice(){
+  const status=state.status,phase=state.runtime?.phase,switching=transportLocked();
+  const problem=switching?`<p class="explanation" role="status">Переключаем на "${esc(policyName(state.transport?.settings?.policy))}". Обычно это занимает до ${TRANSPORT_WAIT_SECONDS} секунд, выбор пока закрыт.</p>`:phase==='failed'?`<p class="form-error" role="status">${esc(humanError(state.error||runtimeError(state.runtime)||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
+  return problem+(!switching&&status?.transport_policy==='https_only'&&status.transport_degraded?'<p class="explanation">Очередь сообщений сохранена. Повторим подключение "Через веб" без автоматического перехода на "Прямое".</p>':'');
+}
 function transportDetails(){
   const status=state.status;
-  const phase=state.runtime?.phase;
-  const runtimeText={starting:'Запускается',running:'Работает',stopping:'Останавливается',stopped:'Остановлен',failed:'Не удалось запустить',desktop:'Работает'}[phase]||'Проверяем состояние';
   const active=status?policyName(status.transport_policy):'Пока не подтверждён';
-  const switching=transportLocked();
-  const problem=switching?`<p class="explanation" role="status">Переключаем на «${esc(policyName(state.transport?.settings?.policy))}». Обычно это занимает до ${TRANSPORT_WAIT_SECONDS} секунд, выбор пока закрыт.</p>`:phase==='failed'?`<p class="form-error" role="status">${esc(runtimeProblem(state.error||runtimeError(state.runtime)||'node_failed'))}</p>`:status?.transport_degraded?`<p class="form-error" role="status">${esc(transportProblem(status.transport_error))}</p>`:'';
   const routes=(status?.listen_addresses||[]).filter(address=>String(address).includes('/p2p-circuit'));
-  return`<div class="detail-row"><span>Узел на устройстве</span><strong>${esc(runtimeText)}</strong></div><div class="detail-row"><span>Текущий способ соединения</span><strong>${esc(active)}</strong></div><div class="detail-row"><span>Доступных relay</span><strong>${status?.relay_reservations??'—'}</strong></div>${problem}${!switching&&status?.transport_policy==='https_only'&&status.transport_degraded?'<p class="explanation">Очередь сообщений сохранена. Повторим подключение «Через веб» без автоматического перехода на «Прямое».</p>':''}${routes.length?`<details class="theme-file"><summary>Активные relay-маршруты</summary>${routes.map(route=>`<div class="id-code">${esc(route)}</div>`).join('')}</details>`:''}`;
+  return`<div class="detail-row"><span>Узел на устройстве</span><strong>${esc(runtimeText())}</strong></div><div class="detail-row"><span>Текущий способ соединения</span><strong>${esc(active)}</strong></div><div class="detail-row"><span>Доступных relay</span><strong>${status?.relay_reservations??'нет данных'}</strong></div>${transportNotice()}${routes.length?`<details class="theme-file"><summary>Активные relay-маршруты</summary>${routes.map(route=>`<div class="id-code">${esc(route)}</div>`).join('')}</details>`:''}`;
 }
 const TRANSPORT_WAIT_SECONDS=25;
 function refreshConnectionUi(){
+  setLive($('#landing'),landing());
   const foot=$('.inbox-foot');if(foot)foot.innerHTML=connectionButton();
   const effective=$('#transport-effective'),details=effective&&transportDetails();
   // Rewriting equal text would close an opened list and repeat the announcement.
   if(effective&&effective.shownDetails!==details){effective.shownDetails=details;effective.innerHTML=details;}
   const locked=transportLocked()||!state.transport?.can_change;
   const fields=$('#transport-fields'),save=$('#transport-save'),retry=$('#transport-retry');
+  if(state.section==='profile')refreshSettings();
   if(fields)fields.disabled=locked;
   if(save){save.disabled=locked;save.textContent=transportLocked()?'Переключаем…':'Сохранить и переподключить';}
   if(retry)retry.disabled=transportLocked();
@@ -579,7 +639,7 @@ function renderTransportSheet(){
   const view=state.transport;if(!view)return;
   const settings=view.settings,locked=!view.can_change;
   const fields=[['bootstraps','Адреса для поиска сети'],['relays','Relay для передачи сообщений'],['mailbox_keepers','Хранители временных сообщений']];
-  showSheet('Способ соединения',`<div id="transport-effective" aria-live="polite">${transportDetails()}</div>${view.load_error?`<p class="form-error" role="alert">${esc(view.load_error)}</p><p class="explanation">Существующая настройка не изменена. Выберите режим и явно сохраните новую настройку, чтобы заменить повреждённый файл.</p>`:''}<form id="transport-form"><fieldset id="transport-fields" class="transport-options" ${locked||transportLocked()?'disabled':''}><legend>${view.load_error?'Новая настройка':'Сохранённый выбор'}</legend><label class="member-choice"><span>Прямое</span><input type="radio" name="policy" value="legacy" ${!view.load_error&&settings.policy==='legacy'?'checked':''}></label><label class="member-choice"><span>Через веб</span><input type="radio" name="policy" value="https_only" ${!view.load_error&&settings.policy==='https_only'?'checked':''} ${view.https_supported?'':'disabled'}></label>${view.https_supported?'':'<p class="explanation">В этой сборке режим «Через веб» недоступен.</p>'}<details class="theme-file"><summary>Адреса серверов</summary><p class="explanation">Оставьте поля пустыми для встроенного поиска сети. Если вам выдали адреса серверов, вставьте каждый в отдельную строку. Для режима «Через веб» нужен полный WSS-адрес с ID узла.</p>${fields.map(([key,label])=>`<label class="field">${label}<textarea name="${key}" rows="3" maxlength="65536" spellcheck="false" autocomplete="off">${esc((settings[key]||[]).join('\n'))}</textarea></label>`).join('')}</details></fieldset>${locked?`<p class="explanation">${esc(view.locked_reason||'Способ соединения задан при запуске приложения.')}</p>`:''}<p class="form-error" role="alert"></p><button id="transport-save" type="submit" class="primary wide" ${locked||transportLocked()?'disabled':''}>${transportLocked()?'Переключаем…':'Сохранить и переподключить'}</button></form><p class="explanation">Настройка действует на этом устройстве, в том числе после перезапуска. Профиль и очередь сообщений сохраняются.</p><button id="transport-retry" class="secondary wide" data-action="retry-transport" ${transportLocked()?'disabled':''}>Повторить подключение</button>`);
+  showSheet('Способ соединения',`<div id="transport-effective" aria-live="polite">${transportDetails()}</div>${view.load_error?`<p class="form-error" role="alert">${esc(humanError(view.load_error))}</p><p class="explanation">Существующая настройка не изменена. Выберите режим и явно сохраните новую настройку, чтобы заменить повреждённый файл.</p>`:''}<form id="transport-form"><fieldset id="transport-fields" class="transport-options" ${locked||transportLocked()?'disabled':''}><legend>${view.load_error?'Новая настройка':'Сохранённый выбор'}</legend><label class="member-choice"><span>Прямое</span><input type="radio" name="policy" value="legacy" ${!view.load_error&&settings.policy==='legacy'?'checked':''}></label><label class="member-choice"><span>Через веб</span><input type="radio" name="policy" value="https_only" ${!view.load_error&&settings.policy==='https_only'?'checked':''} ${view.https_supported?'':'disabled'}></label>${view.https_supported?'':'<p class="explanation">В этой сборке режим "Через веб" недоступен.</p>'}<details class="theme-file"><summary>Адреса серверов</summary><p class="explanation">Оставьте поля пустыми для встроенного поиска сети. Если вам выдали адреса серверов, вставьте каждый в отдельную строку. Для режима "Через веб" нужен полный WSS-адрес с ID узла.</p>${fields.map(([key,label])=>`<label class="field">${label}<textarea name="${key}" rows="3" maxlength="65536" spellcheck="false" autocomplete="off">${esc((settings[key]||[]).join('\n'))}</textarea></label>`).join('')}</details></fieldset>${locked?`<p class="explanation">${esc(view.locked_reason||'Способ соединения задан при запуске приложения.')}</p>`:''}<p class="form-error" role="alert"></p><button id="transport-save" type="submit" class="primary wide" ${locked||transportLocked()?'disabled':''}>${transportLocked()?'Переключаем…':'Сохранить и переподключить'}</button></form><p class="explanation">Настройка действует на этом устройстве, в том числе после перезапуска. Профиль и очередь сообщений сохраняются.</p><button id="transport-retry" class="secondary wide" data-action="retry-transport" ${transportLocked()?'disabled':''}>Повторить подключение</button>`);
 }
 async function openTransportSettings(){
   const request=++state.transportRequest;
@@ -589,7 +649,7 @@ async function openTransportSettings(){
     if(request!==state.transportRequest||!transportSheetVisible())return;
     state.transport=view;state.runtime=view.runtime;renderTransportSheet();
   }catch(error){
-    if(request===state.transportRequest&&transportSheetVisible())showSheet('Способ соединения',`<p class="form-error" role="alert">${esc(String(error.message||error))}</p><button class="secondary wide" data-action="transport-settings">Повторить загрузку</button>`);
+    if(request===state.transportRequest&&transportSheetVisible())showSheet('Способ соединения',`<p class="form-error" role="alert">${esc(humanError(error))}</p><button class="secondary wide" data-action="transport-settings">Повторить загрузку</button>`);
   }
 }
 async function applyTransportSettings(form,data){
@@ -597,11 +657,14 @@ async function applyTransportSettings(form,data){
   if(!state.transport?.can_change)throw new Error(state.transport?.locked_reason||'Настройка задана при запуске приложения.');
   const settings={...state.transport.settings,policy:String(data.get('policy')||'')};
   if(!['https_only','legacy'].includes(settings.policy))throw new Error('Выберите способ соединения.');
-  if(settings.policy==='https_only'&&!state.transport.https_supported)throw new Error('В этой сборке режим «Через веб» недоступен.');
+  if(settings.policy==='https_only'&&!state.transport.https_supported)throw new Error('В этой сборке режим "Через веб" недоступен.');
   for(const key of['bootstraps','relays','mailbox_keepers'])settings[key]=String(data.get(key)||'').split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+  await applyTransport(settings,$('fieldset',form));
+}
+async function applyTransport(settings,fields=null){
   const nextGeneration=(Number(state.runtime?.generation)||0)+1;
   saveDraft();state.transportBusy=true;state.transportEpoch++;state.transportRequest++;
-  const fields=$('fieldset',form);if(fields)fields.disabled=true;refreshConnectionUi();
+  if(fields)fields.disabled=true;refreshConnectionUi();
   try{
     const view=await invoke('set_transport_settings',{settings});
     state.transport=view;state.runtime=view.runtime;state.transportRequest++;
@@ -625,20 +688,33 @@ async function retryTransport(){
   await waitForTransport();
 }
 function contactSheet(){
-  showSheet('Новый контакт',`<p>Попросите человека открыть «Мой контактный код» в профиле и передать вам его ID.</p><form id="contact-form"><label class="field">Имя<input name="alias" maxlength="60" placeholder="Как зовут человека" autofocus autocomplete="off"></label><label class="field">Контактный ID<input name="peer" maxlength="180" required spellcheck="false" autocomplete="off" placeholder="12D3KooW…"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Добавить контакт</button></form>`);
+  showSheet('Новый контакт',`<p>Попросите человека открыть в ME55 раздел "Профиль" и прислать вам его контактный код. Код начинается с 12D3KooW.</p><form id="contact-form"><label class="field">Имя<input name="alias" maxlength="60" placeholder="Как зовут человека" autofocus autocomplete="off"></label><label class="field">Контактный ID<input name="peer" maxlength="180" required spellcheck="false" autocomplete="off" placeholder="12D3KooW…"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Добавить контакт</button></form>`);
 }
 function groupSheet(){
-  showSheet('Новая группа',`<p>Название и участники — всё, что нужно для начала.</p><form id="group-form"><label class="field">Название группы<input name="name" maxlength="80" required autofocus placeholder="Например, наши выходные"></label>${state.contacts.map(c=>`<label class="member-choice">${avatar(c)}<span>${esc(c.name)}</span><input type="checkbox" name="member" value="${esc(c.id)}" aria-label="Добавить ${esc(c.name)}"></label>`).join('')}<p class="form-error" role="alert"></p><button class="primary wide" type="submit">Создать группу</button></form>`);
+  showSheet('Новая группа',`<p>Название и участники - всё, что нужно для начала.</p><form id="group-form"><label class="field">Название группы<input name="name" maxlength="80" required autofocus placeholder="Например, наши выходные"></label>${state.contacts.map(c=>`<label class="member-choice">${avatar(c)}<span>${esc(c.name)}</span><input type="checkbox" name="member" value="${esc(c.id)}" aria-label="Добавить ${esc(c.name)}"></label>`).join('')}<p class="form-error" role="alert"></p><button class="primary wide" type="submit">Создать группу</button></form>`);
+}
+// The same name with another key: say so before saving, let the user insist.
+async function saveContact(form,peer,alias){
+  const twin=namesake(peer,alias),insisted=form.dataset.twin===peer+' '+alias;
+  if(twin&&!insisted){
+    form.dataset.twin=peer+' '+alias;
+    throw new Error(`У вас уже есть "${twin.name}" с другим ключом. Возможно, человек сменил телефон, а возможно, это кто-то другой. Уточните у него по другому каналу. Чтобы всё равно сохранить, нажмите кнопку ещё раз.`);
+  }
+  await invoke('add_contact',{peerId:peer,alias});await sync();
 }
 function chatInfo(){
   const c=currentChat();if(!c)return;
-  showSheet(c.name,`<div class="id-code">${esc(c.id)}</div><button class="secondary wide" data-copy="${esc(c.id)}">${icon('copy')}Скопировать ID</button>${c.group?`<div class="detail-row"><span>Участников</span><strong>${c.member_count}</strong></div><p class="explanation">Изменять состав может создатель группы.</p>${c.is_founder?`<form id="member-form"><label class="field">ID участника<input name="peer" required spellcheck="false" placeholder="12D3KooW…"></label><p class="form-error" role="alert"></p><div class="form-footer"><button type="submit" class="secondary" name="operation" value="remove">Удалить</button><button type="submit" class="primary" name="operation" value="add">Добавить</button></div></form>`:''}<button class="secondary wide destructive" data-action="leave-group">Покинуть группу</button>`:`<p class="explanation">Удаление контакта уберёт его и локальную историю этого разговора.</p><button class="secondary wide destructive" data-action="confirm-delete">Удалить контакт</button>`}`);
+  showSheet(c.name,`<div class="id-code">${esc(c.id)}</div><button class="secondary wide" data-copy="${esc(c.id)}">${icon('copy')}Скопировать ID</button>${c.group?`<div class="detail-row"><span>Участников</span><strong>${c.member_count}</strong></div><p class="explanation">Изменять состав может создатель группы.</p>${c.is_founder?`<form id="member-form"><label class="field">ID участника<input name="peer" required spellcheck="false" placeholder="12D3KooW…"></label><p class="form-error" role="alert"></p><div class="form-footer"><button type="submit" class="secondary" name="operation" value="remove">Удалить</button><button type="submit" class="primary" name="operation" value="add">Добавить</button></div></form>`:''}<button class="secondary wide destructive" data-action="leave-group">Покинуть группу</button>`:`<form id="rename-form"><label class="field">Имя контакта<input name="alias" maxlength="60" required autocomplete="off" value="${esc(c.alias||'')}"></label><p class="form-error" role="alert"></p><button class="secondary wide" type="submit">Сохранить имя</button></form><div class="detail-row"><span>Ключ</span><strong>${verificationLabels[verificationOf(c)]}</strong></div><button type="button" class="secondary wide" data-safety="${esc(c.id)}">${icon('lock')}Сверить ключ</button><p class="explanation">Удаление контакта уберёт его и локальную историю этого разговора.</p><button class="secondary wide destructive" data-action="confirm-delete">Удалить контакт</button>`}`);
 }
 function showQr(){
   if(!state.peer){toast('Контактный ID ещё загружается.');return;}
-  showSheet('Ваш контактный код',`<div class="qr-plate"><canvas id="profile-qr" width="240" height="240" role="img" aria-label="QR вашего контактного ID"></canvas></div><div class="id-code">${esc(state.peer)}</div><button class="primary wide" data-copy="${esc(state.peer)}">${icon('copy')}Скопировать ID</button>`);
+  showSheet('Ваш контактный код',`<div class="qr-plate large"><canvas id="profile-qr" width="480" height="480" role="img" aria-label="QR вашего контактного ID"></canvas></div><div class="id-code">${esc(state.peer)}</div><button class="primary wide" data-copy="${esc(state.peer)}">${icon('copy')}Скопировать ID</button>`);
+  drawQr($('#profile-qr'));
+}
+function drawQr(canvas){
+  if(!canvas||!state.peer)return;
   const qr=qrcode(0,'M');qr.addData(state.peer);qr.make();
-  const canvas=$('#profile-qr'),ctx=canvas.getContext('2d'),n=qr.getModuleCount(),cell=Math.floor(canvas.width/(n+8)),offset=Math.floor((canvas.width-cell*n)/2);
+  const ctx=canvas.getContext('2d'),n=qr.getModuleCount(),cell=Math.floor(canvas.width/(n+8)),offset=Math.floor((canvas.width-cell*n)/2);
   ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.fillStyle='#000';
   for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qr.isDark(r,c))ctx.fillRect(offset+c*cell,offset+r*cell,cell,cell);
 }
@@ -654,7 +730,7 @@ async function sendMessage(){
     if(state.drafts.get(key)?.trim()===content)state.drafts.delete(key);
     if(state.selected===key&&$('#message-input')?.value.trim()===content){$('#message-input').value='';$('#message-input').style.height='';}
     await sync();
-  }catch(e){state.sendErrors.set(key,'Текст сохранён в поле ввода. '+String(e.message||e));}
+  }catch(e){state.sendErrors.set(key,'Текст сохранён в поле ввода. '+humanError(e));}
   finally{state.pending.delete(key);if(state.selected===key){updateSendButton();renderMessages(true);}}
 }
 function updateSendButton(){const b=$('.send-button');if(b)b.disabled=!$('#message-input')?.value.trim()||state.pending.has(state.selected);}
@@ -666,7 +742,7 @@ async function submitForm(form,submitter){
       await applyTransportSettings(form,data);
     }else if(form.id==='contact-form'){
       const peer=String(data.get('peer')).trim();if(peer===state.peer)throw new Error('Это ваш ID. Укажите ID собеседника.');
-      await invoke('add_contact',{peerId:peer,alias:String(data.get('alias')||'').trim()});await sync();closeSheet();state.section='contacts';await openChat(keyFor(false,peer));
+      await saveContact(form,peer,String(data.get('alias')||'').trim());closeSheet();state.section='contacts';await openChat(keyFor(false,peer));
     }else if(form.id==='group-form'){
       const name=String(data.get('name')).trim();if(!name)throw new Error('Дайте группе название.');const previous=new Set(state.groups.map(g=>g.id));
       await invoke('create_group',{name,members:data.getAll('member')});await sync();
@@ -676,12 +752,15 @@ async function submitForm(form,submitter){
       const c=currentChat(),operation=submitter?.value||'add',count=c.member_count;
       await invoke(operation==='add'?'add_group_member':'remove_group_member',{groupId:c.id,peerId:String(data.get('peer')).trim()});await sync();
       if(chatByKey(c.key)?.member_count===count)throw new Error('Состав не изменился. Проверьте ID и права создателя.');chatInfo();toast('Состав группы обновлён');
+    }else if(form.id==='rename-form'){
+      const c=currentChat(),alias=String(data.get('alias')||'').trim();if(!alias)throw new Error('Введите имя.');
+      await saveContact(form,c.id,alias);closeSheet();saveDraft();renderConversation();toast('Имя сохранено');
     }else if(form.id==='profile-form'){
-      preferences.set('name.'+state.peer,String(data.get('name')).trim());closeSheet();renderProfile();
+      await saveDisplayName(data.get('name'));
     }else if(form.id==='conversation-search-form'){
       state.searchConversation=String(data.get('query')||'').trim();closeSheet();renderMessages(true);
     }
-  }catch(e){if(error?.isConnected)error.textContent=String(e.message||e);else toast(String(e.message||e));}
+  }catch(e){if(error?.isConnected)error.textContent=humanError(e);else toast(humanError(e));}
   finally{delete form.dataset.pending;if(submit?.isConnected)submit.disabled=false;}
 }
 async function action(name,element=null){
@@ -689,13 +768,13 @@ async function action(name,element=null){
   if(name==='retry-voice'){await retryVoice(element?.dataset.voiceKey);return;}
   if(name==='transport-settings'){await openTransportSettings();return;}
   if(name==='retry-transport'){await retryTransport();return;}
-  if(name==='back'){saveDraft();state.viewGeneration++;state.detail=false;app.classList.remove('detail');return;}
+  if(name==='back'){saveDraft();state.viewGeneration++;state.detail=false;app.classList.remove('detail');if(state.section==='profile')$(`[data-pane="${state.settingsPane}"]`)?.focus();return;}
   if(name==='close-sheet'){closeSheet();return;}
   if(name==='add-contact'){contactSheet();return;}
   if(name==='create-group'){groupSheet();return;}
   if(name==='chat-info'){chatInfo();return;}
   if(name==='my-qr'){showQr();return;}
-  if(name==='profile-open'){state.detail=true;app.classList.add('detail');renderProfile();return;}
+  if(Object.hasOwn(settingsActions,name)){await settingsActions[name](element);return;}
   if(name==='refresh'){
     const connectionOpen=$('#sheet').open&&$('#sheet-title')?.textContent==='Подключение';
     await sync();
@@ -711,26 +790,28 @@ async function action(name,element=null){
   if(name==='export-theme'){exportTheme();return;}
   if(name==='import-theme'){$('#theme-file')?.click();return;}
   if(name==='apply-theme'){if(!state.pendingTheme){toast('Сначала выберите файл темы.');return;}applyCustomTheme(state.pendingTheme);closeSheet();toast('Оформление применено');$('[data-action="import-theme"]')?.focus();return;}
-  if(name==='edit-profile'){showSheet('Имя на этом устройстве',`<form id="profile-form"><label class="field">Имя<input name="name" maxlength="60" autofocus placeholder="Как вас видеть здесь" value="${esc(profileIdentity().stored)}"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Сохранить</button></form>`);return;}
   if(name==='search-conversation'){showSheet('Поиск в переписке',`<form id="conversation-search-form"><label class="field">Текст сообщения<input name="query" autofocus value="${esc(state.searchConversation)}"></label><p class="explanation">Поиск среди загруженных сообщений. Очистите поле, чтобы показать всё.</p><button class="primary wide" type="submit">Найти</button></form>`);return;}
-  if(name==='delivery-info'){showSheet('Статусы сообщений',`<p>«В очереди» и «Ожидает подтверждения» описывают работу отправителя. «Получено устройством» означает, что устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.</p><p>Если подтверждения нет, сообщение всё равно могло быть получено. При ошибке можно повторить попытку; когда нужна новая отправка, верните исходный текст в поле ввода и отправьте его сами.</p><p>У голосовых статус есть и в группах. «Ждём собеседника»: ещё не известно, поддерживает ли его версия ME55 голосовые. «Передано 3 из 11»: часть записи уже ушла. «В хранилище»: запись целиком у хранителя, но устройство собеседника её ещё не подтвердило. «Доставлено»: она сохранена на его устройстве. О прослушивании ME55 не сообщает.</p><p class="explanation">Для текста в группах и старых записей без данных очереди показывается только «Сохранено на устройстве».</p>`);return;}
-  if(name==='connection'){showSheet('Подключение',`<div class="detail-row"><span>Состояние</span><strong>${esc(connectionText())}</strong></div>${transportDetails()}<div class="detail-row"><span>Активных соединений</span><strong>${state.status?.connected_peers??'—'}</strong></div><p class="explanation">Соединение с сетью не означает, что собеседник сейчас онлайн или получил сообщение.</p>${state.status?.platform==='android'?'<p class="explanation">Android может ограничивать работу в фоне. Откройте приложение, чтобы проверить связь и новые сообщения.</p>':''}<button class="secondary wide" data-action="refresh">Обновить состояние</button><button class="secondary wide" data-action="transport-settings">Способ соединения</button>`);return;}
+  if(name==='delivery-info'){showSheet('Статусы сообщений',`<p>"В очереди" и "Ожидает подтверждения" описывают работу отправителя. "Получено устройством" означает, что устройство собеседника подтвердило запись сообщения. Это не отметка о прочтении.</p><p>Если подтверждения нет, сообщение всё равно могло быть получено. При ошибке можно повторить попытку; когда нужна новая отправка, верните исходный текст в поле ввода и отправьте его сами.</p><p>У голосовых статус есть и в группах. "Ждём собеседника": ещё не известно, поддерживает ли его версия ME55 голосовые. "Передано 3 из 11": часть записи уже ушла. "В хранилище": запись целиком у хранителя, но устройство собеседника её ещё не подтвердило. "Доставлено": она сохранена на его устройстве. О прослушивании ME55 не сообщает.</p><p class="explanation">Для текста в группах и старых записей без данных очереди показывается только "Сохранено на устройстве".</p>`);return;}
+  if(name==='connection'){showSheet('Подключение',`<div class="detail-row"><span>Состояние</span><strong>${esc(connectionText())}</strong></div>${transportDetails()}<div class="detail-row"><span>Активных соединений</span><strong>${state.status?.connected_peers??'нет данных'}</strong></div><p class="explanation">Соединение с сетью не означает, что собеседник сейчас онлайн или получил сообщение.</p>${state.status?.platform==='android'?'<p class="explanation">Android может ограничивать работу в фоне. Откройте приложение, чтобы проверить связь и новые сообщения.</p>':''}<button class="secondary wide" data-action="refresh">Обновить состояние</button><button class="secondary wide" data-action="transport-settings">Способ соединения</button>`);return;}
   if(name==='confirm-delete'){showSheet('Удалить контакт?',`<p>Контакт и локальная история этого разговора будут удалены с устройства.</p><p>Удаление не отменяет отправку: сообщения, оставшиеся в очереди или у хранителя, ещё могут быть доставлены собеседнику.</p><div class="form-footer"><button class="secondary" data-action="close-sheet">Отмена</button><button class="primary destructive" data-action="delete-contact">Удалить</button></div>`);return;}
   if(name==='delete-contact'){const c=currentChat();await invoke('delete_contact',{peerId:c.id});state.histories.delete(c.key);state.drafts.delete(c.key);state.selected=null;state.detail=false;state.viewGeneration++;closeSheet();await sync();renderAll();return;}
   if(name==='leave-group'){const c=currentChat();await invoke('leave_group',{groupId:c.id});await sync();if(chatByKey(c.key))throw new Error('Выход не подтверждён. Проверьте состояние группы.');closeSheet();renderAll();}
 }
 document.addEventListener('click',e=>{
   const el=e.target.closest('button');if(!el||el.disabled)return;
-  if(el.dataset.chat){const key=el.dataset.chat;void openChat(key).catch(error=>{if(state.selected===key){state.historyError=String(error.message||error);renderMessages();}});return;}
+  if(el.dataset.chat){const key=el.dataset.chat;void openChat(key).catch(error=>{if(state.selected===key){state.historyError=humanError(error);renderMessages();}});return;}
   if(el.dataset.section){setSection(el.dataset.section);return;}
   if(el.dataset.filter){state.filter=el.dataset.filter;renderInbox();return;}
   if(el.dataset.theme){setTheme(el.dataset.theme);return;}
+  if(el.dataset.pane){openSettings(el.dataset.pane);return;}
+  if(el.dataset.safety){void openSafety(el.dataset.safety);return;}
+  if(el.dataset.policy){void choosePolicy(el.dataset.policy).catch(error=>toast(humanError(error)));return;}
   if(el.dataset.copy){void copyText(el.dataset.copy);return;}
-  if(el.dataset.action)void action(el.dataset.action,el).catch(error=>toast(String(error.message||error)));
+  if(el.dataset.action)void action(el.dataset.action,el).catch(error=>toast(humanError(error)));
 });
 document.addEventListener('submit',e=>{
   if(e.target.id==='composer'){e.preventDefault();void sendMessage();}
-  else if(['contact-form','group-form','member-form','profile-form','conversation-search-form','transport-form'].includes(e.target.id)){e.preventDefault();void submitForm(e.target,e.submitter);}
+  else if(['contact-form','group-form','member-form','rename-form','profile-form','conversation-search-form','transport-form'].includes(e.target.id)){e.preventDefault();void submitForm(e.target,e.submitter);}
 });
 document.addEventListener('input',e=>{
   if(e.target.id==='message-input'){state.drafts.set(state.selected,e.target.value);e.target.style.height='auto';e.target.style.height=Math.min(150,e.target.scrollHeight)+'px';updateSendButton();}
@@ -750,8 +831,18 @@ window.addEventListener('pagehide',()=>{unlisteners.splice(0).forEach(fn=>fn());
 bootAppearance();document.body.classList.toggle('reduced-motion',state.reduced);renderAll();
 async function init(){
   // Subscribe BEFORE snapshot; polling and focus recover missed push events.
-  try{if(window.__TAURI__?.event?.listen)for(const event of['dm-received','group-msg-received'])unlisteners.push(await window.__TAURI__.event.listen(event,()=>void sync()));}catch{/* Snapshot remains usable without push. */}
+  try{if(window.__TAURI__?.event?.listen)for(const event of['dm-received','group-msg-received'])unlisteners.push(await window.__TAURI__.event.listen(event,message=>{notifyIncoming(event,message?.payload);void sync();}));}catch{/* Snapshot remains usable without push. */}
   await sync();
+}
+// Only while the window is not in front, at most one per chat in a few seconds.
+// The message text is never passed on, the sender's name only if allowed.
+function notifyIncoming(event,payload){
+  if(!state.appInfo?.notifications||preferences.get('notify','on')!=='on'||!document.hidden&&document.hasFocus?.())return;
+  const group=event==='group-msg-received',id=String((group?payload?.group_id:payload)||''),key=keyFor(group,id),now=Date.now();
+  if(now-(state.notified.get(key)||0)<5000)return;
+  state.notified.set(key,now);
+  const sender=preferences.get('notifyName','off')!=='on'?null:group?chatByKey(key)?.name||null:personName(id);
+  invoke('notify_message',{sender,group}).catch(()=>{/* Windows may have notifications off; the chat list still shows the message. */});
 }
 const poll=setInterval(()=>{if(!document.hidden&&(!$('#sheet').open||transportSheetVisible()))void sync();},10000);
 void init();

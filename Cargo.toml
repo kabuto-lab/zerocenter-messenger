@@ -183,6 +183,14 @@ libp2p-websocket = { version = "0.43.2", optional = true }
 # systems don't run, so the crate is not pulled in there at all.
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# Toast notifications. The very version Tauri already locks, so nothing new is
+# downloaded; Windows only, the Android build does not see it.
+windows = { version = "0.61.3", optional = true, features = [
+    "Data_Xml_Dom",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "Win32_System_Registry",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
@@ -225,7 +233,7 @@ tauri-build = { version = "2", optional = true , features = [] }
 # Build: `cargo build --release --features gui`. Run: `ME55 --gui`.
 # The Tauri runtime + build script are pulled in only when this is on,
 # courtesy of the `optional = true` flags on the deps below.
-gui = ["dep:tauri", "dep:tauri-build", "browser-tls"]
+gui = ["dep:tauri", "dep:tauri-build", "dep:windows", "browser-tls"]
 
 # R1, both off until the owner accepts plans/RELEASE_100/reports/R1_ADR.md.
 # `identity-seal`: encrypt identity.json with a key of the OS key store.

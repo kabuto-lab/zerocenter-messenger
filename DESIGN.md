@@ -303,6 +303,12 @@ Contact/profile fields retain a restrained stroke and rounded corners. Lumen fie
 
 Wide layouts use labeled rail controls; compact layouts use bottom tabs with a visible current section. Orbit idle tabs remain transparent, with a quiet highlighted active item. Theme choices in Profile show both names and a material swatch, with an outline on the pressed choice; theme color alone must not be the only selection cue.
 
+### Settings
+
+"Профиль" keeps the common shell: the middle column is the list of sections with one current item, the right pane holds the open section in bordered cards (`dist/settings.css`). At 760px and below the list and the section are separate screens, and Back returns to the same item. The section heading appears once, in the pane header. Two-option choices (connection, theme) are cards with a check and an accent border on the chosen one, never colour alone. Theme previews use the fixed colours of the theme they name. Small secondary text in Orbit settings uses `orbit-preview` (#8b9aab), because `orbit-muted` is too dim on panels. All other colours come from the shared variables, so an imported theme applies here too.
+
+Live status is redrawn only when it changed, so the name field, focus and an opened list survive a refresh. A warning about a key sits between the conversation header and the messages and cannot be dismissed: it disappears when its reason does.
+
 ### Chat rows and unread indicators
 
 Preserve the mobile identity stack and three-line preview. Unread is a local incoming-message indicator, displayed as a left-edge dot with an accessible “новые сообщения” label. Selected and hover states use the theme's existing subtle materials. Names, previews and identifiers must display escaped user content; review fixtures and test contact names are not application copy.
