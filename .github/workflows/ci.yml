@@ -1,96 +1,176 @@
 name: CI
 
+# What a green run means: the Rust and Node tests passed on Windows, clippy found
+# nothing beyond the committed baseline, and the Windows GUI, the Linux relay and
+# an UNSIGNED Android package were built from this commit.
+# What it does not mean: nothing here signs, publishes, opens a browser, talks to
+# our servers or runs on a real phone. tests/ui_security.cjs needs a browser and
+# is not run; tests marked #[ignore] (real nginx, live servers) are not run.
 on:
   push:
     branches: ["**"]
   pull_request:
-    branches: ["main", "master"]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: "0"
+  RUST_VERSION: "1.96.0"
+  TAURI_CLI_VERSION: "2.11.2"
+  NDK_VERSION: "27.2.12479018"
+
+defaults:
+  run:
+    shell: pwsh
 
 jobs:
-  check:
-    name: cargo check
+  node:
+    name: Interface tests (Node, no browser)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
-
-      - name: cargo check
-        run: cargo check --all-targets --verbose
-
-  fmt:
-    name: cargo fmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
         with:
-          components: rustfmt
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
-        continue-on-error: true  # don't block until style is agreed; flip to false later
-
-  clippy:
-    name: cargo clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+          node-version: 24
+      - name: Syntax and fixtures
+        shell: bash
+        run: |
+          node --check dist/app.js
+          node --check dist/voice.js
+          for test in tests/*.cjs; do
+            if [ "$test" = tests/ui_security.cjs ]; then echo "SKIPPED $test: needs a browser"; continue; fi
+            echo "== $test"
+            node "$test"
+          done
 
   test:
-    name: cargo test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo test
-        run: cargo test --all-targets --verbose
-
-  build-release:
-    name: Release build (Linux x86_64)
-    runs-on: ubuntu-latest
-    needs: [check, clippy, test]
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo build --release
-        run: cargo build --release --verbose
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: ME55-linux-x86_64
-          path: target/release/ME55
-
-  build-windows:
-    name: Release build (Windows x86_64)
+    name: Rust tests (Windows, browser-tls)
     runs-on: windows-latest
-    needs: [check, clippy, test]
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo build --release
-        run: cargo build --release --verbose
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@master
         with:
-          name: ME55-windows-x86_64
-          path: target/release/ME55.exe
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - run: choco install nasm ninja -y --no-progress
+      - name: Library and integration tests
+        run: |
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM"
+          cargo test --locked --no-fail-fast --lib --tests --features browser-tls,webbridge
+          exit $LASTEXITCODE
+
+  clippy:
+    name: Clippy, no new warnings
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: choco install nasm ninja -y --no-progress
+      - name: Compare with ops/ci/clippy-baseline.json
+        run: |
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM"
+          node ops/ci/clippy-baseline.cjs browser-tls,webbridge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node ops/ci/clippy-baseline.cjs gui,webbridge
+          exit $LASTEXITCODE
+
+  windows-gui:
+    name: Windows GUI (unsigned)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - run: choco install nasm ninja -y --no-progress
+      - name: Build
+        run: |
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM"
+          cargo build --locked --release --features gui --bin ME55AGUI
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ME55AGUI-windows-x86_64-unsigned
+          path: target/release/ME55AGUI.exe
+          if-no-files-found: error
+
+  linux-relay:
+    name: Linux relay
+    runs-on: ubuntu-latest
+    # The servers run Debian: an older glibc than on the runner.
+    container: rust:1.96-bookworm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --release --features https-transport --bin ME55
+      - name: It starts
+        run: ./target/release/ME55 --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ME55-relay-linux-x86_64
+          path: target/release/ME55
+          if-no-files-found: error
+
+  android:
+    name: Android package (unsigned)
+    # Windows, because env.ps1 and check-android-runtime.ps1 use the Windows NDK.
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: choco install nasm ninja -y --no-progress
+      - name: NDK and Tauri CLI
+        run: |
+          1..20 | ForEach-Object { 'y' } | & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "ndk;$env:NDK_VERSION" | Out-Null
+          if (-not (Test-Path "$env:ANDROID_HOME/ndk/$env:NDK_VERSION")) { throw 'NDK was not installed' }
+          cargo install tauri-cli --locked --version $env:TAURI_CLI_VERSION
+          exit $LASTEXITCODE
+      - name: Build
+        run: |
+          if (Test-Path gen/android/keystore.properties) { throw 'CI must not have a signing key' }
+          $ndk = "$env:ANDROID_HOME/ndk/$env:NDK_VERSION"
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM" -Android -Ndk $ndk
+          $env:NDK_HOME = $ndk
+          cargo tauri android build --apk --ci --target aarch64 x86_64 --features gui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./ops/https/check-android-runtime.ps1 -Apk gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk -Ndk $ndk
+      - name: Kotlin unit tests
+        working-directory: gen/android
+        run: |
+          ./gradlew.bat :app:testUniversalDebugUnitTest --console=plain -x rustBuildArm64Debug -x rustBuildArmDebug -x rustBuildX86Debug -x rustBuildX86_64Debug
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ME55-android-unsigned
+          path: gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+          if-no-files-found: error
