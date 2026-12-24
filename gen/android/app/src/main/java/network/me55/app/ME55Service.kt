@@ -33,7 +33,6 @@ class ME55Service : Service() {
 
         const val RUNNING_CHANNEL_ID = "me55_running"
         private const val RUNNING_NOTIFICATION_ID = 1
-        const val MSG_CHANNEL_ID = "me55_messages"
 
         /** P16 contract: limited catch-up after leaving the UI. */
         const val BACKGROUND_BUDGET_MS = 10 * 60 * 1000L
@@ -48,28 +47,16 @@ class ME55Service : Service() {
 
         fun ensureChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
-                as NotificationManager
-
             val running = NotificationChannel(
                 RUNNING_CHANNEL_ID,
-                "ME55 background service",
+                context.getString(R.string.channel_running),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps ME55 syncing for a limited time in the background"
+                description = context.getString(R.string.channel_running_description)
                 setShowBadge(false)
             }
-            nm.createNotificationChannel(running)
-
-            val messages = NotificationChannel(
-                MSG_CHANNEL_ID,
-                "Messages",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "Incoming ME55 messages"
-                setLockscreenVisibility(Notification.VISIBILITY_PRIVATE)
-            }
-            nm.createNotificationChannel(messages)
+            MessageNotifications.manager(context).createNotificationChannel(running)
+            MessageNotifications.ensureChannel(context)
         }
     }
 
@@ -148,7 +135,7 @@ class ME55Service : Service() {
         val allowance = backgroundBudget.onStart(intent?.action == ACTION_UI_VISIBLE)
         handler.removeCallbacks(budgetExpired)
 
-        val notification = buildRunningNotification("starting")
+        val notification = buildRunningNotification(R.string.service_starting)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -188,7 +175,6 @@ class ME55Service : Service() {
             handler.post(statusTicker)
         } catch (e: Throwable) {
             Log.e(TAG, "Service lease/acquire failed: ${e.message}", e)
-            updateRunningNotificationFailed(e.message ?: "start_failed")
             releaseLeaseQuietly()
             stopSelf()
             return START_NOT_STICKY
@@ -246,44 +232,32 @@ class ME55Service : Service() {
             "unknown"
         }
         val text = when (phase) {
-            "starting" -> "Starting…"
-            "running" -> "Running (syncing)"
-            "stopping" -> "Stopping…"
-            "failed" -> "Failed to start"
-            "stopped" -> "Stopped"
-            else -> phase
+            "running" -> R.string.service_running
+            "stopping" -> R.string.service_stopping
+            "failed" -> R.string.service_failed
+            "stopped" -> R.string.service_stopped
+            else -> R.string.service_starting
         }
         // Never claim "Connected" — that confuses network/peer/ACK state.
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(RUNNING_NOTIFICATION_ID, buildRunningNotification(text))
+        MessageNotifications.manager(this).notify(RUNNING_NOTIFICATION_ID, buildRunningNotification(text))
     }
 
-    private fun updateRunningNotificationFailed(detail: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(RUNNING_NOTIFICATION_ID, buildRunningNotification("Failed: $detail"))
-    }
-
-    private fun buildRunningNotification(statusLine: String): Notification {
+    private fun buildRunningNotification(status: Int): Notification {
         val launch = packageManager.getLaunchIntentForPackage(packageName)
             ?: Intent(this, MainActivity::class.java)
         launch.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val contentPi = PendingIntent.getActivity(this, 0, launch, piFlags)
 
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, RUNNING_CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return builder
+        return MessageNotifications.builder(this, RUNNING_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("ME55")
-            .setContentText(statusLine)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(status))
             .setContentIntent(contentPi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setGroup("service")
             .build()
     }
 }

@@ -29,6 +29,10 @@ pub mod webbridge;
 #[cfg(all(target_os = "android", feature = "gui"))]
 pub mod android_ctx;
 
+// Pure bookkeeping of `mobile`, compiled for its tests on every host.
+#[cfg(any(all(mobile, feature = "gui"), test))]
+mod android_ui_host;
+
 // Android (Tauri 2 mobile) entry point. Gated on BOTH `cfg(mobile)`
 // (set by the Tauri mobile CLI during `cargo tauri android build`) and
 // the `gui` feature (so `tauri` / `crate::gui` are present). A plain

@@ -1,4 +1,22 @@
 <resources>
     <string name="app_name">ME55 Messenger</string>
     <string name="main_activity_title">ME55 Messenger</string>
+
+    <!-- The interface is Russian only, so these are the defaults too. -->
+    <string name="notification_title">ME55</string>
+    <string name="new_message">Новое сообщение</string>
+    <string name="new_group_message">Новое сообщение в группе</string>
+    <string name="channel_messages">Сообщения</string>
+    <string name="channel_messages_description">Новые сообщения, без текста и имени</string>
+    <string name="channel_running">Работа в фоне</string>
+    <string name="channel_running_description">Видно, пока ME55 на связи: при открытом приложении и до 10 минут после</string>
+    <string name="service_starting">Запускается</string>
+    <string name="service_running">Работает</string>
+    <string name="service_stopping">Останавливается</string>
+    <string name="service_stopped">Остановлен</string>
+    <string name="service_failed">Не удалось запустить, откройте приложение</string>
+    <string name="notifications_off_title">Уведомления выключены</string>
+    <string name="notifications_off_text">ME55 будет получать сообщения как раньше, но не сможет о них сообщить. Вы увидите их, когда откроете приложение.</string>
+    <string name="notifications_open_settings">Открыть настройки</string>
+    <string name="notifications_understood">Понятно</string>
 </resources>
