@@ -307,6 +307,24 @@ impl Identity {
         self.prekey_lifetime = lifetime;
         Ok(())
     }
+    /// The device we were copied from may have rotated since, and peers refuse a
+    /// lower generation. Time in seconds is above any count of rotations, and
+    /// above an earlier restore of the same copy. The old key stays for receipt.
+    pub(super) fn renew_prekey_after_restore(&mut self, now: i64) -> Result<()> {
+        let mut at = now;
+        if (at..=at.saturating_add(crate::protocol::prekey::CLOCK_SKEW))
+            .contains(&self.prekey_lifetime.issued_at)
+        {
+            at = self.prekey_lifetime.issued_at; // the other clock was slightly ahead
+        }
+        self.prune_prekeys_at(at);
+        if self.retained_prekeys.len() >= MAX_RETAINED_PREKEYS {
+            self.retained_prekeys.remove(0);
+        }
+        self.rotate_prekey_at(at)?;
+        self.x25519_gen = self.x25519_gen.max(u64::try_from(at)?);
+        Ok(())
+    }
     pub fn rotate_and_save_at(&mut self, profile: &ProfileLock, at: i64) -> Result<()> {
         self.rotate_and_save_with(profile, at, |candidate, profile| candidate.save(profile))
     }
@@ -350,7 +368,7 @@ impl Identity {
         if let Err(error) = save(&candidate, profile) {
             // fsync can fail after atomic replacement. Reconcile RAM with the
             // complete committed file rather than using a stale prekey in RAM.
-            let loaded = Self::load_or_create(profile)
+            let loaded = Self::load_with(profile, &HeldKey(self.seal.clone()), false)
                 .context("rotation write failed; identity reload required")?;
             ensure!(
                 loaded.peer_id() == self.peer_id(),

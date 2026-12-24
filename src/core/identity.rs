@@ -1,4 +1,5 @@
 use super::ProfileLock;
+use crate::crypto::keyring::{IdentityKeyStore, OsIdentityKeyStore, SecretKey};
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use libp2p::identity::Keypair;
@@ -12,6 +13,11 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 #[path = "identity_prekeys.rs"]
 mod prekey_lifecycle;
 use prekey_lifecycle::{PrekeyLifetime, RetainedPrekey, RetainedPrekeyFile};
+#[path = "identity_seal.rs"]
+mod seal;
+pub(crate) use seal::{peer_id_on_disk, sealed_on_disk};
+pub use seal::SEALING_ENABLED;
+use seal::{HeldKey, SealedIdentity};
 
 /// Domain-separator tag used when Ed25519-signing the X25519 prekey. Binds
 /// the signature to this purpose so it can't be replayed against another
@@ -84,6 +90,8 @@ pub struct Identity {
     peer_id: PeerId,
     /// libp2p keypair
     keypair: Keypair,
+    /// Key of the sealed file this identity lives in; `None` for an open file.
+    seal: Option<SecretKey>,
 }
 
 /// On-disk format. The X25519 fields are `Option` so old (pre-Phase-3)
@@ -186,6 +194,7 @@ impl Identity {
             ml_kem_signature,
             peer_id,
             keypair,
+            seal: None,
         }
     }
 
@@ -194,14 +203,38 @@ impl Identity {
     /// If an old identity.json without the X25519 prekey is loaded, a fresh
     /// prekey is generated, signed, and written back — preserving the
     /// existing PeerId. Logged as a migration so it's visible.
+    ///
+    /// A sealed file is read with its key and stays sealed; an open one stays
+    /// open. Only [`Self::open_profile`] seals.
     pub fn load_or_create(profile: &ProfileLock) -> Result<Self> {
+        crate::storage::backup::finish_restore(profile)?;
+        Self::load_with(profile, &os_key_store(profile), false)
+    }
+
+    /// [`Self::load_or_create`] for the application: in a build with
+    /// `identity-seal` it also seals a new or still open identity. Without its
+    /// key store the profile does not open, the file is left as it was.
+    /// `may_seal` is false for server nodes, whose scripts copy the file.
+    pub fn open_profile(profile: &ProfileLock, may_seal: bool) -> Result<Self> {
+        crate::storage::backup::finish_restore(profile)?;
+        Self::load_with(profile, &os_key_store(profile), SEALING_ENABLED && may_seal)
+    }
+
+    fn load_with(profile: &ProfileLock, keys: &dyn IdentityKeyStore, seal: bool) -> Result<Self> {
+        let sealing_key = || match keys.load()? {
+            Some(key) => Ok(key),
+            None => keys.create(),
+        };
         let key_path = profile.directory().join("identity.json");
 
         match std::fs::symlink_metadata(&key_path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 profile.ensure_new_identity()?;
-                let identity = Self::generate();
+                let mut identity = Self::generate();
+                if seal {
+                    identity.seal = Some(sealing_key()?);
+                }
                 identity.save(profile)?;
                 return Ok(identity);
             }
@@ -211,9 +244,29 @@ impl Identity {
         // Preserve the existing owner-only permission policy on restored files
         // without truncating or rewriting their key material.
         super::profile::protect_identity_file(&key_path)?;
-        let data = zeroize::Zeroizing::new(std::fs::read_to_string(&key_path)?);
-        let mut file: IdentityFile =
-            serde_json::from_str(&data).context("invalid identity.json; refusing to replace it")?;
+        let (open, key) = read_identity(&key_path, keys)?;
+        let (mut identity, changed) = Self::parse(&open)?;
+        let sealed = key.is_some();
+        identity.seal = key;
+        if seal && !sealed {
+            identity.seal = Some(sealing_key()?);
+            info!("Sealing identity.json with a key of the system key store");
+        }
+        // Only a migration/repair changes the file. An ordinary startup must
+        // not rewrite long-term keys.
+        if changed || identity.seal.is_some() != sealed {
+            identity.save(profile)?;
+        }
+
+        info!("Loaded identity: {}", identity.peer_id);
+        Ok(identity)
+    }
+
+    /// Validate an open identity document. The flag tells whether loading
+    /// migrated it, so that it has to be written back.
+    fn parse(data: &[u8]) -> Result<(Self, bool)> {
+        let mut file: IdentityFile = serde_json::from_slice(data)
+            .context("invalid identity.json; refusing to replace it")?;
         let original = zeroize::Zeroizing::new(serde_json::to_vec(&file)?);
 
         let signing_key = SigningKey::from_bytes(&file.private_key);
@@ -302,27 +355,65 @@ impl Identity {
             ml_kem_signature,
             peer_id,
             keypair,
+            seal: None,
         };
 
         identity.load_prekey_ring(&file, prekey_lifecycle::now())?;
 
-        // Only a migration/repair changes the file. An ordinary startup must
-        // not rewrite long-term keys.
         let current = zeroize::Zeroizing::new(serde_json::to_vec(&identity.to_file())?);
-        if *original != *current {
-            identity.save(profile)?;
-        }
-
-        info!("Loaded identity: {}", peer_id);
-        Ok(identity)
+        let changed = *original != *current;
+        Ok((identity, changed))
     }
 
     /// Atomically save identity while the caller owns the profile.
     /// A directory-sync failure can be reported AFTER replacement. On error,
     /// stop using a modified in-memory identity and reload before resuming.
     pub fn save(&self, profile: &ProfileLock) -> Result<()> {
-        let data = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&self.to_file())?);
+        let mut data = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&self.to_file())?);
+        if let Some(key) = &self.seal {
+            data = SealedIdentity::seal(key, &self.peer_id, &data)?;
+        } else if let Ok(old) = std::fs::read_to_string(profile.directory().join("identity.json")) {
+            // Opening a sealed file is never a side effect of saving.
+            anyhow::ensure!(
+                !matches!(SealedIdentity::parse(&zeroize::Zeroizing::new(old)), Ok(Some(_)) | Err(_)),
+                "refusing to replace a sealed identity.json with an open one"
+            );
+        }
         super::profile::write_identity(profile, &data)
+    }
+
+    /// Whether the file of this identity is encrypted.
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_some()
+    }
+
+    /// Write the identity back as an open file, for a return to a version that
+    /// cannot read a sealed one. Only on an explicit request of the user.
+    pub fn remove_seal(&mut self, profile: &ProfileLock) -> Result<()> {
+        let data = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&self.to_file())?);
+        super::profile::write_identity(profile, &data)?;
+        self.seal = None;
+        Ok(())
+    }
+
+    /// Open document of the identity in `directory` for a backup. Reads only,
+    /// so a running node may own the profile: the file is replaced atomically.
+    pub(crate) fn export(
+        directory: &std::path::Path,
+        keys: &dyn IdentityKeyStore,
+    ) -> Result<(PeerId, zeroize::Zeroizing<Vec<u8>>)> {
+        let (open, _) = read_identity(&directory.join("identity.json"), keys)?;
+        let (identity, _) = Self::parse(&open)?;
+        let data = zeroize::Zeroizing::new(serde_json::to_vec(&identity.to_file())?);
+        Ok((identity.peer_id, data))
+    }
+
+    /// Identity of a backup, ready to be saved into a restored profile.
+    pub(crate) fn from_backup(data: &[u8], seal: Option<SecretKey>) -> Result<Self> {
+        let (mut identity, _) = Self::parse(data)?;
+        identity.renew_prekey_after_restore(prekey_lifecycle::now())?;
+        identity.seal = seal;
+        Ok(identity)
     }
 
     fn to_file(&self) -> IdentityFile {
@@ -460,6 +551,27 @@ impl Identity {
                 .map(|k| &k.secret)
         }
     }
+}
+
+fn os_key_store(profile: &ProfileLock) -> OsIdentityKeyStore {
+    let directory = profile.directory();
+    OsIdentityKeyStore::new(&super::profile::name_of(directory), directory)
+}
+
+/// Open document in the file, and the key when the file is sealed.
+fn read_identity(
+    path: &std::path::Path,
+    keys: &dyn IdentityKeyStore,
+) -> Result<(zeroize::Zeroizing<Vec<u8>>, Option<SecretKey>)> {
+    let data = zeroize::Zeroizing::new(std::fs::read(path)?);
+    let text = std::str::from_utf8(&data).context("invalid identity.json; refusing to replace it")?;
+    let Some(sealed) = SealedIdentity::parse(text)? else {
+        return Ok((data, None));
+    };
+    let key = keys
+        .load()?
+        .context("the identity key is missing from the system key store")?;
+    Ok((sealed.open(&key)?, Some(key)))
 }
 
 /// Build the canonical bytes that the Ed25519 key signs to attest the prekey.

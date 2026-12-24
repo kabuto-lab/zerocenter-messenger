@@ -13,6 +13,10 @@ const MESSAGES: &[(&str, &str)] = &[
     ("profile is already in use", "profile_in_use"),
     ("was created by a newer client", "database_newer"),
     ("identity prekey format is newer", "identity_newer"),
+    ("identity seal format is newer", "identity_newer"),
+    ("identity key store unavailable", "key_store_unavailable"),
+    // The nearest existing text, see R1.md for a code of its own.
+    ("identity key is missing", "database_key_mismatch"),
     ("at-rest DEK", "database_key_mismatch"),
     ("identity.json is missing", "identity_missing"),
     ("clock moved before", "clock_moved_back"),

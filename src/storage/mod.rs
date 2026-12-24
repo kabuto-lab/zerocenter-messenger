@@ -1,4 +1,6 @@
 mod store;
+/// Encrypted profile backup, off by default (R1).
+pub mod backup;
 
 pub use store::delivery::{DeliverySnapshot, DeliveryState};
 pub use store::group_delivery::GroupReceived;
