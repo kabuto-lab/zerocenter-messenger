@@ -93,7 +93,9 @@ class VoicePermissionPolicyTest {
         for (name in listOf("RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS")) {
             assertTrue(name, manifest.contains("<uses-permission android:name=\"android.permission.$name\" />"))
         }
-        assertTrue(manifest.contains("android:foregroundServiceType=\"dataSync\""))
+        // specialUse is "always connected"; recording never runs in the Service.
+        val types = Regex("android:foregroundServiceType=\"([^\"]*)\"").findAll(manifest).map { it.groupValues[1] }.toList()
+        assertEquals(listOf("dataSync|specialUse"), types)
         assertFalse(manifest.contains("FOREGROUND_SERVICE_MICROPHONE"))
         assertFalse(manifest.contains("android.permission.CAMERA"))
     }

@@ -247,13 +247,13 @@ impl TransportControl {
     }
     /// The profile is free afterwards, for the next process.
     pub async fn stop_node(&self, owner: u64) -> Result<()> {
-        let coordinator = &self.inner.coordinator;
-        coordinator.release(owner);
-        let limit = std::time::Duration::from_secs(10);
-        coordinator
-            .wait_phase(super::RuntimePhase::Stopped, limit)
-            .await
-            .map(drop)
+        use super::RuntimePhase::{Failed, Stopped};
+        self.inner.coordinator.release(owner);
+        let mut status = self.inner.coordinator.subscribe_status();
+        // A worker that failed is gone as well, and its status stays "failed".
+        let stopped = status.wait_for(|now| matches!(now.phase, Stopped | Failed));
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopped).await??;
+        Ok(())
     }
     pub fn retry(&self) -> Result<()> {
         let _lock = self
@@ -492,6 +492,29 @@ mod tests {
         std::fs::write(dir.path().join(FILE_NAME), b"corrupt").unwrap();
         assert!(control.get().is_err());
         assert_eq!(control.runtime_status().phase, RuntimePhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn the_node_is_stopped_for_a_restart_whether_it_runs_or_has_failed() {
+        use super::super::{RuntimePhase, WorkerFactory};
+        let limit = std::time::Duration::from_secs(3);
+        for (fails, phase) in [(true, RuntimePhase::Failed), (false, RuntimePhase::Running)] {
+            let factory: WorkerFactory = Arc::new(move |_commands, _events, ready| {
+                Box::pin(async move {
+                    anyhow::ensure!(!fails, "identity key is missing");
+                    let _ = ready.send(());
+                    std::future::pending().await
+                })
+            });
+            let runtime = tokio::runtime::Handle::current();
+            let owner = NodeCoordinator::new(&runtime, factory, Arc::new(|_, _| {}));
+            let control = TransportControl::new(|| anyhow::bail!("unused"), owner.clone(), None);
+            owner.acquire(1).unwrap();
+            owner.wait_phase(phase, limit).await.unwrap();
+            let stopped = tokio::time::timeout(limit, control.stop_node(1)).await;
+            stopped.expect("no long wait").unwrap();
+            assert_ne!(owner.status().phase, RuntimePhase::Running);
+        }
     }
 
     #[tokio::test]

@@ -129,7 +129,7 @@ fn sealed_file_never_opens_without_its_key_and_is_never_replaced() {
     store.set_down(true);
     assert_eq!(code(&attempt(&store)), "key_store_unavailable");
     let empty = Store::default();
-    assert_eq!(code(&attempt(&empty)), "database_key_mismatch");
+    assert_eq!(code(&attempt(&empty)), "identity_key_missing");
     assert!(
         empty.key.lock().unwrap().is_none(),
         "no new key for an old file"
