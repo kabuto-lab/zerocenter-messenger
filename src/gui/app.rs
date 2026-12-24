@@ -535,6 +535,8 @@ mod cmd {
         tokio::task::spawn_blocking(move || {
             windows_notify::post(&title, body, move || {
                 if let Some(window) = app.get_webview_window("main") {
+                    // Tauri has no such call on Android, which posts no toasts either.
+                    #[cfg(windows)]
                     let _ = window.unminimize();
                     let _ = window.set_focus();
                 }
