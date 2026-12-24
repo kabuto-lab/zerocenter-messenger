@@ -217,16 +217,21 @@
     // ---- recording
     function supportProblem() {
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-        const advice = {windows: ' Обновите компонент Microsoft Edge WebView2 и перезапустите ME55.', android: ' Обновите «Android System WebView» и перезапустите ME55.'}[state.status?.platform] || '';
+        const advice = {windows: ' Обновите компонент Microsoft Edge WebView2 и перезапустите ME55.', android: ' Обновите «Android System WebView» и перезапустите ME55.', macos: ' Обновите macOS и перезапустите ME55.'}[state.status?.platform] || '';
         return 'Запись голоса недоступна на этом устройстве.' + advice;
       }
-      return FORMATS.some(format => MediaRecorder.isTypeSupported(format)) ? '' : 'Запись голоса недоступна: устройство не поддерживает формат Opus.';
+      if (FORMATS.some(format => MediaRecorder.isTypeSupported(format))) return '';
+      // The system WebKit records WebM/Opus since macOS 15.4. Older ones offer only
+      // AAC in MP4, which the voice contract does not have: other clients refuse it.
+      if (state.status?.platform === 'macos') return 'Запись голоса недоступна: для неё нужна macOS 15.4 или новее.';
+      return 'Запись голоса недоступна: устройство не поддерживает формат Opus.';
     }
     function microphoneProblem(error) {
       if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
         const path = {
           windows: 'Параметры Windows → Конфиденциальность и защита → Микрофон → доступ для классических приложений',
           android: 'Настройки Android → Приложения → ME55 → Разрешения → Микрофон',
+          macos: 'Системные настройки → Конфиденциальность и безопасность → Микрофон → ME55 Messenger',
         }[state.status?.platform] || 'настройки системы → разрешения приложения → Микрофон';
         return `Нет доступа к микрофону. Разрешите его и попробуйте снова: ${path}.`;
       }

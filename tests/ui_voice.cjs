@@ -365,6 +365,22 @@ const tests = {
     const ui = await boot({recorderFails: true}); await ui.act('start');
     assert.match(ui.note(), /Не удалось начать запись/); assert.ok(ui.idle());
   },
+  async 'macOS: WebM/Opus where WebKit records it, never MP4, and its own explanations'() {
+    // Safari 18.4+ lists MP4 as well; the contract has only WebM and OGG with Opus.
+    let ui = await boot({platform: 'macos', types: ['audio/mp4', 'audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus']});
+    await ui.record(); assert.equal(ui.recorders[0].settings.mimeType, 'audio/webm;codecs=opus');
+    await ui.act('finish'); await until(() => ui.sent().length === 1, 'send');
+    assert.equal(ui.sent()[0].mime, 'audio/webm;codecs=opus');
+    ui = await boot({platform: 'macos', types: ['audio/mp4', 'audio/mp4;codecs=mp4a.40.2']}); await ui.act('start');
+    assert.match(ui.note(), /macOS 15\.4/); assert.equal(ui.streams.length, 0); assert.ok(ui.idle());
+    ui = await boot({platform: 'macos', noDevices: true}); await ui.act('start'); assert.match(ui.note(), /Обновите macOS/);
+    ui = await boot({platform: 'macos', microphone: async () => { throw named('NotAllowedError'); }}); await ui.act('start');
+    assert.match(ui.note(), /Системные настройки → Конфиденциальность и безопасность → Микрофон/); assert.ok(ui.idle());
+    for (const platform of ['windows', 'android']) {
+      ui = await boot({platform, types: ['audio/mp4']}); await ui.act('start');
+      assert.match(ui.note(), /не поддерживает формат Opus/); assert.doesNotMatch(ui.note(), /macOS/);
+    }
+  },
   async 'cancel by button and by swipe drops the recording; a short swipe does not'() {
     const ui = await boot();
     await ui.record(); await ui.act('cancel');

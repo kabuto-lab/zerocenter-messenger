@@ -1088,6 +1088,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The Keychain must really hold the key: the featureless `keyring` crate
+    /// falls back to an in-memory mock, so the item is also looked up with
+    /// Apple's own tool. macos.yml runs this on a runner; the default Keychain
+    /// must be unlocked.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes one temporary item to the default Keychain"]
+    fn keychain_dek_survives_a_second_load() {
+        struct Item(String);
+        impl Item {
+            fn entry(&self) -> keyring::Entry {
+                keyring::Entry::new(KEYRING_SERVICE, &self.0).expect("Keychain entry")
+            }
+            fn seen_by_security_tool(&self) -> bool {
+                std::process::Command::new("/usr/bin/security")
+                    .args(["find-generic-password", "-s", KEYRING_SERVICE, "-a", &self.0])
+                    .output()
+                    .expect("run security")
+                    .status
+                    .success()
+            }
+        }
+        impl Drop for Item {
+            fn drop(&mut self) {
+                let _ = self.entry().delete_credential();
+            }
+        }
+        let item = Item(format!("claude-r7-test-{}", std::process::id()));
+        assert!(!item.seen_by_security_tool(), "stale test item");
+
+        let first = load_or_create_dek(&item.0, Path::new("."), false).expect("create");
+        assert_eq!(first.source, DekSource::Keyring);
+        assert!(item.seen_by_security_tool(), "the DEK is not in the Keychain");
+        let second = load_or_create_dek(&item.0, Path::new("."), false).expect("reload");
+        assert!(first.dek == second.dek, "DEK must survive a second load");
+
+        // Corrupt item: hard error, never a silent rotate or an ephemeral key.
+        item.entry().set_password("not-hex").expect("corrupt the item");
+        assert!(load_or_create_dek(&item.0, Path::new("."), true).is_err());
+    }
+
     #[test]
     fn wrapped_dek_roundtrips_through_framing() {
         // Pure framing logic (iv || ct || tag) — desktop-runnable surrogate
