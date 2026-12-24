@@ -24,9 +24,11 @@ pub fn post(_title: &str, _body: &str, _open: impl Fn() + Send + 'static) -> Res
 
 #[cfg(windows)]
 mod toast {
-    use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
+    use windows::core::{w, Result, HSTRING, PCWSTR};
     use windows::Foundation::TypedEventHandler;
-    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD,
+    };
     use windows::UI::Notifications::{
         ToastNotification, ToastNotificationManager, ToastTemplateType,
     };
@@ -52,8 +54,29 @@ mod toast {
         .ok()
     }
 
+    /// The switch for all applications in Windows settings. With it off Windows
+    /// accepts a toast and silently drops it, so ask before showing.
+    fn switched_off() -> bool {
+        let (mut value, mut size) = (1u32, 4u32);
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications"),
+                w!("ToastEnabled"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut value as *mut u32).cast()),
+                Some(&mut size),
+            )
+        };
+        read.is_ok() && value == 0
+    }
+
     /// `open` runs when the user clicks the notification.
     pub fn post(title: &str, body: &str, open: impl Fn() + Send + 'static) -> std::result::Result<(), String> {
+        if switched_off() {
+            return Err("Уведомления выключены в Windows. Включите их: Параметры, Система, Уведомления и действия.".into());
+        }
         show(APP, title, body, false, open).map_err(|error| {
             tracing::warn!("Windows notification was not shown: {error}");
             "Windows не показала уведомление. Проверьте, что уведомления включены в параметрах Windows.".into()
@@ -88,6 +111,7 @@ mod toast {
         #[test]
         #[ignore = "posts to the real Windows notification centre"]
         fn windows_accepts_the_toast_and_keeps_markup_as_text() {
+            assert!(!switched_off(), "notifications are switched off in Windows settings");
             let app = format!("network.me55.test.{}", std::process::id());
             let result = show(&app, "<b>Анна</b> & Co", "Новое сообщение", true, || {});
             let history = ToastNotificationManager::History().unwrap();

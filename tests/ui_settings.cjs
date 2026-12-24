@@ -176,6 +176,10 @@ const tests = {
     const other = await start({info: {notifications: false, platform: 'android'}, status: {platform: 'android'}}); other.document.hasFocus = () => false; other.events['dm-received']({payload: 'anna'}); await flush(); assert.equal(other.asked('notify_message').length, 0);
     await other.settings('notifications'); assert.match(other.pane(), /настройках Android/); assert.equal(other.$('[data-action=toggle-notify]'), null);
   },
+  async 'an example that Windows refuses says why'() {
+    const ui = await start({handlers: {notify_message: () => { throw 'Уведомления выключены в Windows. Включите их.'; }}});
+    await ui.settings('notifications'); await ui.click('[data-action=test-notify]'); assert.match(ui.toast(), /выключены в Windows/);
+  },
   async 'a newcomer sees the code first and an explanation on request'() {
     const ui = await start({contacts: [], handlers: {get_groups: () => []}});
     assert.match(ui.pane(), /нет номера телефона/); assert.ok(ui.$('#conversation [data-action=my-qr]')); assert.ok(!ui.$('#sheet').open);
