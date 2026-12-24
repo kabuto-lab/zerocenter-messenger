@@ -1,0 +1,61 @@
+# cargo-deny policy of ME55 (release stream R8).
+#   cargo deny --locked check
+# Every exception names its reason. Do not add one without it.
+
+[graph]
+# What we actually ship: Windows, Android, macOS, Linux/Ubuntu Touch.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+features = ["gui", "browser-tls", "webbridge"]
+exclude-dev = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Every license actually present in the active graph on 2026-12-24. All are
+# permissive or weak (file-level) copyleft and usable in a distributed
+# binary (engineering reading, not legal advice). MPL-2.0 (cssparser,
+# cssparser-macros, dtoa-short, option-ext, selectors) is the only
+# copyleft here: it is file-level, so linking is fine as long as those files are
+# not modified. Re-run after any dependency change and extend this list only
+# with a license you have checked, never to silence a surprise.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "LicenseRef-ME55-undeclared", # only our own crate, see the end of the file
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+# The repository declares no license for ME55 itself. This placeholder only lets
+# the check of the dependencies run; it does not grant or claim any license.
+[[licenses.clarify]]
+crate = "ME55-messenger"
+expression = "LicenseRef-ME55-undeclared"
+license-files = []
