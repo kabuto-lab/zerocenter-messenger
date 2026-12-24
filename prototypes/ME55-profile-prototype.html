@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ME55 — прототип профиля</title>
+<style>
+:root{
+  --bg:#0b1219; --rail:#0f1821; --col:#121d28; --pane:#0d151e; --card:#16222e; --card2:#1b2936;
+  --line:#22313f; --text:#e8eef4; --muted:#8a9aab; --dim:#5f7084; --accent:#2aabee; --accent-ink:#06121b;
+  --ok:#3fcf7f; --warn:#f2b84b; --danger:#ef6a6a; --radius:16px;
+  --mono:"JetBrains Mono",Consolas,"Cascadia Mono",monospace;
+}
+.lumen{
+  --bg:#eef1f4; --rail:#e6eaee; --col:#f4f6f8; --pane:#fafbfc; --card:#ffffff; --card2:#f1f4f7;
+  --line:#dde3e9; --text:#18232e; --muted:#5d6b7a; --dim:#8794a2; --accent:#1f8fd0; --accent-ink:#ffffff;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.5 var(--mono);display:flex;transition:background .2s,color .2s}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* rail */
+.rail{width:80px;background:var(--rail);display:flex;flex-direction:column;align-items:center;padding:20px 0;gap:6px;border-right:1px solid var(--line)}
+.brand{font-weight:800;font-size:18px;margin-bottom:22px}
+.nav{width:64px;padding:10px 0;border-radius:14px;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;color:var(--muted)}
+.nav svg{width:22px;height:22px}
+.nav.active{background:var(--card);color:var(--accent)}
+.nav .badge{position:absolute;margin:-4px 0 0 22px;background:var(--accent);color:var(--accent-ink);font-size:10px;border-radius:9px;padding:0 5px}
+.rail .spacer{flex:1}
+
+/* settings column */
+.col{width:330px;background:var(--col);border-right:1px solid var(--line);display:flex;flex-direction:column}
+.col h1{font-size:26px;padding:28px 24px 18px}
+.me{display:flex;gap:12px;align-items:center;margin:0 16px 14px;padding:12px;border-radius:14px;background:var(--card)}
+.avatar{border-radius:50%;background:linear-gradient(135deg,#2aabee,#3c6fd6);color:#fff;display:grid;place-items:center;font-weight:800}
+.me .avatar{width:44px;height:44px;font-size:17px}
+.me b{display:block}
+.me small{color:var(--muted)}
+.list{padding:4px 12px;display:flex;flex-direction:column;gap:2px}
+.item{display:flex;align-items:center;gap:12px;padding:11px 12px;border-radius:12px;text-align:left;width:100%}
+.item:hover{background:var(--card)}
+.item.active{background:var(--card2);box-shadow:inset 3px 0 0 var(--accent)}
+.ico{width:36px;height:36px;border-radius:10px;background:var(--card);display:grid;place-items:center;flex:none}
+.item.active .ico{background:var(--pane)}
+.ico svg{width:18px;height:18px}
+.item b{display:block;font-size:14px}
+.item small{color:var(--muted);font-size:12px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px;vertical-align:1px}
+.dot.ok{background:var(--ok)} .dot.warn{background:var(--warn)}
+.sep{height:1px;background:var(--line);margin:10px 12px}
+
+/* pane */
+.pane{flex:1;background:var(--pane);overflow:auto}
+.top{height:76px;display:flex;align-items:center;justify-content:space-between;padding:0 36px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--pane);z-index:2}
+.top h2{font-size:17px}
+.wrap{max-width:760px;padding:32px 36px 60px}
+.section{display:none}
+.section.show{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:22px}
+.card+.card,.grid+.card,.card+.grid{margin-top:16px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:10px 16px;border-radius:12px;background:var(--card2);border:1px solid var(--line);font-weight:600}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+.btn svg{width:16px;height:16px}
+.muted{color:var(--muted)}
+
+/* profile header */
+.hero{display:flex;gap:22px;align-items:center}
+.hero .avatar{width:92px;height:92px;font-size:34px;position:relative}
+.hero .avatar .cam{position:absolute;right:-2px;bottom:-2px;width:30px;height:30px;border-radius:50%;background:var(--card2);border:2px solid var(--card);display:grid;place-items:center;color:var(--text)}
+.name{font-size:26px;font-weight:800;background:transparent;border:0;border-bottom:1px dashed var(--dim);color:var(--text);font-family:var(--mono);width:100%;padding:2px 0}
+.name::placeholder{color:var(--dim)}
+.hint{font-size:12px;color:var(--muted);margin-top:6px}
+
+/* contact code */
+.code{display:flex;gap:22px;align-items:center}
+.qr{width:148px;height:148px;background:#fff;border-radius:12px;padding:10px;flex:none}
+.idbox{flex:1;min-width:0}
+.id{font-size:13px;background:var(--pane);border:1px solid var(--line);border-radius:10px;padding:10px 12px;word-break:break-all;letter-spacing:.02em}
+.id .hl{color:var(--accent)}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+
+/* status tiles */
+.tile h3{font-size:15px;margin-bottom:4px}
+.tile p{font-size:13px;color:var(--muted)}
+.tile .row{margin-top:14px}
+.tile.warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
+.pill{display:inline-flex;align-items:center;font-size:12px;padding:3px 10px;border-radius:20px;background:var(--pane);border:1px solid var(--line);margin-bottom:10px}
+
+/* connection */
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px}
+.opt{border:1px solid var(--line);border-radius:14px;padding:14px;text-align:left;background:var(--pane)}
+.opt.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.opt b{display:flex;justify-content:space-between}
+.opt small{display:block;color:var(--muted);margin-top:4px}
+.check{width:20px;height:20px;border-radius:50%;border:2px solid var(--dim);display:inline-grid;place-items:center}
+.sel .check{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.kv{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--line);font-size:13px}
+.kv:last-child{border:0}
+.kv span{color:var(--muted)}
+
+/* themes */
+.themes{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.theme{border:1px solid var(--line);border-radius:14px;padding:12px;text-align:left;background:var(--pane)}
+.theme.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.preview{height:86px;border-radius:10px;display:flex;gap:6px;padding:8px;margin-bottom:10px}
+.preview i{display:block;border-radius:6px}
+.p-orbit{background:#0d151e}.p-orbit i:nth-child(1){width:18px;background:#16222e}.p-orbit i:nth-child(2){flex:1;background:#121d28}.p-orbit i:nth-child(3){flex:2;background:#16222e;box-shadow:inset 0 -18px 0 #2aabee44}
+.p-lumen{background:#eef1f4}.p-lumen i:nth-child(1){width:18px;background:#e2e7ec}.p-lumen i:nth-child(2){flex:1;background:#fff}.p-lumen i:nth-child(3){flex:2;background:#fff;box-shadow:inset 0 -18px 0 #1f8fd033}
+.theme b{display:flex;justify-content:space-between;align-items:center}
+details{margin-top:16px}
+summary{cursor:pointer;color:var(--muted);font-size:13px}
+details .row{margin-top:10px}
+
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);background:var(--text);color:var(--bg);padding:10px 18px;border-radius:12px;font-weight:600;opacity:0;transition:.2s;pointer-events:none}
+.toast.on{opacity:1;transform:translateX(-50%)}
+.proto{position:fixed;right:16px;bottom:14px;font-size:11px;color:var(--dim)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+
+<nav class="rail" aria-label="Разделы">
+  <div class="brand">m55</div>
+  <button class="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H8l-4 4z"/></svg>Чаты<span class="badge">3</span></button>
+  <button class="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="9" r="3"/><circle cx="17" cy="10" r="2.5"/><path d="M3 19c1-3 3.5-4.5 6-4.5s5 1.5 6 4.5M15 15c2.5 0 4.5 1.3 5.5 4"/></svg>Группы</button>
+  <button class="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c1.2-3.6 4-5.5 7-5.5s5.8 1.9 7 5.5"/></svg>Контакты</button>
+  <div class="spacer"></div>
+  <button class="nav active" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 18c1.5-2 3.3-3 5.5-3s4 1 5.5 3"/></svg>Профиль</button>
+</nav>
+
+<aside class="col" aria-label="Настройки">
+  <h1>Настройки</h1>
+  <div class="me"><div class="avatar" data-initials>?</div><div><b data-name-label>Имя не задано</b><small><span class="dot ok"></span>Через веб · подключено</small></div></div>
+  <div class="list" role="tablist">
+    <button class="item active" data-tab="profile" role="tab"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c1.2-3.6 4-5.5 7-5.5s5.8 1.9 7 5.5"/></svg></span><span><b>Профиль и контактный код</b><small>Имя, QR, ID</small></span></button>
+    <button class="item" data-tab="conn" role="tab"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/></svg></span><span><b>Подключение</b><small><span class="dot ok"></span>Через веб · подключено</small></span></button>
+    <button class="item" data-tab="backup" role="tab"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg></span><span><b>Резервная копия</b><small><span class="dot warn"></span>Не сделана</small></span></button>
+    <button class="item" data-tab="privacy" role="tab"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></span><span><b>Приватность и безопасность</b><small>Ключи собеседников, статусы</small></span></button>
+    <button class="item" data-tab="notif" role="tab"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 20a2 2 0 0 0 4 0"/></svg></span><span><b>Уведомления</b><small>Без текста на экране блокировки</small></span></button>
+    <button class="item" data-tab="look" role="tab"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/></svg></span><span><b>Оформление</b><small data-theme-label>Orbit · тёмная</small></span></button>
+    <div class="sep"></div>
+    <button class="item" data-tab="about" role="tab"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg></span><span><b>О программе</b><small>ME55 0.1.0 · голосовые</small></span></button>
+  </div>
+</aside>
+
+<main class="pane">
+  <div class="top"><h2 data-title>Профиль и контактный код</h2><span class="muted" style="font-size:12px">Это устройство · Windows</span></div>
+  <div class="wrap">
+
+    <!-- PROFILE -->
+    <section class="section show" data-section="profile">
+      <div class="card">
+        <div class="hero">
+          <div class="avatar" data-initials>?<span class="cam" title="Сменить фото"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></span></div>
+          <div style="flex:1">
+            <input class="name" id="name" placeholder="Как вас зовут?" maxlength="40" aria-label="Ваше имя">
+            <div class="hint">Это имя увидят собеседники. Номер телефона и почта не нужны.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="label">Ваш контактный код</div>
+        <div class="code">
+          <svg class="qr" id="qr" viewBox="0 0 29 29" shape-rendering="crispEdges" aria-label="QR-код"></svg>
+          <div class="idbox">
+            <div class="id" id="pid"><span class="hl">12D3KooW</span>LhnS8etzkHR6CeNB8xuzs17RwLiBNeo46XtiNRTdzfFq</div>
+            <div class="row">
+              <button class="btn primary" data-copy><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>Скопировать</button>
+              <button class="btn" data-toast="Открыто окно «Поделиться»"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 11l7.6-4.6M8.2 13l7.6 4.6"/></svg>Поделиться</button>
+              <button class="btn" data-toast="QR открыт на весь экран"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>Крупно</button>
+            </div>
+            <p class="hint" style="margin-top:12px">Передайте код человеку любым способом или покажите QR. Он добавит вас через «+» → «Новый контакт».</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="card tile">
+          <span class="pill"><span class="dot ok"></span>Подключено</span>
+          <h3>Через веб</h3>
+          <p>Трафик выглядит как обычный HTTPS-сайт. Сервер: этоии.рф</p>
+          <div class="row"><button class="btn" data-go="conn">Изменить</button></div>
+        </div>
+        <div class="card tile warn">
+          <span class="pill"><span class="dot warn"></span>Важно</span>
+          <h3>Нет резервной копии</h3>
+          <p>Потеряете устройство — потеряете контакты и переписку.</p>
+          <div class="row"><button class="btn primary" data-go="backup">Сделать копию</button></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONNECTION -->
+    <section class="section" data-section="conn">
+      <div class="card">
+        <div class="label">Способ соединения</div>
+        <div class="seg" id="mode">
+          <button class="opt sel" data-mode="web"><b>Через веб <span class="check">✓</span></b><small>Как обычный сайт на 443. Труднее заблокировать. Рекомендуем.</small></button>
+          <button class="opt" data-mode="direct"><b>Прямое <span class="check"></span></b><small>Чуть быстрее, но легко распознаётся и блокируется.</small></button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="label">Сейчас</div>
+        <div class="kv"><span>Состояние</span><b><span class="dot ok"></span>Подключено</b></div>
+        <div class="kv"><span>Сервер</span><b>этоии.рф</b></div>
+        <div class="kv"><span>Узел на устройстве</span><b>Работает</b></div>
+        <div class="kv"><span>Ожидают отправки</span><b>0</b></div>
+      </div>
+    </section>
+
+    <!-- BACKUP -->
+    <section class="section" data-section="backup">
+      <div class="card tile warn">
+        <span class="pill"><span class="dot warn"></span>Не сделана</span>
+        <h3>Резервная копия профиля</h3>
+        <p>Копия шифруется паролем, который знаете только вы. С ней можно восстановить контакты, группы и переписку на новом устройстве.</p>
+        <div class="row"><button class="btn primary" data-toast="Мастер копии: придумайте пароль">Сделать копию</button><button class="btn" data-toast="Выберите файл копии">Восстановить из копии</button></div>
+      </div>
+      <p class="hint" style="margin-top:14px">Без пароля копию не открыть никому, в том числе нам. Пароль не восстанавливается.</p>
+    </section>
+
+    <!-- PRIVACY -->
+    <section class="section" data-section="privacy">
+      <div class="card">
+        <div class="label">Что защищено</div>
+        <div class="kv"><span>Текст и голосовые</span><b>Шифруются на устройстве</b></div>
+        <div class="kv"><span>Серверы видят</span><b>Только шифротекст и время</b></div>
+        <div class="kv"><span>История на диске</span><b>Зашифрована</b></div>
+      </div>
+      <div class="card">
+        <div class="label">Проверка собеседников</div>
+        <p class="muted" style="font-size:13px">Сверьте код безопасности при встрече или по другому каналу. Если ключ собеседника сменится, мы предупредим.</p>
+        <div class="row"><button class="btn" data-toast="Список контактов: 1 проверен, 2 не проверены">Проверить контакты</button></div>
+      </div>
+      <div class="card">
+        <div class="label">Статусы сообщения</div>
+        <div class="kv"><span>Сохранено</span><b>На этом устройстве</b></div>
+        <div class="kv"><span>В хранилище</span><b>Ждёт собеседника на сервере</b></div>
+        <div class="kv"><span>Доставлено</span><b>Сохранено у собеседника</b></div>
+      </div>
+    </section>
+
+    <!-- NOTIFICATIONS -->
+    <section class="section" data-section="notif">
+      <div class="card">
+        <div class="kv"><span>Уведомления</span><b>Включены</b></div>
+        <div class="kv"><span>Текст в уведомлении</span><b>Скрывать</b></div>
+        <div class="kv"><span>Звук</span><b>Как в системе</b></div>
+      </div>
+    </section>
+
+    <!-- LOOK -->
+    <section class="section" data-section="look">
+      <div class="card">
+        <div class="label">Тема</div>
+        <div class="themes">
+          <button class="theme" data-theme="lumen"><div class="preview p-lumen"><i></i><i></i><i></i></div><b>Lumen <span class="check"></span></b><small class="muted">Светлая</small></button>
+          <button class="theme sel" data-theme="orbit"><div class="preview p-orbit"><i></i><i></i><i></i></div><b>Orbit <span class="check">✓</span></b><small class="muted">Тёмная</small></button>
+        </div>
+        <div class="kv" style="margin-top:14px"><span>Меньше движения</span><b>Как в системе</b></div>
+        <details><summary>Дополнительно: своя тема из файла</summary>
+          <div class="row"><button class="btn" data-toast="Файл темы сохранён">Выгрузить тему в файл</button><button class="btn" data-toast="Выберите файл темы">Загрузить тему из файла</button></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ABOUT -->
+    <section class="section" data-section="about">
+      <div class="card">
+        <div class="kv"><span>Версия</span><b>0.1.0 (голосовые, 19.12.2026)</b></div>
+        <div class="kv"><span>Обновления</span><b>Проверять автоматически</b></div>
+        <div class="kv"><span>Исходный код</span><b>Открыт</b></div>
+      </div>
+    </section>
+
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+<div class="proto">Прототип · не настоящие данные</div>
+
+<script>
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const titles={profile:'Профиль и контактный код',conn:'Подключение',backup:'Резервная копия',privacy:'Приватность и безопасность',notif:'Уведомления',look:'Оформление',about:'О программе'};
+function go(tab){
+  $$('.item').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
+  $$('.section').forEach(s=>s.classList.toggle('show',s.dataset.section===tab));
+  $('[data-title]').textContent=titles[tab];
+}
+$$('.item').forEach(b=>b.onclick=()=>go(b.dataset.tab));
+$$('[data-go]').forEach(b=>b.onclick=()=>go(b.dataset.go));
+let tt;function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(tt);tt=setTimeout(()=>e.classList.remove('on'),1600)}
+$$('[data-toast]').forEach(b=>b.onclick=()=>toast(b.dataset.toast));
+$('[data-copy]').onclick=()=>{navigator.clipboard?.writeText($('#pid').textContent).catch(()=>{});toast('ID скопирован')};
+$('#name').oninput=e=>{
+  const v=e.target.value.trim(),ini=v?v.split(/\s+/).map(w=>w[0]).join('').slice(0,2).toUpperCase():'?';
+  $$('[data-initials]').forEach(a=>a.firstChild.nodeValue=ini);
+  $('[data-name-label]').textContent=v||'Имя не задано';
+};
+$$('#mode .opt').forEach(b=>b.onclick=()=>{$$('#mode .opt').forEach(o=>{o.classList.toggle('sel',o===b);o.querySelector('.check').textContent=o===b?'✓':''});});
+$$('.theme').forEach(b=>b.onclick=()=>{
+  $$('.theme').forEach(t=>{t.classList.toggle('sel',t===b);t.querySelector('.check').textContent=t===b?'✓':''});
+  document.body.classList.toggle('lumen',b.dataset.theme==='lumen');
+  $('[data-theme-label]').textContent=b.dataset.theme==='lumen'?'Lumen · светлая':'Orbit · тёмная';
+});
+// decorative pseudo-QR
+(function(){
+  const n=29,svg=$('#qr');let seed=55,out='';
+  const rnd=()=>(seed=(seed*1103515245+12345)&0x7fffffff)/0x7fffffff;
+  const finder=(x,y)=>{for(let i=0;i<7;i++)for(let j=0;j<7;j++){const e=i===0||i===6||j===0||j===6,c=i>=2&&i<=4&&j>=2&&j<=4;if(e||c)out+=`<rect x="${x+i}" y="${y+j}" width="1" height="1"/>`;}};
+  const inF=(i,j)=>(i<8&&j<8)||(i>n-9&&j<8)||(i<8&&j>n-9);
+  for(let i=0;i<n;i++)for(let j=0;j<n;j++)if(!inF(i,j)&&rnd()>.52)out+=`<rect x="${i}" y="${j}" width="1" height="1"/>`;
+  finder(0,0);finder(n-7,0);finder(0,n-7);
+  svg.innerHTML=`<g fill="#0b1219">${out}</g>`;
+})();
+</script>
+</body>
+</html>
