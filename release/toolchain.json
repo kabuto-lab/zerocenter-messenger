@@ -1,0 +1,14 @@
+{
+  "_": "Versions a release is built with. build-product.ps1 -Release refuses other 'exact' versions and only records the rest.",
+  "exact": {
+    "rust": "1.96.0",
+    "tauriCli": "2.11.2",
+    "ndk": "27.2.12479018",
+    "gradle": "8.14.3",
+    "jdkMajor": "21"
+  },
+  "recorded": {
+    "msvc": "14.51.36231",
+    "nasm": "2.16.03"
+  }
+}

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Скачать ME55 {{version}}</title>
+<meta name="description" content="Мессенджер ME55 для Windows и Android: файлы, проверка подписи и что именно защищено.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<p class="mark">ME55</p>
+<h1>Скачать ME55 {{version}}</h1>
+<p>Мессенджер без номера телефона и почты. Переписка шифруется на вашем устройстве и расшифровывается на устройстве собеседника.</p>
+{{candidate}}
+</header>
+<main>
+<section aria-labelledby="files">
+<h2 id="files">Файлы</h2>
+{{files}}
+<p>Код этой версии: <code>{{source_id}}</code>. Описание выпуска составлено {{issued}}, действует до {{expires}}.</p>
+</section>
+
+<section aria-labelledby="install">
+<h2 id="install">Установка</h2>
+<h3>Windows 10 и 11, 64 бита</h3>
+<ol>
+<li>Скачайте файл и сверьте его, как описано ниже.</li>
+<li>Запустите. {{authenticode}}</li>
+<li>Права администратора не нужны. ME55 появится в меню Пуск.</li>
+</ol>
+<h3>Android 7 и новее</h3>
+<ol>
+<li>Скачайте APK и откройте его.</li>
+<li>Android спросит, можно ли ставить приложения из этого источника. Разрешите только для браузера, которым скачали файл, и после установки снимите разрешение.</li>
+<li>Если ME55 уже стоит, ставьте поверх. <strong>Не удаляйте старое приложение: вместе с ним сотрётся переписка.</strong> Если Android отказывается ставить поверх, остановитесь и сначала сделайте резервную копию.</li>
+</ol>
+</section>
+
+<section aria-labelledby="check">
+<h2 id="check">Как проверить файл</h2>
+<p>Проверка показывает, что файл не подменили по дороге. Она не показывает, что в программе нет ошибок.</p>
+<h3>Быстро: контрольная сумма</h3>
+<p>Windows, в PowerShell:</p>
+<pre><code>Get-FileHash {{example}}</code></pre>
+<p>Linux и macOS:</p>
+<pre><code>sha256sum {{example}}
+shasum -a 256 {{example}}</code></pre>
+<p>Результат должен совпасть с суммой на этой странице полностью. Но если подменили сам сайт, подменят и сумму. Поэтому есть подпись.</p>
+<h3>Надёжно: подпись выпуска</h3>
+<p>Скачайте <a href="release.json">release.json</a>, <a href="release.json.sig">release.json.sig</a> и <a href="release-key.pem">release-key.pem</a>. Нужен OpenSSL 3, в Windows он есть в составе Git.</p>
+<pre><code>openssl pkeyutl -verify -pubin -inkey release-key.pem -rawin -in release.json -sigfile release.json.sig</code></pre>
+<p>Ответ должен быть <code>Signature Verified Successfully</code>. После этого сверьте сумму файла с той, что записана в release.json.</p>
+<p>Открытый ключ выпуска: <code>{{pubkey}}</code>. Сверьте его с ключом из другого места: из уже установленной программы, из исходного кода или у знакомого, который ставил ME55 раньше. Ключ, взятый только с этой страницы, подмену сайта не выявит.</p>
+{{signers}}
+</section>
+
+<section aria-labelledby="protects">
+<h2 id="protects">Что защищено, а что нет</h2>
+<p><strong>Независимого аудита безопасности не было.</strong> Код проверяли сами разработчики и автоматические тесты. Не доверяйте ME55 то, от чего зависит чья-то жизнь или свобода.</p>
+<h3>Защищено</h3>
+<ul>
+<li>Содержание личных и групповых сообщений и голосовых. Серверы передают и хранят их только зашифрованными и ключей не имеют.</li>
+<li>Прошлая личная переписка, если ключ одного сообщения утёк: ключи меняются по ходу разговора.</li>
+<li>Тексты в базе на устройстве. На Windows и Android ключ к ним хранит система.</li>
+</ul>
+<h3>Не защищено</h3>
+<ul>
+<li>Сам факт общения. Серверы ME55 видят адреса в сети, кто кому пишет, когда и сколько. Провайдер видит, что вы связываетесь с сервером, и объём данных.</li>
+<li>Устройство, на котором уже есть вредоносная программа, и устройство в чужих руках без блокировки экрана.</li>
+<li>Собеседник. Он может сохранить, переслать и показать переписку.</li>
+<li>Первое знакомство, если код контакта подменили. Сверьте код с собеседником голосом или при встрече.</li>
+<li>Доступность. Серверов мало, их могут заблокировать или отключить. Тогда сообщения ждут на вашем устройстве.</li>
+</ul>
+<p>Режим "Через веб" похож на обычное соединение с сайтом, но мы не обещаем, что его нельзя распознать.</p>
+</section>
+
+<section aria-labelledby="updates">
+<h2 id="updates">Обновления</h2>
+<p>ME55 ничего не ставит без вашего согласия. {{updates}}</p>
+</section>
+
+<section aria-labelledby="changes">
+<h2 id="changes">Что нового в {{version}}</h2>
+{{notes}}
+</section>
+</main>
+</body>
+</html>
