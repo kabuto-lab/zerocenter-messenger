@@ -729,6 +729,21 @@ impl MessageStore {
         if let Some(blob) = previous {
             return Ok(serde_json::from_slice(&self.decrypt_at_rest(&blob)?)?);
         }
+        let unavailable = |reason, available_index| RecoveryStatus::Unavailable {
+            nonce: request.nonce,
+            reason,
+            available_index,
+        };
+        // Outsiders get the same answer as before, but nothing is written for
+        // them: the places below belong to the members of our groups. Repeating
+        // such a request gives the same answer without a stored nonce.
+        let Some(row) = self.group_get(&request.group_id)? else {
+            return Ok(unavailable(RecoveryFailure::StateUnavailable, None));
+        };
+        let members = self.group_members(&request.group_id)?;
+        if !members.iter().any(|p| p == transport) || !members.iter().any(|p| p == me) {
+            return Ok(unavailable(RecoveryFailure::NotAuthorized, None));
+        }
         let peer_tag = self.dependency_tag(b"peer", &[transport]);
         let (all, per_peer): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*),COALESCE(SUM(peer_tag=?1),0) FROM group_recovery_seen",
@@ -740,100 +755,80 @@ impl MessageStore {
             "recovery inbound quota exceeded"
         );
         let tx = self.conn.unchecked_transaction()?;
-        let unavailable = |reason, available_index| RecoveryStatus::Unavailable {
-            nonce: request.nonce,
-            reason,
-            available_index,
-        };
-        let row = self.group_get(&request.group_id)?;
-        let members = self.group_members(&request.group_id)?;
-        let status = match row {
-            None => unavailable(RecoveryFailure::StateUnavailable, None),
-            Some(_)
-                if !members.iter().any(|p| p == transport) || !members.iter().any(|p| p == me) =>
-            {
-                unavailable(RecoveryFailure::NotAuthorized, None)
-            }
-            Some(row) => match &request.need {
-                RecoveryNeed::Roster { .. } if row.founder_pid != me => {
-                    match self.group_founder_proof(&request.group_id)? {
-                        Some(proof) => {
-                            founder_hint(&proof, &request.group_id)?;
-                            RecoveryStatus::FounderHint {
-                                nonce: request.nonce,
-                                proof: Box::new(proof),
-                            }
+        let status = match &request.need {
+            RecoveryNeed::Roster { .. } if row.founder_pid != me => {
+                match self.group_founder_proof(&request.group_id)? {
+                    Some(proof) => {
+                        founder_hint(&proof, &request.group_id)?;
+                        RecoveryStatus::FounderHint {
+                            nonce: request.nonce,
+                            proof: Box::new(proof),
                         }
-                        None => unavailable(RecoveryFailure::StateUnavailable, None),
                     }
+                    None => unavailable(RecoveryFailure::StateUnavailable, None),
                 }
-                RecoveryNeed::Roster { .. } => {
-                    let ctrl = GroupControl::new_membership_snapshot(
-                        request.group_id,
-                        row.name,
-                        row.founder_pid,
-                        members,
-                        row.epoch,
-                        transport.to_vec(),
-                        key,
-                    )?;
-                    self.queue_recovery_response_in(&tx, request, row.epoch, &ctrl, key)?;
-                    RecoveryStatus::Queued {
-                        nonce: request.nonce,
-                    }
+            }
+            RecoveryNeed::Roster { .. } => {
+                let ctrl = GroupControl::new_membership_snapshot(
+                    request.group_id,
+                    row.name,
+                    row.founder_pid,
+                    members,
+                    row.epoch,
+                    transport.to_vec(),
+                    key,
+                )?;
+                self.queue_recovery_response_in(&tx, request, row.epoch, &ctrl, key)?;
+                RecoveryStatus::Queued {
+                    nonce: request.nonce,
                 }
-                RecoveryNeed::Key {
-                    epoch,
-                    sender,
-                    generation,
-                    verify_pub,
-                    index,
-                } => {
-                    if sender != me || *epoch != row.epoch {
-                        unavailable(RecoveryFailure::NotAuthorized, None)
-                    } else {
-                        let original:Option<i64>=tx.query_row("SELECT o.id FROM outbox o JOIN group_fanout f ON f.outbox_id=o.id
+            }
+            RecoveryNeed::Key {
+                epoch,
+                sender,
+                generation,
+                verify_pub,
+                index,
+            } => {
+                if sender != me || *epoch != row.epoch {
+                    unavailable(RecoveryFailure::NotAuthorized, None)
+                } else {
+                    let original:Option<i64>=tx.query_row("SELECT o.id FROM outbox o JOIN group_fanout f ON f.outbox_id=o.id
                             JOIN group_key_jobs k ON k.outbox_id=o.id
                             WHERE o.peer_id=?1 AND f.group_id=?2 AND k.epoch=?3 AND k.gen=?4 AND k.verify_pub=?5
                                 AND k.start_index<=?6 AND o.created_at+o.ttl>?7 ORDER BY o.id LIMIT 1",
                             params![outbox_peer_tag(&self.dek,transport),&request.group_id[..],*epoch as i64,*generation as i64,&verify_pub[..],index,chrono_time()],|r|r.get(0)).optional()?;
-                        if let Some(id) = original {
-                            tx.execute("UPDATE dm_deliveries SET priority=1,next_attempt_at=0,
+                    if let Some(id) = original {
+                        tx.execute("UPDATE dm_deliveries SET priority=1,next_attempt_at=0,
                                 state=CASE WHEN dependency_wait=1 THEN 'waiting_dependency' ELSE 'queued' END,attempts=0
                                 WHERE outbox_id=?1 AND state!='acknowledged'",[id])?;
+                        RecoveryStatus::Queued {
+                            nonce: request.nonce,
+                        }
+                    } else if let Some(blob) = self.my_sender_key_load(&request.group_id)? {
+                        let bundle = SenderChain::from_json(&blob)?.current_bundle();
+                        if bundle.gen != *generation || bundle.verify_pub != *verify_pub {
+                            unavailable(RecoveryFailure::HistoryKeyUnavailable, None)
+                        } else if bundle.index > *index {
+                            unavailable(RecoveryFailure::HistoryKeyUnavailable, Some(bundle.index))
+                        } else {
+                            let ctrl = GroupControl::new_sender_key_distribution_signed(
+                                request.group_id,
+                                bundle,
+                                row.epoch,
+                                me,
+                                key,
+                            )?;
+                            self.queue_recovery_response_in(&tx, request, row.epoch, &ctrl, key)?;
                             RecoveryStatus::Queued {
                                 nonce: request.nonce,
                             }
-                        } else if let Some(blob) = self.my_sender_key_load(&request.group_id)? {
-                            let bundle = SenderChain::from_json(&blob)?.current_bundle();
-                            if bundle.gen != *generation || bundle.verify_pub != *verify_pub {
-                                unavailable(RecoveryFailure::HistoryKeyUnavailable, None)
-                            } else if bundle.index > *index {
-                                unavailable(
-                                    RecoveryFailure::HistoryKeyUnavailable,
-                                    Some(bundle.index),
-                                )
-                            } else {
-                                let ctrl = GroupControl::new_sender_key_distribution_signed(
-                                    request.group_id,
-                                    bundle,
-                                    row.epoch,
-                                    me,
-                                    key,
-                                )?;
-                                self.queue_recovery_response_in(
-                                    &tx, request, row.epoch, &ctrl, key,
-                                )?;
-                                RecoveryStatus::Queued {
-                                    nonce: request.nonce,
-                                }
-                            }
-                        } else {
-                            unavailable(RecoveryFailure::StateUnavailable, None)
                         }
+                    } else {
+                        unavailable(RecoveryFailure::StateUnavailable, None)
                     }
                 }
-            },
+            }
         };
         tx.execute(
             "INSERT INTO group_recovery_seen(tag,peer_tag,expires_at,body) VALUES(?1,?2,?3,?4)",
