@@ -201,7 +201,7 @@ def summarize_mode(directory):
     return {
         "directory": directory.name, "mode": manifest.get("mode"), "full_pass": not violations,
         "limitations_or_failures": violations, "exit_code": exit_code,
-        "cold_handshake_ms": stats([e["elapsed_us"] / 1000 for e in cold]),
+        "cold_handshake_ms": stats([e["connect_us"] / 1000 for e in cold if "connect_us" in e]),
         "recipient_commit_observed_ms": stats([e["commit_us"] / 1000 for e in messages]),
         "sender_ack_observed_ms": stats([e["ack_us"] / 1000 for e in messages]),
         "latency_resolution": "ACK/connect include 5 ms polling + command latency. Commit notification follows durable DB commit and synthetic CLI output; instrumentation overhead included.",

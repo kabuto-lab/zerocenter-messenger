@@ -35,6 +35,9 @@ fn metadata()->ME55_messenger::core::MetadataPrivacy {std::env::var("ME55_MEASUR
 /// `1`: the server also keeps offline messages and the client polls it, as in a real installation.
 fn with_keeper()->bool {std::env::var("ME55_MEASUREMENT_KEEPER").as_deref()==Ok("1")}
 
+/// Cold connections of a short run, for connect times without the long idle.
+fn cold()->usize {std::env::var("ME55_MEASUREMENT_COLD").ok().map_or(2,|v|v.parse().unwrap())}
+
 struct Node {peer:PeerId,dir:tempfile::TempDir,tx:mpsc::Sender<NodeCommand>,events:Mutex<mpsc::Receiver<(String,Instant)>>,task:Option<tokio::task::JoinHandle<()>>,event_task:tokio::task::JoinHandle<()>}
 impl Drop for Node {fn drop(&mut self){if let Some(task)=self.task.take(){task.abort();}self.event_task.abort();}}
 impl Node {
@@ -131,7 +134,7 @@ async fn run_measurement(strict:bool,cold:usize,messages:usize,idle:Duration,ful
     let endpoint=if strict{wss(443,server.peer)}else{raw(443,server.peer)};
     let keepers=if with_keeper(){vec![endpoint.to_string()]}else{Vec::new()};
     phase(&ev,&output,"cold_handshakes");let mut client=None;
-    for index in 0..cold {let mut next=Node::start_with(&tls,policy,None,keepers.clone()).await;let elapsed=next.connect(endpoint.clone(),server.peer).await;ev.event(json!({"kind":"cold_handshake","index":index,"elapsed_us":elapsed.as_micros() as u64,"connection_observation_poll_ms":5}));if index+1==cold{client=Some(next);}else{next.stop().await;drop(next);sleep(Duration::from_millis(250)).await;}ev.flush();}
+    for index in 0..cold {let mut next=Node::start_with(&tls,policy,None,keepers.clone()).await;let elapsed=next.connect(endpoint.clone(),server.peer).await;ev.event(json!({"kind":"cold_handshake","index":index,"connect_us":elapsed.as_micros() as u64,"connection_observation_poll_ms":5}));if index+1==cold{client=Some(next);}else{next.stop().await;drop(next);sleep(Duration::from_millis(250)).await;}ev.flush();}
     let mut client=client.unwrap();client.contact(server.peer).await;server.contact(client.peer).await;
     phase(&ev,&output,"warmup");message(&client,&server,"HC09 synthetic warmup client",&ev,-2).await;message(&server,&client,"HC09 synthetic warmup server",&ev,-1).await;
     phase(&ev,&output,"messages");let before=gate.counters.value();ev.event(json!({"kind":"counter_snapshot","point":"messages_before","gateway":before}));
@@ -149,7 +152,7 @@ async fn run_measurement(strict:bool,cold:usize,messages:usize,idle:Duration,ful
     sleep(Duration::from_secs(6)).await;assert_eq!(client.outbox_wire(),original,"retry changed wire/creation/TTL");
     let mut standby=if strict{Some(Nginx::start(&tls,ws_gate.as_ref().unwrap().address.port(),&output,"nginx-standby").await)}else{None};
     if let Some(standby)=standby.as_ref(){gate.switch_upstream(standby.port);}gate.resume();let reconnect=client.connect(endpoint,server.peer).await;let(_,(ack,status))=tokio::join!(server.commit(client.peer),client.ack(id));let _=ack;assert_eq!(status.expires_at,original.1+original.2);
-    ev.event(json!({"kind":"reconnect","elapsed_us":reconnect.as_micros() as u64,"wire_sha256":hex::encode(Sha256::digest(&original.0)),"wire_bytes":original.0.len(),"expiry":status.expires_at,"same_queued_wire":true,"switched_native_ingress":strict}));
+    ev.event(json!({"kind":"reconnect","connect_us":reconnect.as_micros() as u64,"wire_sha256":hex::encode(Sha256::digest(&original.0)),"wire_bytes":original.0.len(),"expiry":status.expires_at,"same_queued_wire":true,"switched_native_ingress":strict}));
     phase(&ev,&output,"verification");let a=client.messages(server.peer).await;let b=server.messages(client.peer).await;assert_eq!(a.len(),messages+4);assert_eq!(b.len(),messages+4);
     for index in 0..messages{let text=payload(index,[32,256,1024,4096][index%4]);let ra:Vec<_>=a.iter().filter(|m|m.content==text).collect();let rb:Vec<_>=b.iter().filter(|m|m.content==text).collect();assert_eq!(ra.len(),1);assert_eq!(rb.len(),1);assert_eq!(ra[0].expires_at,rb[0].expires_at);assert_ne!(ra[0].is_own,rb[0].is_own);}
     for node in [&client,&server]{let pending:i64=node.db().query_row("SELECT COUNT(*) FROM outbox",[],|r|r.get(0)).unwrap();assert_eq!(pending,0);}
@@ -167,10 +170,10 @@ async fn measure_wss_cold30_dm100_idle900(){run_measurement(true,30,100,Duration
 async fn measure_legacy_cold30_dm100_idle900(){run_measurement(false,30,100,Duration::from_secs(900),true).await;}
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 #[ignore="short fixture verification; never counts as HC09 full measurement"]
-async fn smoke_wss_measurement_fixture(){run_measurement(true,2,4,Duration::from_secs(2),false).await;}
+async fn smoke_wss_measurement_fixture(){run_measurement(true,cold(),4,Duration::from_secs(2),false).await;}
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 #[ignore="short legacy fixture verification; never counts as HC09 full measurement"]
-async fn smoke_legacy_measurement_fixture(){run_measurement(false,2,4,Duration::from_secs(2),false).await;}
+async fn smoke_legacy_measurement_fixture(){run_measurement(false,cold(),4,Duration::from_secs(2),false).await;}
 
 /// One page of an ordinary site: the document, then style and script, then pictures.
 const SITE:[(&str,usize);9]=[("page",28_000),("style",41_000),("script",118_000),("p1",16_000),("p2",23_000),("p3",37_000),("p4",52_000),("p5",74_000),("p6",9_000)];

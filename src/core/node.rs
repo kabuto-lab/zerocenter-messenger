@@ -652,8 +652,7 @@ impl P2PNode {
         } else {
             Self::build_legacy_swarm(
                 keypair,
-                obfs_key,
-                obfs_jitter_ms,
+                obfs_key.map(|key| (key, obfs_jitter_ms)),
                 identity_for_behaviour,
                 enable_relay_server,
                 disable_mdns,
@@ -666,13 +665,13 @@ impl P2PNode {
         #[cfg(not(feature = "https-transport"))]
         let mut swarm = Self::build_legacy_swarm(
             keypair,
-            obfs_key,
-            obfs_jitter_ms,
+            obfs_key.map(|key| (key, obfs_jitter_ms)),
             identity_for_behaviour,
             enable_relay_server,
             disable_mdns,
             relay_only,
             https_ingress.clone(),
+            self.config.metadata,
         )?;
 
         if self.config.voice_lab_disabled {
@@ -801,8 +800,7 @@ impl P2PNode {
 
     fn build_legacy_swarm(
         keypair: libp2p::identity::Keypair,
-        obfs_key: Option<[u8; 32]>,
-        obfs_jitter_ms: Option<u32>,
+        obfs: Option<([u8; 32], Option<u32>)>,
         identity_for_behaviour: Identity,
         enable_relay_server: bool,
         disable_mdns: bool,
@@ -832,11 +830,9 @@ impl P2PNode {
 
                     let inner = base.and_then(move |stream, endpoint| {
                         let is_dialer = matches!(endpoint, ConnectedPoint::Dialer { .. });
-                        let key = obfs_key;
-                        let jitter = obfs_jitter_ms;
                         async move {
-                            match key {
-                                Some(k) => scramble_handshake(stream, &k, is_dialer, jitter)
+                            match obfs {
+                                Some((k, jitter)) => scramble_handshake(stream, &k, is_dialer, jitter)
                                     .await
                                     .map(MaybeScrambled::Scrambled),
                                 None => Ok(MaybeScrambled::Plain(stream)),

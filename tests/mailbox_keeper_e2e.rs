@@ -61,6 +61,10 @@ fn lab_tls() -> &'static LabTls {
         }
     })
 }
+/// ME55_TEST_METADATA=all runs the same workloads with R4 formats switched on.
+fn metadata() -> ME55_messenger::core::MetadataPrivacy {
+    std::env::var("ME55_TEST_METADATA").map_or_else(|_| Default::default(), |v| v.parse().unwrap())
+}
 struct Server {
     dir: tempfile::TempDir,
     identity: Identity,
@@ -78,7 +82,7 @@ impl Server {
             dir: tempfile::tempdir().unwrap(),
             identity: Identity::generate(),
             enabled,
-            metadata: Default::default(),
+            metadata: metadata(),
             keepers: Vec::new(),
             listen_port: 0,
             response_observer: None,
@@ -1289,14 +1293,13 @@ async fn lost_stored_and_ackstored_returns_recover_exact_wire_and_durable_ack_af
             DekSource::Ephemeral,
         )
         .unwrap();
-        let envelope = ProtocolMessage::from_bytes(&original.wire).unwrap();
-        let payload =
-            ME55_messenger::protocol::EncryptedPayload::from_bytes(&envelope.payload).unwrap();
+        use ME55_messenger::protocol::voice::{open_wire, receipt_payload};
+        let (_, payload) = open_wire(&original.wire).unwrap();
         assert!(store
             .has_dm_receipt(
                 &alice_peer.to_bytes(),
                 &bob_peer.to_bytes(),
-                &payload.to_bytes().unwrap()
+                &receipt_payload(&payload).unwrap()
             )
             .unwrap());
     }
@@ -1522,9 +1525,10 @@ async fn metadata_pair(alice: &str, bob: &str) -> (Server, Server, Server) {
     let mut b = Server::new(false).await;
     for (node, options) in [(&mut a, alice), (&mut b, bob)] {
         node.keepers = vec![keeper.address().await.to_string()];
-        if !options.is_empty() {
-            node.metadata = options.parse().unwrap();
-        }
+        node.metadata = match options {
+            "" => Default::default(),
+            options => options.parse().unwrap(),
+        };
         node.restart().await;
     }
     a.tx.send(NodeCommand::Connect(b.address().await))
@@ -1549,6 +1553,7 @@ async fn a_keeper_never_learns_who_wrote_and_the_sender_still_gets_the_receipt()
     assert!(!seen.contains(&alice.identity.peer_id().to_bytes()));
     bob.restart().await;
     await_count(bob.dir.path(), "SELECT count(*) FROM messages", 3).await;
+    await_count(bob.dir.path(), "SELECT (SELECT count(*) FROM mailbox_fetch)+(SELECT count(*) FROM mailbox_ack_intents)", 0).await;
     // Bob goes away: only the keeper can tell Alice, through the same aliases.
     bob.stop().await;
     await_count_within(
