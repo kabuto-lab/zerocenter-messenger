@@ -11,14 +11,19 @@ use std::path::{Path, PathBuf};
 use ME55_messenger::network::bootstrap::MAINTAINER_PUBKEY;
 use ME55_messenger::update::{
     verify_release, version_code, ReleaseFile, ReleaseManifest, DB_SCHEMA, FORMAT, MAX_FILE_BYTES,
-    MAX_MANIFEST_BYTES, PROFILE_FORMAT, RELEASE_PUBKEY,
+    MAX_MANIFEST_BYTES, ME55_SOURCE_MARKER, PROFILE_FORMAT, RELEASE_PUBKEY,
 };
 
 #[derive(Parser)]
-#[command(name = "me55-release", about = "Describe, sign and verify a ME55 release", version)]
+#[command(name = "me55-release", about = "Describe, sign and verify a ME55 release", version, long_version = source_id())]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// `--version` names the commit, so a copy of this tool can be told apart.
+fn source_id() -> &'static str {
+    std::str::from_utf8(&ME55_SOURCE_MARKER).unwrap_or("unknown source")
 }
 
 #[derive(Subcommand)]
