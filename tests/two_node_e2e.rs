@@ -1324,7 +1324,8 @@ async fn mandatory_cutover_upgrades_known_classical_over_tcp_without_rewriting_o
         }
         alice.config.pq_mandatory = false;
         bob.config.pq_mandatory = false;
-        alice.restart().await;
+        // Prepared while the node is down: it owns its database.
+        alice.stop().await;
         bob.restart().await;
         let mut classic = PrekeyResponse {
             prekey: None,
@@ -1341,6 +1342,7 @@ async fn mandatory_cutover_upgrades_known_classical_over_tcp_without_rewriting_o
             .save_verified_prekey_bundle(&bob.peer_id.to_bytes(), &classic)
             .unwrap();
         test_db(&alice).execute_batch("CREATE TRIGGER retain_old BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT,'lost ACK persistence');END;").unwrap();
+        alice.restart().await;
         connect(&alice, &bob).await;
         alice
             .cmd_tx

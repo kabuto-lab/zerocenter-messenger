@@ -651,3 +651,35 @@ async fn session_repair_failed_commit_never_installs_ram_candidate() {
     f.lower.process_session_repair(up, &ack).unwrap();
     assert!(f.lower.sessions.contains_key(&up));
 }
+
+/// A dial that fails takes the waiting frame with it. When the peer connects a
+/// moment later, neither the frame nor the message may wait out its pause.
+#[tokio::test]
+async fn a_repair_lost_with_a_failed_dial_resumes_on_connection_and_releases_messages() {
+    let mut f = Fixture::new().await;
+    let (lower, upper) = (f.lower.peer_id(), f.upper.peer_id());
+    let mut swarm = f.lower.swarm.take().unwrap();
+    f.lower
+        .try_send_or_queue(&mut swarm, upper, "waits".into())
+        .unwrap();
+    let db = rusqlite::Connection::open(f._ld.path().join("messages.db")).unwrap();
+    let one = |sql| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let now = unix_seconds_now();
+    f.lower.maintain_session_repairs(&mut swarm);
+    f.lower.inflight_session_repair.clear(); // The dial failed.
+    assert!(one("SELECT next_attempt FROM session_repair_pending") > now);
+    let message = "SELECT next_attempt_at FROM dm_deliveries WHERE state='awaiting_keys'";
+    assert!(one(message) > now);
+    f.lower.maintain_session_repairs(&mut swarm);
+    assert!(f.lower.inflight_session_repair.is_empty(), "still paused");
+    f.lower.resume_session_repair(&mut swarm, upper);
+    assert_eq!(f.lower.inflight_session_repair.len(), 1);
+
+    let ack = f.upper.process_session_repair(lower, &f.commit).unwrap();
+    f.lower
+        .process_session_repair(upper, &ack.unwrap())
+        .unwrap();
+    let store = f.lower.message_store.as_ref().unwrap();
+    assert!(store.pending_repair(&upper.to_bytes()).unwrap().is_none());
+    assert_eq!(one(message), 0);
+}

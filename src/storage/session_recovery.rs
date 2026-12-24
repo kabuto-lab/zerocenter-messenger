@@ -233,6 +233,16 @@ impl MessageStore {
         Ok(())
     }
 
+    /// The peer has just become reachable. A frame lost with a failed dial must
+    /// not wait out the pause meant for a peer that does not answer.
+    pub fn repair_due_now(&self, peer: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session_repair_pending SET next_attempt=0 WHERE tag=?1",
+            [self.repair_index(b"pending", peer)],
+        )?;
+        Ok(())
+    }
+
     pub fn delivery_wait_session_repair(&self, id: i64, peer: &[u8]) -> Result<()> {
         let pending = self.pending_repair(peer)?;
         if let Some(p) = pending.as_ref().filter(|p| {
@@ -402,6 +412,10 @@ impl MessageStore {
             params![self.repair_index(b"receipt",peer),self.encrypt_at_rest(&serde_json::to_vec(&RepairReceipt{commit_hash:commit.hash()?,ack:ack.clone()})?)])?;
         tx.execute("UPDATE dm_deliveries SET state='failed',error_code='session_replaced_requires_resend'
             WHERE state!='acknowledged' AND outbox_id IN (SELECT id FROM outbox WHERE peer_id=?1 AND is_wire_bytes=1)",
+            [outbox_peer_tag(&self.dek,peer)])?;
+        // Messages that waited for this session go with the next drain.
+        tx.execute("UPDATE dm_deliveries SET next_attempt_at=0
+            WHERE state='awaiting_keys' AND outbox_id IN (SELECT id FROM outbox WHERE peer_id=?1 AND is_wire_bytes=0)",
             [outbox_peer_tag(&self.dek,peer)])?;
         if let Some(id) = otpk {
             anyhow::ensure!(

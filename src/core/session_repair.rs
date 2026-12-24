@@ -185,6 +185,21 @@ impl P2PNode {
         })
     }
 
+    /// First connection to `peer`. libp2p drops every request that waits for a
+    /// dial as soon as one dial fails, even if another one succeeds a moment
+    /// later, so the frame may be gone although the peer is here now.
+    pub(super) fn resume_session_repair(&mut self, swarm: &mut Swarm<Behaviour>, peer: PeerId) {
+        if self.repair_store_pending_or_lost(peer, true).unwrap_or(false) {
+            if let Err(e) = self
+                .repair_store()
+                .and_then(|store| store.repair_due_now(&peer.to_bytes()))
+            {
+                warn!("Cannot resume session repair: {}", e);
+            }
+            self.maintain_session_repairs(swarm);
+        }
+    }
+
     pub(super) fn maintain_session_repairs(&mut self, swarm: &mut Swarm<Behaviour>) {
         let pending = match self.repair_store().and_then(|s| s.due_session_repairs()) {
             Ok(p) => p,
@@ -264,6 +279,8 @@ impl P2PNode {
         swarm: &mut Swarm<Behaviour>,
         event: request_response::Event<Frame, Frame>,
     ) {
+        // Whose waiting messages may be able to go now.
+        let mut repaired = None;
         match event {
             request_response::Event::Message { peer, message, .. } => match message {
                 request_response::Message::Request {
@@ -307,6 +324,7 @@ impl P2PNode {
                         return;
                     }
                     // Inbound processing persists each next action before use.
+                    repaired = Some(peer);
                     if let Err(e) = self.process_session_repair(peer, &response) {
                         if let Some(code) =
                             e.downcast_ref::<PqPolicyError>().map(PqPolicyError::code)
@@ -322,9 +340,17 @@ impl P2PNode {
             request_response::Event::OutboundFailure { request_id, .. } => {
                 self.inflight_session_repair.remove(&request_id);
             }
+            // The responder waits until its ACK has left: a message under the new
+            // session must not reach a coordinator that still has the old one.
+            request_response::Event::ResponseSent { peer, .. } => repaired = Some(peer),
             _ => {}
         }
         self.maintain_session_repairs(swarm);
+        if let Some(peer) = repaired {
+            if !self.repair_store_pending_or_lost(peer, true).unwrap_or(true) {
+                self.drain_outbox_for(swarm, peer);
+            }
+        }
     }
 
     pub(super) fn process_session_repair(
