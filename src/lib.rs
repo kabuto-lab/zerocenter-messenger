@@ -5,6 +5,7 @@ pub mod storage;
 pub mod protocol;
 pub mod cli;
 pub mod entry;
+pub mod update;
 pub(crate) mod serde_helpers;
 
 // Tauri webview frontend. Gated on the `gui` Cargo feature; see

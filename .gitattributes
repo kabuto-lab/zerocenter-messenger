@@ -1,0 +1,4 @@
+# The interface is compiled into the program byte for byte, so a checkout must not
+# depend on the autocrlf setting of the machine: otherwise two builds of one commit
+# differ. Files already stored with CRLF keep it.
+/dist/** text=auto eol=lf

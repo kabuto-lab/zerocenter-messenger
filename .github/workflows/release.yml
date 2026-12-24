@@ -1,0 +1,122 @@
+name: Release build
+
+# Builds the UNSIGNED release files of one commit twice, in different directories,
+# and compares them. It does not sign, publish or create a GitHub release: the owner
+# downloads the artifacts, compares them with a build of their own, signs offline and
+# publishes. The whole procedure is in release/SIGNING.md.
+# There are no secrets here and no cache: a cache could carry files from a pull request.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_VERSION: "1.96.0"
+  TAURI_CLI_VERSION: "2.11.2"
+  NDK_VERSION: "27.2.12479018"
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  product:
+    name: Windows and Android (${{ matrix.copy }})
+    runs-on: windows-2025
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        # Different depth and length on purpose: a path must not reach the files.
+        include:
+          - copy: a
+            directory: a
+          - copy: b
+            directory: second/copy-of-the-source
+    steps:
+      # The interface goes into the program as it is on disk; .gitattributes must
+      # make this setting irrelevant, so the two copies use different ones.
+      - run: git config --global core.autocrlf ${{ matrix.copy == 'a' && 'true' || 'false' }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          path: ${{ matrix.directory }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: choco install nasm --version 2.16.3 -y --no-progress && choco install ninja --version 1.13.2 -y --no-progress
+      - name: NDK and Tauri CLI
+        run: |
+          1..20 | ForEach-Object { 'y' } | & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "ndk;$env:NDK_VERSION" | Out-Null
+          if (-not (Test-Path "$env:ANDROID_HOME/ndk/$env:NDK_VERSION")) { throw 'NDK was not installed' }
+          cargo install tauri-cli --locked --version $env:TAURI_CLI_VERSION
+          exit $LASTEXITCODE
+      - name: A tag must name the version it builds
+        if: github.ref_type == 'tag'
+        working-directory: ${{ matrix.directory }}
+        run: |
+          $version = node release/version.cjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ("v$($version.Split(' ')[0])" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME, version $version" }
+      - name: Build
+        working-directory: ${{ matrix.directory }}
+        run: ./ops/https/build-product.ps1 -Release -Android -SkipTests -Out "$env:RUNNER_TEMP/out" -Nasm "$env:ProgramFiles/NASM" -Ndk "$env:ANDROID_HOME/ndk/$env:NDK_VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: UNSIGNED-${{ matrix.copy }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+
+  relay:
+    name: Linux relay
+    runs-on: ubuntu-24.04
+    container: rust:1.96.0-bookworm@sha256:5e2214abe154fe26e39f64488952e5c991eeed1d6d6da7cc8381ae83927f0cfc
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          ME55_SOURCE_ID: ${{ github.sha }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/me55 --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+          cargo build --locked --release --features https-transport --bin ME55
+          ./target/release/ME55 --help > /dev/null
+          grep -aq "me55-source:$ME55_SOURCE_ID" target/release/ME55
+          cd target/release && sha256sum ME55 | tee SHA256SUMS-relay.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: UNSIGNED-relay-linux-x86_64
+          path: |
+            target/release/ME55
+            target/release/SHA256SUMS-relay.txt
+          if-no-files-found: error
+
+  compare:
+    name: Both copies are identical
+    needs: product
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: UNSIGNED-?
+          path: copies
+      - shell: bash
+        run: node release/compare.cjs copies/UNSIGNED-a copies/UNSIGNED-b

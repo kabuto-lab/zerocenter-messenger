@@ -13,19 +13,21 @@ val tauriProperties = Properties().apply {
     }
 }
 
-// Release signing material is read from a gitignored keystore.properties so no
-// secret ever lands in git. If the file (or the keystore it points at) is
-// missing, the release signingConfig is simply not created and the release
-// build degrades to unsigned instead of hard-failing other builds.
-// See plans/ANDROID_SIGNING.md for how to create your real release keystore.
+// The release APK is UNSIGNED by default, even when a key lies on this machine:
+// it can be compared byte for byte, and nobody signs by accident. The owner signs
+// the finished file with release/sign-apk.ps1. Signing inside Gradle is an explicit
+// choice (ME55_SIGN_APK=1) and then a missing key is an error, not an unsigned APK.
+// The key is named by the gitignored keystore.properties. See release/SIGNING.md.
+val signInGradle = System.getenv("ME55_SIGN_APK") == "1"
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties().apply {
-    if (keystorePropertiesFile.exists()) {
+    if (signInGradle) {
+        if (!keystorePropertiesFile.exists()) {
+            throw GradleException("ME55_SIGN_APK=1 needs gen/android/keystore.properties")
+        }
         keystorePropertiesFile.inputStream().use { load(it) }
     }
 }
-val hasReleaseSigning = keystorePropertiesFile.exists() &&
-    keystoreProperties.getProperty("storeFile")?.let { file(it).exists() } == true
 
 android {
     compileSdk = 36
@@ -39,7 +41,7 @@ android {
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
     signingConfigs {
-        if (hasReleaseSigning) {
+        if (signInGradle) {
             create("release") {
                 storeFile = file(keystoreProperties.getProperty("storeFile"))
                 storePassword = keystoreProperties.getProperty("storePassword")
@@ -67,9 +69,7 @@ android {
                     .plus(getDefaultProguardFile("proguard-android-optimize.txt"))
                     .toList().toTypedArray()
             )
-            // Apply the release signingConfig only when keystore.properties is
-            // present; otherwise the APK is left unsigned (still assembles).
-            if (hasReleaseSigning) {
+            if (signInGradle) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }

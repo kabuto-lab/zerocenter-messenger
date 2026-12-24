@@ -1,0 +1,27 @@
+:root {
+  color-scheme: light dark;
+  --paper: #f4f5f8; --card: #fff; --ink: #1c2230; --soft: #566074; --line: #d5dae4; --accent: #2b62c0; --warn: #fff3d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #17212b; --card: #1f2c39; --ink: #e9eef4; --soft: #a3b3c4; --line: #34475a; --accent: #7db8f0; --warn: #463a1c; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 1rem/1.6 system-ui, "Segoe UI", Roboto, sans-serif; }
+header, main { max-width: 44rem; margin: 0 auto; padding: 0 1rem; }
+header { padding-top: 2.5rem; }
+main { padding-bottom: 4rem; }
+.mark { margin: 0; color: var(--accent); font: 700 1rem/1 ui-monospace, Consolas, monospace; }
+h1 { margin: .5rem 0 1rem; font-size: clamp(1.8rem, 6vw, 2.6rem); line-height: 1.15; }
+h2 { margin: 3rem 0 1rem; font-size: 1.45rem; line-height: 1.25; }
+h3 { margin: 1.75rem 0 .5rem; font-size: 1.08rem; }
+p, ul, ol { margin: 0 0 1rem; }
+li { margin-bottom: .4rem; }
+a { color: var(--accent); }
+a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+code { font: .88em/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+pre { margin: 0 0 1rem; padding: .8rem 1rem; overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: .5rem; }
+pre code { overflow-wrap: normal; }
+.file { margin: 0 0 1rem; padding: 1rem; background: var(--card); border: 1px solid var(--line); border-radius: .7rem; }
+.file p { margin: .5rem 0 0; color: var(--soft); }
+.file a { display: inline-block; padding: .3rem 0; font-weight: 600; overflow-wrap: anywhere; }
+.note { padding: .8rem 1rem; background: var(--warn); border-radius: .5rem; }

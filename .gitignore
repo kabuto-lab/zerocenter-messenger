@@ -86,6 +86,9 @@ identity.json
 # Secrets — never commit signing keystores or their passwords
 *.jks
 *.keystore
+*.p12
+*.pfx
+me55-release.key
 **/keystore.properties
 **/key.properties
 
