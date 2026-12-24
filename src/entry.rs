@@ -78,7 +78,8 @@ pub async fn run() -> Result<()> {
     info!("Data directory: {:?}", profile_dir);
 
     // Load or create identity
-    let identity = Identity::load_or_create(&profile_lock)?;
+    let may_seal = !(cli.relay_server || cli.mailbox_keeper);
+    let identity = Identity::open_profile(&profile_lock, may_seal)?;
     let peer_id = identity.peer_id();
 
     // Look up (or generate) the at-rest data-encryption key in the OS keyring.
@@ -474,7 +475,8 @@ async fn run_owned_gui(
             config.data_dir = lock.directory().to_path_buf();
             let settings = TransportSettings::for_start(&config.data_dir, explicit_transport)?;
             settings.apply_to_config(&mut config)?;
-            let identity = Identity::load_or_create(&lock)?;
+            let may_seal = !(config.enable_relay_server || config.enable_mailbox_keeper);
+            let identity = Identity::open_profile(&lock, may_seal)?;
             let mut node = P2PNode::new(config, identity, **dek, dek_source, lock).await?;
             node.set_gui_event_sender(events);
             node.start().await?;

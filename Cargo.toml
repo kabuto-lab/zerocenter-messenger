@@ -67,6 +67,9 @@ hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 zeroize = { version = "1", features = ["derive"] }
+# Password of a profile backup (`src/storage/backup.rs`). Pure Rust, no C code;
+# `blake2` underneath is already in the lock file.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 
 # Phase 3.5 — at-rest hardening.
 # `hex` is already in Cargo.lock transitively — used to encode the
@@ -122,7 +125,7 @@ serde_json = "1.0"
 cbor4ii = { version = "0.3.3", features = ["serde1", "use_std"] }
 
 # Storage
-rusqlite = { version = "0.30", features = ["bundled"] }
+rusqlite = { version = "0.30", features = ["bundled", "backup"] }
 
 # Logging
 tracing = "0.1"
@@ -223,6 +226,13 @@ tauri-build = { version = "2", optional = true , features = [] }
 # The Tauri runtime + build script are pulled in only when this is on,
 # courtesy of the `optional = true` flags on the deps below.
 gui = ["dep:tauri", "dep:tauri-build", "browser-tls"]
+
+# R1, both off until the owner accepts plans/RELEASE_100/reports/R1_ADR.md.
+# `identity-seal`: encrypt identity.json with a key of the OS key store.
+# `profile-backup`: let the backup commands work. Code of both is always built
+# and tested; the features only switch it on.
+identity-seal = []
+profile-backup = []
 
 # WebSocket command bridge — the non-Tauri GUI transport. Exposes the same
 # command surface as the Tauri `invoke` handler over a localhost WebSocket so

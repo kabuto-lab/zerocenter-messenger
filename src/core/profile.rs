@@ -97,6 +97,14 @@ impl ProfileLock {
     }
 }
 
+/// Profile name: the last component of its directory.
+pub(crate) fn name_of(directory: &Path) -> String {
+    directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IdentityWriteStage {
     Created,
@@ -203,7 +211,7 @@ fn replace_identity(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(super) fn protect_identity_file(path: &Path) -> Result<()> {
+pub(crate) fn protect_identity_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

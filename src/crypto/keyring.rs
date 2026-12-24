@@ -50,7 +50,7 @@
 //! [`DekSource::AndroidKeystore`], which the store treats exactly like
 //! [`DekSource::Keyring`] for the DEK-fingerprint gate.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use rand::RngCore;
 use std::path::Path;
 use tracing::warn;
@@ -348,6 +348,206 @@ fn random_dek() -> [u8; DEK_LEN] {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
+// Reading keys without creating them, and the key that seals identity.json.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// A key of the OS key store, wiped from memory on drop.
+pub type SecretKey = zeroize::Zeroizing<[u8; DEK_LEN]>;
+
+/// The existing DEK of a profile, or `None` if there is none. Unlike
+/// [`load_or_create_dek`] this never creates a key.
+pub fn existing_dek(profile: &str, data_dir: &Path) -> Result<Option<DekHandle>> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let (found, source) = {
+        let _ = data_dir;
+        (keyring_load(KEYRING_SERVICE, profile)?, DekSource::Keyring)
+    };
+    #[cfg(target_os = "android")]
+    let (found, source) = (
+        android_peek(&format!("ME55-dek-kek-{profile}"), &data_dir.join("dek.kek"))?,
+        DekSource::AndroidKeystore,
+    );
+    #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+    let (found, source) = {
+        let _ = profile;
+        (key_file_load(&data_dir.join(DEK_FILE_NAME))?, DekSource::PlainFile)
+    };
+    Ok(found.map(|key| DekHandle { dek: *key, source }))
+}
+
+/// Where the key of a sealed `identity.json` lives. A trait so that tests can
+/// fail it at will and never touch the real store.
+pub trait IdentityKeyStore: Send + Sync {
+    /// `None`: the store answered and has no key for this profile.
+    fn load(&self) -> Result<Option<SecretKey>>;
+    /// Store a new random key and return it as read back.
+    fn create(&self) -> Result<SecretKey>;
+}
+
+/// The key store of this OS. A key separate from the DEK: a lost DEK entry is
+/// silently replaced by a new one, which must never happen to the identity.
+pub struct OsIdentityKeyStore {
+    profile: String,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    data_dir: std::path::PathBuf,
+}
+
+impl OsIdentityKeyStore {
+    /// `data_dir` receives the wrapped key on Android; it is the profile
+    /// directory, or the staging directory of a restore.
+    pub fn new(profile: &str, data_dir: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            data_dir: data_dir.to_owned(),
+        }
+    }
+}
+
+pub(crate) const IDENTITY_STORE_ERROR: &str = "identity key store unavailable";
+
+/// The store did not answer, as opposed to "it has no such key".
+pub(crate) fn is_identity_store_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.to_string() == IDENTITY_STORE_ERROR)
+}
+
+impl IdentityKeyStore for OsIdentityKeyStore {
+    fn load(&self) -> Result<Option<SecretKey>> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let found = keyring_load(IDENTITY_KEYRING_SERVICE, &self.profile);
+        #[cfg(target_os = "android")]
+        let found = android_peek(
+            &format!("ME55-identity-kek-{}", self.profile),
+            &self.data_dir.join("identity.kek"),
+        );
+        #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+        let found = identity_key_path(&self.profile).and_then(|path| key_file_load(&path));
+        found.context(IDENTITY_STORE_ERROR)
+    }
+
+    fn create(&self) -> Result<SecretKey> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let created = keyring_create(IDENTITY_KEYRING_SERVICE, &self.profile);
+        #[cfg(target_os = "android")]
+        let created = android_create(
+            &format!("ME55-identity-kek-{}", self.profile),
+            &self.data_dir.join("identity.kek"),
+        );
+        #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+        let created = identity_key_path(&self.profile).and_then(|path| {
+            let key = key_file_create(&path)?;
+            warn!(
+                "The identity key is a plain 0600 file ({path:?}): this system has no lasting key \
+                 store. It helps only when the profile directory leaks without the rest of the home."
+            );
+            Ok(key)
+        });
+        created.context(IDENTITY_STORE_ERROR)
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const IDENTITY_KEYRING_SERVICE: &str = "ME55-identity";
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn keyring_load(service: &str, account: &str) -> Result<Option<SecretKey>> {
+    match keyring::Entry::new(service, account)?.get_password() {
+        Ok(text) => parse_hex_key(&zeroize::Zeroizing::new(text)).map(Some),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn keyring_create(service: &str, account: &str) -> Result<SecretKey> {
+    let key = SecretKey::new(random_dek());
+    let text = zeroize::Zeroizing::new(hex::encode(*key));
+    keyring::Entry::new(service, account)?.set_password(&text)?;
+    // A store that only pretends to save must not become the reason why the
+    // open file disappears.
+    let saved = keyring_load(service, account)?;
+    anyhow::ensure!(saved.as_ref() == Some(&key), "the key store did not keep the new key");
+    Ok(key)
+}
+
+#[cfg(all(target_os = "android", feature = "gui"))]
+fn android_peek(alias: &str, blob: &Path) -> Result<Option<SecretKey>> {
+    Ok(android::peek(alias, blob)?.map(SecretKey::new))
+}
+#[cfg(all(target_os = "android", feature = "gui"))]
+fn android_create(alias: &str, blob: &Path) -> Result<SecretKey> {
+    android::create(alias, blob).map(SecretKey::new)
+}
+#[cfg(all(target_os = "android", not(feature = "gui")))]
+fn android_peek(_: &str, _: &Path) -> Result<Option<SecretKey>> {
+    Err(anyhow!("Android build without the `gui` feature cannot reach the Keystore"))
+}
+#[cfg(all(target_os = "android", not(feature = "gui")))]
+fn android_create(_: &str, _: &Path) -> Result<SecretKey> {
+    Err(anyhow!("Android build without the `gui` feature cannot reach the Keystore"))
+}
+
+fn parse_hex_key(text: &str) -> Result<SecretKey> {
+    let mut key = SecretKey::new([0; DEK_LEN]);
+    hex::decode_to_slice(text.trim(), &mut *key).map_err(|_| anyhow!("stored key is malformed"))?;
+    Ok(key)
+}
+
+/// Outside the profile directory on purpose, see R1_ADR.md section 1.
+#[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
+fn identity_key_path(profile: &str) -> Result<std::path::PathBuf> {
+    Ok(dirs::config_dir()
+        .ok_or_else(|| anyhow!("no configuration directory for the key file"))?
+        .join("ME55")
+        .join("keys")
+        .join(format!("{profile}.identity.key")))
+}
+
+// The key file backend is built everywhere so that its logic is tested
+// everywhere; only Linux and other unixes use it.
+#[cfg_attr(any(target_os = "android", target_os = "windows", target_os = "macos"), allow(dead_code))]
+fn key_file_load(path: &Path) -> Result<Option<SecretKey>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_hex_key(&zeroize::Zeroizing::new(text)).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read key file"),
+    }
+}
+
+#[cfg_attr(any(target_os = "android", target_os = "windows", target_os = "macos"), allow(dead_code))]
+fn key_file_create(path: &Path) -> Result<SecretKey> {
+    use std::io::Write;
+    let directory = path.parent().ok_or_else(|| anyhow!("key file has no directory"))?;
+    std::fs::create_dir_all(directory).context("create key directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let key = SecretKey::new(random_dek());
+    let temporary = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).context("create key file")?;
+    let written = file
+        .write_all(zeroize::Zeroizing::new(hex::encode(*key)).as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    // A hard link, unlike a rename, never replaces a key that already exists.
+    let installed = written.and_then(|()| std::fs::hard_link(&temporary, path));
+    let _ = std::fs::remove_file(&temporary);
+    installed.context("save key file")?;
+    #[cfg(unix)]
+    std::fs::File::open(directory)?.sync_all()?;
+    Ok(key)
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // Wrapped-blob framing (`iv || ciphertext || tag`).
 //
 // Factored out and platform-independent so the split/parse logic is unit-
@@ -502,6 +702,31 @@ mod android {
                 );
                 Ok(dek)
             }
+        })
+    }
+
+    /// The key wrapped in `blob_path`, or `None` when the blob or its Keystore
+    /// key does not exist. Never creates anything.
+    pub fn peek(alias: &str, blob_path: &Path) -> Result<Option<[u8; DEK_LEN]>> {
+        ensure_application_context()?;
+        crate::android_ctx::with_application(|env, _app| {
+            if !blob_path.exists() || !alias_exists(env, alias)? {
+                return Ok(None);
+            }
+            let blob = std::fs::read(blob_path).context("read wrapped key")?;
+            unwrap_dek(env, alias, &blob).map(Some)
+        })
+    }
+
+    /// Wrap a new random key into `blob_path`. The caller has checked that
+    /// nothing is encrypted with a previous one.
+    pub fn create(alias: &str, blob_path: &Path) -> Result<[u8; DEK_LEN]> {
+        ensure_application_context()?;
+        crate::android_ctx::with_application(|env, app| {
+            ensure_kek(env, app, alias).context("create Keystore key")?;
+            let blob = wrap_dek(env, alias, &random_dek())?;
+            write_wrapped_blob_atomic(blob_path, &blob)?;
+            unwrap_dek(env, alias, &std::fs::read(blob_path)?)
         })
     }
 
@@ -888,6 +1113,54 @@ mod tests {
         assert!(parse_wrapped_dek(&[0u8; WRAPPED_DEK_LEN - 1]).is_err());
         assert!(parse_wrapped_dek(&[0u8; WRAPPED_DEK_LEN + 1]).is_err());
         assert!(parse_wrapped_dek(&[]).is_err());
+    }
+
+    #[test]
+    fn key_file_is_created_once_and_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys").join("p.identity.key");
+        assert!(key_file_load(&path).unwrap().is_none());
+        let key = key_file_create(&path).unwrap();
+        assert_eq!(key_file_load(&path).unwrap(), Some(key.clone()));
+        assert!(key_file_create(&path).is_err());
+        assert_eq!(key_file_load(&path).unwrap(), Some(key));
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
+        }
+        for damaged in ["", "00", "not hex"] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(key_file_load(&path).is_err());
+        }
+    }
+
+    /// Touches the real key store of the current user, under a random name that
+    /// it deletes: `cargo test real_key_store -- --ignored`.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    #[ignore = "writes one temporary entry to the OS key store"]
+    fn real_key_store_keeps_identity_and_dek_apart() {
+        struct Entry(&'static str, String);
+        impl Drop for Entry {
+            fn drop(&mut self) {
+                let _ = keyring::Entry::new(self.0, &self.1).and_then(|e| e.delete_credential());
+            }
+        }
+        let profile = format!("claude-r1-{}", hex::encode(rand::random::<[u8; 8]>()));
+        let _identity = Entry(IDENTITY_KEYRING_SERVICE, profile.clone());
+        let _dek = Entry(KEYRING_SERVICE, profile.clone());
+        let store = OsIdentityKeyStore::new(&profile, Path::new("."));
+        assert!(store.load().unwrap().is_none());
+        assert!(existing_dek(&profile, Path::new(".")).unwrap().is_none());
+        let key = store.create().unwrap();
+        assert_eq!(store.load().unwrap(), Some(key.clone()));
+        assert!(existing_dek(&profile, Path::new(".")).unwrap().is_none());
+        let dek = load_or_create_dek(&profile, Path::new("."), false).unwrap();
+        assert_eq!(existing_dek(&profile, Path::new(".")).unwrap().unwrap().dek, dek.dek);
+        assert_ne!(*key, dek.dek);
     }
 
     #[test]

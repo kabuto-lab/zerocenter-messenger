@@ -310,6 +310,19 @@ impl MessageStore {
         self.repair_index(b"voice-chat", &chat.bytes())
     }
 
+    /// Tags of a recording, its chat and its sender for a row that comes from a
+    /// backup and was tagged with the DEK of another device.
+    pub(super) fn voice_tags_of(&self, body: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let body: FileBody = serde_json::from_slice(body)?;
+        ensure!(body.version == 1, "unknown voice row version");
+        body.info.validate()?;
+        Ok((
+            self.voice_tag(&body.chat, &body.sender, &body.info.voice_id),
+            self.voice_chat_tag(&body.chat),
+            self.voice_sender_tag(&body.sender),
+        ))
+    }
+
     /// Body of one row, checked against the tag that identifies the row.
     fn voice_body(&self, id: i64) -> Result<FileBody> {
         let (tag, blob): (Vec<u8>, Vec<u8>) = self.conn.query_row(
