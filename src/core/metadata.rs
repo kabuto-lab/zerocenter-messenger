@@ -37,7 +37,7 @@ impl Default for AliasRpc {
     }
 }
 
-type AliasSwarm = Swarm<request_response::Behaviour<crate::network::mailbox_codec::MailboxCodec>>;
+type AliasSwarm = Swarm<crate::network::mailbox_codec::MailboxBehaviour>;
 
 impl P2PNode {
     pub(super) fn accepts_metadata(&self) -> bool {
@@ -204,7 +204,7 @@ impl P2PNode {
             .boxed();
             return Ok(Swarm::new(
                 crate::network::bootstrap::revocation::guard_transport(transport),
-                crate::network::mailbox_behaviour(),
+                crate::network::mailbox_codec::behaviour(),
                 alias.public().to_peer_id(),
                 config(),
             ));
@@ -243,7 +243,7 @@ impl P2PNode {
         #[cfg(not(target_os = "android"))]
         let swarm = swarm.with_dns()?;
         Ok(swarm
-            .with_behaviour(|_| crate::network::mailbox_behaviour())?
+            .with_behaviour(|_| crate::network::mailbox_codec::behaviour())?
             .with_swarm_config(|_| config())
             .build())
     }

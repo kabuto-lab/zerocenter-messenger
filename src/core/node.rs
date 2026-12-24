@@ -678,7 +678,7 @@ impl P2PNode {
                 behaviour,
                 keypair.public().to_peer_id(),
                 libp2p::swarm::Config::with_tokio_executor()
-                    .with_idle_connection_timeout(Duration::from_secs(24 * 3600)),
+                    .with_idle_connection_timeout(self.config.idle_connection_timeout()),
             )
         } else {
             Self::build_legacy_swarm(
@@ -690,6 +690,7 @@ impl P2PNode {
                 relay_only,
                 https_ingress.clone(),
                 self.config.metadata,
+                self.config.idle_connection_timeout(),
             )?
         };
 
@@ -703,6 +704,7 @@ impl P2PNode {
             relay_only,
             https_ingress.clone(),
             self.config.metadata,
+            self.config.idle_connection_timeout(),
         )?;
 
         if self.config.voice_lab_disabled {
@@ -838,6 +840,7 @@ impl P2PNode {
         relay_only: bool,
         https_ingress: Option<Multiaddr>,
         privacy: crate::core::MetadataPrivacy,
+        idle_timeout: Duration,
     ) -> Result<Swarm<Behaviour>> {
         // NOTE: .with_quic() is disabled while the "quic" libp2p feature is off.
         // Bypass `.with_tcp` to splice optional ScrambleStream before Noise
@@ -927,7 +930,7 @@ impl P2PNode {
                     Ok(behaviour)
                 }
             })?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(24 * 3600)))
+            .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
             .build())
     }
 
@@ -1757,6 +1760,7 @@ impl P2PNode {
                             // message twice. The first connection is the moment
                             // the peer becomes reachable, so drain there.
                             if num_established.get() == 1 {
+                                self.resume_session_repair(&mut swarm, peer_id);
                                 self.drain_outbox_for(&mut swarm, peer_id);
                             }
                         }
@@ -1814,31 +1818,9 @@ impl P2PNode {
         event: crate::network::BehaviourEvent,
     ) -> Result<()> {
         match event {
+            crate::network::BehaviourEvent::Limits(never) => match never {},
             crate::network::BehaviourEvent::Kademlia(kad_event) => {
                 self.handle_kad_event(swarm, kad_event);
-            }
-            crate::network::BehaviourEvent::Gossipsub(gs_event) => {
-                // Gossipsub is kept in the behaviour for future public-channel
-                // use, but we intentionally do NOT treat incoming pubsub traffic
-                // as direct messages — see commit-history note about plaintext
-                // broadcast leak.
-                match gs_event {
-                    libp2p::gossipsub::Event::Message {
-                        propagation_source, ..
-                    } => {
-                        info!(
-                            "Ignoring gossipsub message from {} (DMs use request-response)",
-                            propagation_source
-                        );
-                    }
-                    libp2p::gossipsub::Event::Subscribed { peer_id, topic } => {
-                        info!("Peer {} subscribed to {:?}", peer_id, topic);
-                    }
-                    libp2p::gossipsub::Event::Unsubscribed { peer_id, topic } => {
-                        info!("Peer {} unsubscribed from {:?}", peer_id, topic);
-                    }
-                    _ => {}
-                }
             }
             crate::network::BehaviourEvent::Mdns(mdns_event) => match mdns_event {
                 libp2p::mdns::Event::Discovered(list) => {
@@ -3064,7 +3046,6 @@ impl P2PNode {
         // Two paths: sealed envelopes need the recipient's X25519
         // prekey private to unseal; direct envelopes verify against
         // the clear `from` field.
-        let sealed = proto_msg.is_sealed();
         let verified_sender = match self.verify_envelope_sender(&proto_msg) {
             Ok(sender) => sender,
             Err(e) => {
@@ -3081,17 +3062,16 @@ impl P2PNode {
             }
         };
 
-        // Step 3: transport peer must equal the signed sender — for
-        // direct envelopes only. Sealed envelopes intentionally
-        // decouple the transport peer (a relay / DHT-mailbox provider)
-        // from the signed sender; that's the whole point of Phase 5
-        // sealed sender. The signature inside the seal authenticates
-        // the sender; the transport peer is just a delivery agent.
-        if !sealed && verified_sender != transport_peer {
-            warn!(
-                "Dropping DM: transport peer {} != signed sender {}",
-                transport_peer, verified_sender
-            );
+        // Step 3: the transport peer must be the author, sealed or not. The
+        // seal may name anyone (a deniable certificate carries no signature),
+        // so a stranger would otherwise learn from our answer, and from what
+        // we do next, whether we have a session with the person it names.
+        // Nothing below may run before this check. No release sends a message
+        // of somebody else over this protocol; `apply_mailbox_record` checks
+        // the publisher itself and passes the author here.
+        if verified_sender != transport_peer {
+            // The claimed name stays out of the log: it proves nothing.
+            warn!("Dropping DM from {}: it is not its author", transport_peer);
             return DirectMessageResponse::rejected();
         }
 

@@ -289,6 +289,16 @@ impl Config {
         removed
     }
 
+    /// A public server does not keep connections nobody uses. A reservation, a
+    /// circuit and the polls of a mailbox count as use.
+    pub(crate) fn idle_connection_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(if self.enable_relay_server || self.enable_mailbox_keeper {
+            10 * 60
+        } else {
+            24 * 3600
+        })
+    }
+
     pub fn effective_mailbox_keepers(&self) -> Vec<String> {
         if !self.mailbox_keepers.is_empty() {
             self.mailbox_keepers.clone()

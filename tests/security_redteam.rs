@@ -1,10 +1,8 @@
 //! R8 red-team reproductions. Loopback only, throwaway identities.
 //!
-//! A test marked `#[ignore = "R8-Fxx ..."]` states the behaviour we WANT and
-//! fails on the current code. It is the acceptance test of the fix: remove the
-//! ignore together with the fix. Details: `plans/RELEASE_100/reports/R8.md`.
-//! Run them with
-//! `cargo test --test security_redteam -- --ignored --test-threads=1 --nocapture`.
+//! Each test states the behaviour we want and failed before R9 (F01 to F08,
+//! `plans/RELEASE_100/reports/R8.md`). Two of them fill a keeper and take
+//! minutes in a debug build.
 use async_trait::async_trait;
 use libp2p::{
     futures::{
@@ -242,7 +240,6 @@ fn forged_sealed_hello(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "R8-F01: a stranger learns from the refusal reason whether two people have a session"]
 async fn forged_sealed_sender_does_not_reveal_who_has_a_session() {
     let alice = Node::start(|_| {}).await;
     let bob = Node::start(|_| {}).await;
@@ -383,7 +380,6 @@ async fn list_inbox(keeper: &Node) -> Result<ResponseBody, String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "R8-F02: one peer with 16 silent streams closes the keeper for everybody"]
 async fn one_silent_peer_does_not_close_the_mailbox_for_others() {
     let keeper = Node::start(|c| c.enable_mailbox_keeper = true).await;
     list_inbox(&keeper)
@@ -446,7 +442,6 @@ async fn one_silent_peer_does_not_close_the_mailbox_for_others() {
 // -------------------------------------------- F03: unlimited connections
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "R8-F03: no limit of connections, neither per address nor in total"]
 async fn a_node_limits_connections_from_one_address() {
     const TRIED: usize = 400;
     let node = Node::start(|c| c.enable_relay_server = true).await;
@@ -572,7 +567,6 @@ async fn circuit(relay: &Multiaddr, target: PeerId) -> Option<tokio::task::JoinH
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "R8-F04: one address takes all 16 circuits of the relay for an hour"]
 async fn one_address_cannot_take_every_circuit_of_the_relay() {
     let relay = Node::start(|c| c.enable_relay_server = true).await;
     let mut address = relay.address().await;
@@ -683,7 +677,6 @@ fn put(
 }
 
 #[test]
-#[ignore = "R8-F05: a few free identities fill the inbox of one person for seven days"]
 fn strangers_cannot_fill_the_inbox_of_one_person() {
     let dir = tempfile::tempdir().unwrap();
     let keeper = Keypair::generate_ed25519();
@@ -699,7 +692,6 @@ fn strangers_cannot_fill_the_inbox_of_one_person() {
 }
 
 #[test]
-#[ignore = "R8-F05: a few dozen free identities fill the whole keeper for seven days"]
 fn strangers_cannot_fill_the_whole_keeper() {
     let dir = tempfile::tempdir().unwrap();
     let keeper = Keypair::generate_ed25519();
@@ -724,7 +716,6 @@ fn strangers_cannot_fill_the_whole_keeper() {
 /// F06: `List` returns short index rows but decrypts, parses and verifies the
 /// complete records, on the thread that drives the whole node.
 #[test]
-#[ignore = "R8-F06: one List request of a stranger's own inbox occupies the event loop"]
 fn listing_an_inbox_is_cheap_for_the_keeper() {
     let dir = tempfile::tempdir().unwrap();
     let keeper = Keypair::generate_ed25519();
@@ -759,7 +750,6 @@ fn listing_an_inbox_is_cheap_for_the_keeper() {
 /// F07: requests about groups that do not exist occupy the places reserved for
 /// members. Sixteen free identities repeat it every two minutes.
 #[test]
-#[ignore = "R8-F07: strangers use up all group recovery places of a node"]
 fn strangers_cannot_block_group_recovery_for_members() {
     use ME55_messenger::{
         protocol::group_recovery::{RecoveryNeed, RecoveryRequest, RecoveryStatus},
@@ -817,7 +807,6 @@ fn strangers_cannot_block_group_recovery_for_members() {
 /// F08, found by fuzzing: the length limit is applied to the text as typed, but
 /// caches store the canonical text, where a space becomes `%20`.
 #[test]
-#[ignore = "R8-F08: an accepted seed address can be refused after it is saved and read again"]
 fn canonical_text_of_an_accepted_seed_address_is_accepted() {
     use ME55_messenger::network::bootstrap::seed_address;
     let peer = Keypair::generate_ed25519().public().to_peer_id();

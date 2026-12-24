@@ -1,27 +1,15 @@
 //! `/ME55/voice-message/1.0.0`: one padded voice wire per stream. The length is
 //! one of three values and is checked before the buffer is allocated.
 use super::group_recovery::{read as read_json, write as write_json};
+use super::peer_share::{PerPeer, Places};
 use super::DirectMessageResponse;
 use crate::protocol::voice::{self, TIERS};
 use async_trait::async_trait;
 use libp2p::{
-    core::Endpoint,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    request_response,
-    swarm::{
-        ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
-        THandlerOutEvent, ToSwarm,
-    },
-    Multiaddr, PeerId, StreamProtocol,
+    request_response, StreamProtocol,
 };
-use std::{
-    collections::HashMap,
-    io,
-    sync::{Arc, Mutex, Weak},
-    task::{Context, Poll},
-    time::Duration,
-};
-use tokio::sync::Semaphore;
+use std::{io, time::Duration};
 
 const MAX_RESPONSE: usize = 1024;
 /// Streams read at the same time, over all peers, and of one peer, over all its
@@ -42,34 +30,20 @@ impl std::fmt::Debug for VoiceWire {
     }
 }
 
-/// The codec is not told whose stream it reads, but libp2p clones the codec of
-/// the behaviour for every new connection. [`VoiceBehaviour`] names the peer
-/// before that, and the clone keeps the places of this peer for good.
 pub struct VoiceStreamCodec {
-    all: Arc<Semaphore>,
-    own: Arc<Semaphore>,
-    /// Only in the codec of the behaviour itself.
-    next: Option<Arc<Mutex<Arc<Semaphore>>>>,
+    places: Places,
 }
 impl Clone for VoiceStreamCodec {
     fn clone(&self) -> Self {
-        let own = match &self.next {
-            Some(next) => next.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            None => self.own.clone(),
-        };
         Self {
-            all: self.all.clone(),
-            own,
-            next: None,
+            places: self.places.clone(),
         }
     }
 }
 impl Default for VoiceStreamCodec {
     fn default() -> Self {
         Self {
-            all: Arc::new(Semaphore::new(READERS)),
-            own: Arc::new(Semaphore::new(READERS_PER_PEER)),
-            next: None,
+            places: Places::new(READERS, READERS_PER_PEER),
         }
     }
 }
@@ -104,9 +78,7 @@ impl request_response::Codec for VoiceStreamCodec {
         if !TIERS.iter().any(|tier| tier.wire == len) {
             return Err(invalid("voice frame size rejected"));
         }
-        let busy = |_| io::Error::new(io::ErrorKind::WouldBlock, "voice read capacity exhausted");
-        let _own = self.own.clone().try_acquire_owned().map_err(busy)?;
-        let _all = self.all.clone().try_acquire_owned().map_err(busy)?;
+        let _place = self.places.enter()?;
         let mut wire = vec![0; len];
         for part in wire.chunks_mut(READ_STEP) {
             read_some(io, part).await?;
@@ -152,122 +124,17 @@ impl request_response::Codec for VoiceStreamCodec {
     }
 }
 
-type Inner = request_response::Behaviour<VoiceStreamCodec>;
-
 /// `request_response` with a share of the readers for every peer.
-pub struct VoiceBehaviour {
-    inner: Inner,
-    next: Arc<Mutex<Arc<Semaphore>>>,
-    peers: HashMap<PeerId, Weak<Semaphore>>,
-    #[cfg(test)]
-    all: Arc<Semaphore>,
-}
-impl VoiceBehaviour {
-    /// The connection established next belongs to `peer`.
-    fn expect(&mut self, peer: PeerId) {
-        let known = self.peers.get(&peer).and_then(Weak::upgrade);
-        let places = known.unwrap_or_else(|| {
-            self.peers.retain(|_, places| places.strong_count() > 0);
-            let places = Arc::new(Semaphore::new(READERS_PER_PEER));
-            self.peers.insert(peer, Arc::downgrade(&places));
-            places
-        });
-        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = places;
-    }
-}
-impl std::ops::Deref for VoiceBehaviour {
-    type Target = Inner;
-    fn deref(&self) -> &Inner {
-        &self.inner
-    }
-}
-impl std::ops::DerefMut for VoiceBehaviour {
-    fn deref_mut(&mut self) -> &mut Inner {
-        &mut self.inner
-    }
-}
-
-impl NetworkBehaviour for VoiceBehaviour {
-    type ConnectionHandler = <Inner as NetworkBehaviour>::ConnectionHandler;
-    type ToSwarm = <Inner as NetworkBehaviour>::ToSwarm;
-
-    fn handle_pending_inbound_connection(
-        &mut self,
-        id: ConnectionId,
-        local: &Multiaddr,
-        remote: &Multiaddr,
-    ) -> Result<(), ConnectionDenied> {
-        self.inner
-            .handle_pending_inbound_connection(id, local, remote)
-    }
-
-    fn handle_established_inbound_connection(
-        &mut self,
-        id: ConnectionId,
-        peer: PeerId,
-        local: &Multiaddr,
-        remote: &Multiaddr,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        self.expect(peer);
-        self.inner
-            .handle_established_inbound_connection(id, peer, local, remote)
-    }
-
-    fn handle_pending_outbound_connection(
-        &mut self,
-        id: ConnectionId,
-        peer: Option<PeerId>,
-        addresses: &[Multiaddr],
-        role: Endpoint,
-    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
-        self.inner
-            .handle_pending_outbound_connection(id, peer, addresses, role)
-    }
-
-    fn handle_established_outbound_connection(
-        &mut self,
-        id: ConnectionId,
-        peer: PeerId,
-        address: &Multiaddr,
-        role: Endpoint,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        self.expect(peer);
-        self.inner
-            .handle_established_outbound_connection(id, peer, address, role)
-    }
-
-    fn on_swarm_event(&mut self, event: FromSwarm) {
-        self.inner.on_swarm_event(event);
-    }
-
-    fn on_connection_handler_event(
-        &mut self,
-        peer: PeerId,
-        id: ConnectionId,
-        event: THandlerOutEvent<Self>,
-    ) {
-        self.inner.on_connection_handler_event(peer, id, event);
-    }
-
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        self.inner.poll(cx)
-    }
-}
+pub type VoiceBehaviour = PerPeer<VoiceStreamCodec>;
 
 /// Supporting this protocol is also how a peer learns that we accept voice.
 pub(super) fn behaviour() -> VoiceBehaviour {
-    let next = Arc::new(Mutex::new(Arc::new(Semaphore::new(READERS_PER_PEER))));
-    let codec = VoiceStreamCodec {
-        next: Some(next.clone()),
-        ..Default::default()
-    };
-    #[cfg(test)]
-    let all = codec.all.clone();
-    let inner = request_response::Behaviour::with_codec(
-        codec,
+    PerPeer::new(READERS, READERS_PER_PEER, build)
+}
+
+fn build(places: Places) -> request_response::Behaviour<VoiceStreamCodec> {
+    request_response::Behaviour::with_codec(
+        VoiceStreamCodec { places },
         [(
             StreamProtocol::new(voice::VOICE_PROTOCOL),
             request_response::ProtocolSupport::Full,
@@ -275,21 +142,15 @@ pub(super) fn behaviour() -> VoiceBehaviour {
         request_response::Config::default()
             .with_request_timeout(Duration::from_secs(60))
             .with_max_concurrent_streams(4),
-    );
-    VoiceBehaviour {
-        inner,
-        next,
-        peers: HashMap::new(),
-        #[cfg(test)]
-        all,
-    }
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libp2p::futures::io::Cursor;
+    use libp2p::{futures::io::Cursor, swarm::NetworkBehaviour};
     use request_response::Codec;
+    use std::task::{Context, Poll};
 
     fn protocol() -> StreamProtocol {
         StreamProtocol::new(voice::VOICE_PROTOCOL)
@@ -336,8 +197,8 @@ mod tests {
         assert_eq!(error.to_string(), "trailing voice bytes");
         // The clones of one connection share the places of its peer.
         for (places, limit) in [
-            (codec.own.clone(), READERS_PER_PEER),
-            (codec.all.clone(), READERS),
+            (codec.places.own.clone(), READERS_PER_PEER),
+            (codec.places.all.clone(), READERS),
         ] {
             let mut clone = codec.clone();
             let held: Vec<_> = (0..limit)
@@ -415,7 +276,12 @@ mod tests {
     #[tokio::test]
     async fn silent_streams_of_one_peer_do_not_stop_the_parts_of_another() {
         use libp2p::{futures::StreamExt, swarm::SwarmEvent};
-        let mut receiver = swarm(behaviour());
+        let mut places = None;
+        let mut receiver = swarm(PerPeer::new(READERS, READERS_PER_PEER, |shared| {
+            places = Some(shared.all.clone());
+            build(shared)
+        }));
+        let places = places.unwrap();
         receiver
             .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
             .unwrap();
@@ -446,7 +312,6 @@ mod tests {
                 }
             }
         });
-        let places = receiver.behaviour().all.clone();
         // Wait until the silent streams hold everything they can get.
         let held = async {
             while places.available_permits() > READERS - READERS_PER_PEER {
@@ -526,7 +391,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(codec.all.available_permits(), READERS);
+        assert_eq!(codec.places.all.available_permits(), READERS);
     }
 
     #[tokio::test]

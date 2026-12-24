@@ -95,8 +95,11 @@ the persistent profiles with a new identity during upgrades.
 the same host would conflict. Expose TCP/4001 only as required by
 the chosen hosting/firewall policy. The service is headless and has no bridge.
 
-Global concurrent limits are 128 reservations / 16 circuits; per-peer limits
-are 2 / 4. Each circuit has 512 KiB and 1-hour caps. libp2p also applies its
+Global concurrent limits are 512 reservations / 256 circuits; per-peer limits
+are 2 / 4, and one source address may open 32 circuits at once. A node takes 64
+incoming connections from one address (one IPv6 /64), 16 from one peer and 1024
+in total; behind the HTTPS ingress the per-address limit is the one of nginx.
+Idle connections of a public server are closed after 10 minutes. Each circuit has 512 KiB and 1-hour caps. libp2p also applies its
 per-peer/IP request rate limiters. These are not an aggregate hourly bandwidth
 guarantee against distributed identities; monitor actual host traffic and apply
 an operator-approved provider/network budget. The relay is intentionally public,

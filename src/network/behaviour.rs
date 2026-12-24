@@ -1,13 +1,11 @@
 use libp2p::{
-    dcutr, gossipsub, identify, kad, mdns,
+    dcutr, identify, kad, mdns,
     multiaddr::Protocol,
     ping, relay, request_response,
     swarm::{behaviour::toggle::Toggle, NetworkBehaviour},
     Multiaddr, PeerId, StreamProtocol,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -150,11 +148,11 @@ pub struct OneTimePrekey {
 /// Combined network behaviour for the P2P node
 #[derive(NetworkBehaviour)]
 pub struct Behaviour {
+    /// First: a connection above the limits is refused before any other work.
+    pub limits: super::limits::ConnectionLimits,
+
     /// Kademlia DHT for peer discovery and content routing
     pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
-
-    /// Gossipsub for pubsub messaging
-    pub gossipsub: gossipsub::Behaviour,
 
     /// mDNS for local network discovery. `Toggle<>` so it can be
     /// disabled via `--no-mdns` (handy when testing two instances on
@@ -178,7 +176,7 @@ pub struct Behaviour {
 
     pub group_recovery: request_response::Behaviour<super::group_recovery::RecoveryCodec>,
     pub session_repair: request_response::Behaviour<super::session_repair::RepairCodec>,
-    pub mailbox: request_response::Behaviour<super::mailbox_codec::MailboxCodec>,
+    pub(crate) mailbox: super::mailbox_codec::MailboxBehaviour,
     /// Voice parts. Advertising it is the proof that this client accepts voice.
     /// Off only in tests, see `Config::voice_lab_disabled`.
     pub voice: Toggle<super::voice::VoiceBehaviour>,
@@ -193,7 +191,7 @@ pub struct Behaviour {
     /// Circuit-relay v2 server. Toggled on per `--relay-server`. NAT'd
     /// nodes leave it off (they couldn't actually serve traffic);
     /// public-IP nodes turn it on so they can act as relays for others.
-    pub relay_server: Toggle<relay::Behaviour>,
+    pub relay_server: Toggle<super::limits::RelayServer>,
 
     /// Direct Connection Upgrade through Relay — hole-punching on top
     /// of an existing relay connection. After the initial circuit
@@ -213,22 +211,6 @@ pub struct Behaviour {
     pub metadata: Toggle<request_response::cbor::Behaviour<(), ()>>,
 }
 
-/// The offline RPC, for a node and for the connection of an alias.
-pub(crate) fn mailbox_behaviour(
-) -> request_response::Behaviour<super::mailbox_codec::MailboxCodec> {
-    request_response::Behaviour::with_codec(
-        super::mailbox_codec::MailboxCodec::default(),
-        [(
-            StreamProtocol::new("/ME55/mailbox/1.0.0"),
-            request_response::ProtocolSupport::Full,
-        )],
-        // A 120 KiB voice record needs more than 15 s on a slow uplink.
-        request_response::Config::default()
-            .with_request_timeout(Duration::from_secs(60))
-            .with_max_concurrent_streams(16),
-    )
-}
-
 impl Behaviour {
     /// Create a new network behaviour.
     ///
@@ -246,7 +228,6 @@ impl Behaviour {
         relay_only: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let peer_id = identity.peer_id();
-        let keypair = identity.keypair().clone();
 
         // Kademlia configuration
         let mut kademlia_config = kad::Config::default();
@@ -257,29 +238,6 @@ impl Behaviour {
             kad::store::MemoryStore::new(peer_id),
             kademlia_config,
         );
-
-        // Gossipsub configuration
-        let gossipsub_config = gossipsub::ConfigBuilder::default()
-            .heartbeat_interval(Duration::from_secs(10))
-            .validation_mode(gossipsub::ValidationMode::Strict)
-            .message_id_fn(|msg| {
-                // Custom message ID based on content
-                let mut hasher = DefaultHasher::new();
-                msg.data.hash(&mut hasher);
-                gossipsub::MessageId::from(hasher.finish().to_string())
-            })
-            .build()
-            .expect("Valid Gossipsub config");
-
-        let mut gossipsub = gossipsub::Behaviour::new(
-            gossipsub::MessageAuthenticity::Signed(keypair),
-            gossipsub_config,
-        )
-        .expect("Valid Gossipsub parameters");
-
-        // Subscribe to global topic
-        let global_topic = gossipsub::IdentTopic::new("/ME55/global");
-        gossipsub.subscribe(&global_topic)?;
 
         // mDNS configuration — wrapped in Toggle so callers can flip
         // it off via `--no-mdns`. When disabled, the node skips
@@ -337,7 +295,7 @@ impl Behaviour {
                 .with_max_concurrent_streams(16),
         );
 
-        let mailbox = mailbox_behaviour();
+        let mailbox = super::mailbox_codec::behaviour();
 
         // Separate request-response instance for the prekey-fetch protocol.
         let prekey = request_response::cbor::Behaviour::new(
@@ -351,13 +309,13 @@ impl Behaviour {
         // Relay server is a per-node opt-in. The Toggle wrapper lets us
         // keep the same Behaviour struct shape for both relay-server and
         // pure-client deployments.
-        let relay_server: Toggle<relay::Behaviour> = if enable_relay_server {
+        let relay_server: Toggle<super::limits::RelayServer> = if enable_relay_server {
             // F30 (WP-N): a public relay is INHERENTLY open — there is no
             // per-peer ACL that doesn't break the legitimate M3 path (see
             // WP-N-SPEC §1 reframe). So bound amplification/abuse instead:
             // Explicit byte/duration caps and per-peer/global quotas.
             let relay_config = relay_server_config(None);
-            Some(relay::Behaviour::new(peer_id, relay_config)).into()
+            Some(super::limits::RelayServer::new(peer_id, relay_config, None)).into()
         } else {
             None.into()
         };
@@ -372,8 +330,8 @@ impl Behaviour {
         let ping = Some(ping::Behaviour::new(ping::Config::new())).into();
 
         Ok(Self {
+            limits: super::limits::ConnectionLimits::new(enable_relay_server, None),
             kademlia,
-            gossipsub,
             mdns,
             identify_behaviour,
             request_response,
@@ -426,24 +384,26 @@ impl Behaviour {
             )
             .into());
         }
-        self.relay_server = Some(relay::Behaviour::new(
+        self.relay_server = Some(super::limits::RelayServer::new(
             local_peer_id,
             relay_server_config(Some(&exemption)),
+            Some(exemption.clone()),
         ))
         .into();
+        self.limits = super::limits::ConnectionLimits::new(true, Some(exemption));
         self.identify_behaviour.hide_listen_addresses();
         Ok(self)
     }
 }
 
 #[derive(Clone)]
-struct LoopbackIngress {
+pub(super) struct LoopbackIngress {
     ip: IpAddr,
     path: String,
 }
 
 impl LoopbackIngress {
-    fn parse(addr: &Multiaddr) -> std::io::Result<Self> {
+    pub(super) fn parse(addr: &Multiaddr) -> std::io::Result<Self> {
         let parts: Vec<_> = addr.iter().collect();
         let ip = match parts.first() {
             Some(Protocol::Ip4(ip)) => IpAddr::V4(*ip),
@@ -470,7 +430,7 @@ impl LoopbackIngress {
         )
     }
 
-    fn matches(&self, addr: &Multiaddr) -> bool {
+    pub(super) fn matches(&self, addr: &Multiaddr) -> bool {
         let parts: Vec<_> = addr.iter().collect();
         // libp2p-websocket appends the local listener's WS path to the remote
         // socket address. This distinguishes proxy ingress from raw loopback.
@@ -499,6 +459,9 @@ fn exempt_proxy_ip(
     })
 }
 
+/// Slow hybrid/prekey round trips retain the existing one-hour circuit.
+pub(super) const MAX_CIRCUIT_DURATION: Duration = Duration::from_secs(3600);
+
 fn relay_server_config(ingress: Option<&LoopbackIngress>) -> relay::Config {
     // Keep the locked upstream token buckets exactly: peer burst 30/refill 120s,
     // IP burst 60/refill 60s. Build IP buckets separately so only they are wrapped;
@@ -514,14 +477,14 @@ fn relay_server_config(ingress: Option<&LoopbackIngress>) -> relay::Config {
     .circuit_src_per_ip(per_ip, Duration::from_secs(60));
     let mut config = relay::Config {
         max_circuit_bytes: 512 * 1024,
-        // Slow hybrid/prekey round trips retain the existing one-hour circuit.
-        max_circuit_duration: Duration::from_secs(3600),
+        max_circuit_duration: MAX_CIRCUIT_DURATION,
         // Locked 0.17.2 checks existing_count > limit before insertion:
         // configured 1 permits two reservations; the third is denied.
         max_reservations_per_peer: 1,
         max_circuits_per_peer: 4,
-        max_reservations: 128,
-        max_circuits: 16,
+        // More than one address can take: see `limits` for the share of each.
+        max_reservations: 512,
+        max_circuits: 256,
         reservation_rate_limiters: Vec::new(),
         circuit_src_rate_limiters: Vec::new(),
         ..relay::Config::default()
@@ -623,8 +586,8 @@ mod ingress_quota_tests {
         }
         let a = relay_server_config(None);
         let b = relay_server_config(Some(&ingress));
-        assert_eq!((b.max_reservations, b.max_reservations_per_peer), (128, 1));
-        assert_eq!((b.max_circuits, b.max_circuits_per_peer), (16, 4));
+        assert_eq!((b.max_reservations, b.max_reservations_per_peer), (512, 1));
+        assert_eq!((b.max_circuits, b.max_circuits_per_peer), (256, 4));
         assert_eq!(b.max_circuit_bytes, 512 * 1024);
         assert_eq!(b.max_circuit_duration, Duration::from_secs(3600));
         assert_eq!(a.reservation_duration, b.reservation_duration);

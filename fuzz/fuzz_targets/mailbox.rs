@@ -27,7 +27,12 @@ fn frame(data: &[u8]) -> Cursor<Vec<u8>> {
     Cursor::new(out)
 }
 fn request(io: &mut Cursor<Vec<u8>>) -> Option<MailboxRequest> {
-    futures::executor::block_on(MailboxCodec::default().read_request(&PROTOCOL, io)).ok()
+    // Reading a request has time limits, so it needs a runtime.
+    thread_local!(static RUNTIME: tokio::runtime::Runtime =
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap());
+    RUNTIME.with(|runtime| {
+        runtime.block_on(MailboxCodec::default().read_request(&PROTOCOL, io)).ok()
+    })
 }
 fn response(io: &mut Cursor<Vec<u8>>) -> Option<MailboxResponse> {
     futures::executor::block_on(MailboxCodec::default().read_response(&PROTOCOL, io)).ok()

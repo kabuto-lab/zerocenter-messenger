@@ -526,9 +526,13 @@ pub fn seed_address(value: &str) -> Result<Multiaddr> {
 /// dropped instead of invalidating the owner's whole signed list.
 fn parse_seed_address(value: &str) -> Result<Multiaddr> {
     use libp2p::multiaddr::Protocol;
-    anyhow::ensure!(value.len() <= 1024, "seed address too long");
+    // One address has several texts: a space typed in a WS path is `%20` in the
+    // canonical text that caches keep. The limits count the binary form, which
+    // is the same for all of them, or a saved seed could be refused later.
+    anyhow::ensure!(value.len() <= 3 * 1024, "seed address too long");
     let address: Multiaddr = value.parse()?;
-    if value.len() > 512 {
+    anyhow::ensure!(address.len() <= 1024, "seed address too long");
+    if address.len() > 512 {
         // The extra budget is only for a typed canonical WSS endpoint, not a
         // blanket expansion of untrusted Legacy/DNSADDR/PEX seed grammar.
         anyhow::ensure!(matches!(crate::network::admission::classify(&address),
