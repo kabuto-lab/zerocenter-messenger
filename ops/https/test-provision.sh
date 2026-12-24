@@ -71,7 +71,8 @@ pass 'a broken nginx file is rolled back, the site stays up'
 
 # What a scanner sees.
 get() { : >./head; : >./body; curl -sk --max-time 10 --resolve "$host:443:127.0.0.1" -o body -D ./head "$@" || true
-    tr -d '\r' <./head | grep -vi '^date:' || echo 'no answer'; cat body; }
+    tr -d '\r' <./head | grep -vi '^date:' || echo 'no answer'
+    sed '/^[Dd]ate: /d' body; } # curl -I writes the head, clock included, to the body file too
 # Protocol and code only. Not a pipe: pipefail would count a closed pipe as a failure.
 status() { get "$@" >answer; cut -d' ' -f1,2 answer | sed -n 1p; }
 ws=(-H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
@@ -179,4 +180,3 @@ bash "$https/provision-ingress.sh" "${primary[@]}" --apply >primary2.log 2>&1 ||
 [[ $(tree) == "$before" && $(</etc/me55-edge/peer-id) == "$peer" ]] || fail 'second run of the primary changed something'
 pass 'primary from a saved profile: same identity, port 4001, old and neutral addresses, repeatable'
 echo 'ALL PASS'
-
