@@ -242,6 +242,19 @@ impl TransportControl {
         self.inner.coordinator.restart()?;
         Ok(self.view(settings))
     }
+    pub fn directory(&self) -> Result<PathBuf> {
+        (self.inner.directory)()
+    }
+    /// The profile is free afterwards, for the next process.
+    pub async fn stop_node(&self, owner: u64) -> Result<()> {
+        let coordinator = &self.inner.coordinator;
+        coordinator.release(owner);
+        let limit = std::time::Duration::from_secs(10);
+        coordinator
+            .wait_phase(super::RuntimePhase::Stopped, limit)
+            .await
+            .map(drop)
+    }
     pub fn retry(&self) -> Result<()> {
         let _lock = self
             .inner

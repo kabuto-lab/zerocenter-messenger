@@ -143,6 +143,10 @@ const VOICE: u8 = 32;
 const VOICE_PART: u8 = 33;
 /// file id, peer, acknowledged, mask of parts the peer already has
 const VOICE_TARGET: u8 = 34;
+/// name of the owner on this device
+const OWN_NAME: u8 = 35;
+/// peer, safety number that was compared
+const VERIFIED: u8 = 36;
 
 const LIVE: &str = "timestamp + ttl > ?1";
 /// Known to the UI ("Нужна новая отправка") and never retried on its own.
@@ -201,6 +205,11 @@ impl MessageStore {
             }
         }
         self.backup_export_deliveries(now, emit)?;
+        match self.display_name() {
+            Ok(Some(name)) => emit(OWN_NAME, &[Value::Text(name)])?,
+            Ok(None) => {}
+            Err(_) => skipped += 1,
+        }
         skipped += self.backup_export_peers(emit)?;
         if voice {
             skipped += self.backup_export_voice(now, emit)?;
@@ -257,6 +266,11 @@ impl MessageStore {
             };
             let anchor = readable(self.session_anchor(&peer).and_then(|a| json(a.as_ref())));
             let receipt = readable(self.repair_receipt(&peer).and_then(|r| json(r.as_ref())));
+            if let Some(number) =
+                readable(self.verified_number(&peer).map(|n| n.map(Value::Text)))
+            {
+                emit(VERIFIED, &[Value::Blob(peer.clone()), number])?;
+            }
             // An unreadable anchor counts as "yes": the pin must not get lost.
             let pq = self.peer_requires_pq(&peer).unwrap_or(true);
             if pq || anchor.is_some() || receipt.is_some() {
@@ -474,7 +488,16 @@ impl MessageStore {
                 )
                 .map_err(rejected)?;
             }
-            (DELIVERY | PEER | VOICE | VOICE_PART | VOICE_TARGET, _) => return Err(wrong()),
+            (OWN_NAME, [Value::Text(name)]) => {
+                self.set_display_name(name).map_err(damaged)?;
+            }
+            (VERIFIED, [Value::Blob(peer), Value::Text(number)]) => {
+                self.set_verified_number(peer, Some(number.as_str()))?;
+            }
+            (
+                DELIVERY | PEER | VOICE | VOICE_PART | VOICE_TARGET | OWN_NAME | VERIFIED,
+                _,
+            ) => return Err(wrong()),
             // Left out silently it would be lost silently.
             _ => {
                 return Err(fail(

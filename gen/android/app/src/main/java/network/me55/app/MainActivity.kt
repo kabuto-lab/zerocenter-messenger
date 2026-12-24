@@ -22,9 +22,10 @@ class MainActivity : TauriActivity() {
   }
 
   private val main = Handler(Looper.getMainLooper())
-  // Fields, not created later: both register permission launchers.
+  // Fields, not created later: they register launchers.
   private val voice = VoiceController(this)
   private val notifications = NotificationAccess(this)
+  private val backups = BackupSaver(this)
   private lateinit var wryChromeClient: RustWebChromeClient
   private var webView: WebView? = null
   private var pendingChat: String? = null
@@ -33,6 +34,9 @@ class MainActivity : TauriActivity() {
     this.webView = webView
     webView.addJavascriptInterface(ThemeShareBridge(this), "ME55Theme")
     webView.addJavascriptInterface(NotificationBridge(this), "ME55Notifications")
+    webView.addJavascriptInterface(BackgroundBridge(this), "ME55Background")
+    webView.addJavascriptInterface(BackupBridge(this, backups), "ME55Backup")
+    webView.addJavascriptInterface(TextShareBridge(this), "ME55Share")
     voice.attach(webView)
     // wry installs its own client right after this callback, within the same
     // main-loop message, and starts loading the page in later ones.
@@ -138,6 +142,15 @@ class MainActivity : TauriActivity() {
     } else if (SystemClock.uptimeMillis() < deadline) {
       main.postDelayed({ openPendingChat(deadline) }, 200)
     }
+  }
+
+  /** The Service starts again in its other mode. */
+  internal fun serviceModeChanged() {
+    if (UiPresence.shared.visible) startME55Service(ME55Service.ACTION_UI_VISIBLE)
+  }
+
+  internal fun backupSaved(saved: Boolean) {
+    webView?.evaluateJavascript("window.ME55BackupSaved&&window.ME55BackupSaved($saved)", null)
   }
 
   private fun startME55Service(action: String) {

@@ -4,7 +4,7 @@
 const settingsPanes={
   profile:{icon:'profile',title:'Профиль и контактный код',note:()=>'Имя, QR, ID',fixed:profileFixed,live:profileLive},
   connection:{icon:'signal',title:'Подключение',note:connectionSummary,dot:()=>connectionReady()?'':'warn',live:connectionLive},
-  backup:{icon:'copy',title:'Резервная копия',note:()=>'Пока недоступна',dot:()=>'warn',live:backupLive},
+  backup:{icon:'copy',title:'Резервная копия',note:backupSummary,dot:()=>backupTone(),live:backupLive},
   privacy:{icon:'lock',title:'Приватность и безопасность',note:verificationSummary,dot:()=>state.contacts.some(c=>c.verification==='changed')?'error':null,live:privacyLive},
   notifications:{icon:'unread',title:'Уведомления',note:notificationSummary,live:notificationsLive},
   appearance:{icon:'moon',title:'Оформление',note:themeSummary,fixed:appearanceFixed},
@@ -26,7 +26,9 @@ function verificationSummary(){
   return state.contacts.length?`Проверено ключей: ${count('verified')} из ${state.contacts.length}`:'Ключи собеседников, статусы';
 }
 const notifyOn=()=>preferences.get('notify','on')==='on',notifyNames=()=>preferences.get('notifyName','off')==='on';
-function notificationSummary(){return state.appInfo?.notifications?notifyOn()?notifyNames()?'Включены, с именем':'Включены, без имени':'Выключены':platformName()==='Android'?'Настройки Android':'Недоступны здесь';}
+// Android bridges answer with a small JSON; null when there is none.
+function android(name){try{const status=JSON.parse(window[name]?.status?.()||'null');return status?.v===1?status:null;}catch{return null;}}
+function notificationSummary(){const phone=android('ME55Notifications');if(phone)return`${phone.allowed?'Включены':'Выключены в Android'}${android('ME55Background')?.alwaysOn?' · всегда на связи':''}`;return state.appInfo?.notifications?notifyOn()?notifyNames()?'Включены, с именем':'Включены, без имени':'Выключены':platformName()==='Android'?'Настройки Android':'Недоступны здесь';}
 function themeSummary(){return state.themeMode==='custom'?`Своя тема: ${state.customPack?.name||'без имени'}`:state.world==='lumen'?'Lumen · светлая':'Orbit · тёмная';}
 
 function settingsListHtml(){
@@ -69,7 +71,7 @@ function openSettings(id){
   renderProfile();settingsOpened();
   if(small||fromPane)$('#settings-title')?.focus();
 }
-function settingsOpened(){if(state.settingsPane==='connection')void loadTransport();}
+function settingsOpened(){if(state.settingsPane==='connection')void loadTransport();else void loadBackup();}
 
 /* Профиль и контактный код */
 function profileFixed(){
@@ -82,7 +84,7 @@ function profileFixed(){
 function profileLive(){
   const ready=connectionReady(),problem=state.error?shortError(state.error):state.status?.transport_degraded?transportProblem(state.status.transport_error):'';
   const server=serverName();
-  return`<div class="card-grid"><section class="card ${ready?'':'warn'}"><span class="pill">${dot(ready?'':'warn')}${ready?'Подключено':'Нет связи'}</span><h3>${esc(state.status?policyName(state.status.transport_policy):'Подключение')}</h3><p>${esc(problem||(ready?server?`Сервер: ${server}`:'Узел на связи с сетью.':connectionText()))}</p><button type="button" class="secondary" data-pane="connection">Подробнее</button></section><section class="card warn"><span class="pill">${dot('warn')}Важно</span><h3>Нет резервной копии</h3><p>Потеряете устройство, потеряете контакты и переписку. Делать копии ME55 пока не умеет.</p><button type="button" class="secondary" data-pane="backup">Подробнее</button></section></div>`;
+  return`<div class="card-grid"><section class="card ${ready?'':'warn'}"><span class="pill">${dot(ready?'':'warn')}${ready?'Подключено':'Нет связи'}</span><h3>${esc(state.status?policyName(state.status.transport_policy):'Подключение')}</h3><p>${esc(problem||(ready?server?`Сервер: ${server}`:'Узел на связи с сетью.':connectionText()))}</p><button type="button" class="secondary" data-pane="connection">Подробнее</button></section>${backupCard()}</div>`;
 }
 let nameWork=Promise.resolve();
 function saveDisplayName(value){
@@ -150,7 +152,7 @@ function connectionLive(){
   const option=(policy,title,text,off='')=>`<button type="button" class="choice" data-policy="${policy}" aria-pressed="${chosen===policy}" ${locked||off?'disabled':''}><span class="choice-title"><strong>${title}</strong><i class="choice-check" aria-hidden="true">${chosen===policy?icon('check'):''}</i></span><small>${off||text}</small></button>`;
   const why=state.transportError||(damaged?humanError(view.load_error)+' Выберите способ заново, это заменит повреждённый файл.':view&&!view.can_change?view.locked_reason||'Способ соединения задан при запуске приложения.':'');
   const status=state.status,pending=status?.pending_outgoing;
-  return`<section class="card"><h3>Способ соединения</h3><div class="choice-grid" role="group" aria-label="Способ соединения">${option('https_only','Через веб','Идёт как обращение к обычному сайту: HTTPS, порт 443. Труднее заблокировать, сообщения всегда проходят через сервер ME55.',view&&!view.https_supported?'В этой сборке недоступно.':'')}${option('legacy','Прямое','Напрямую с собеседником, когда получается. Бывает быстрее, но такое соединение легче распознать и заблокировать.')}</div>${why?`<p class="hint" role="status">${esc(why)}</p>`:''}<p class="hint">Содержание сообщений шифруется одинаково в обоих случаях.</p></section><section class="card"><h3>Сейчас</h3>${row('Состояние',connectionReady()?'Подключено':connectionText())}${row('Сервер',serverName()||(connectionReady()?'Без сервера':'Нет связи'))}${row('Узел на устройстве',runtimeText())}${row('Ждут отправки или подтверждения',pending??'Нет данных')}<div aria-live="polite">${transportNotice()}</div><p class="hint">Связь с сетью не значит, что собеседник сейчас на месте или уже получил сообщение.${status?.platform==='android'?' Android может останавливать ME55 в фоне. Откройте приложение, чтобы проверить новые сообщения.':''}</p><div class="button-row"><button type="button" class="secondary" data-action="retry-transport" ${transportLocked()?'disabled':''}>${icon('retry')}Переподключить</button><button type="button" class="secondary" data-action="transport-settings">Адреса серверов</button></div></section>`;
+  return`<section class="card"><h3>Способ соединения</h3><div class="choice-grid" role="group" aria-label="Способ соединения">${option('https_only','Через веб','Идёт как обращение к обычному сайту: HTTPS, порт 443. Труднее заблокировать, сообщения всегда проходят через сервер ME55.',view&&!view.https_supported?'В этой сборке недоступно.':'')}${option('legacy','Прямое','Напрямую с собеседником, когда получается. Бывает быстрее, но такое соединение легче распознать и заблокировать.')}</div>${why?`<p class="hint" role="status">${esc(why)}</p>`:''}<p class="hint">Содержание сообщений шифруется одинаково в обоих случаях.</p></section><section class="card"><h3>Сейчас</h3>${row('Состояние',connectionReady()?'Подключено':connectionText())}${row('Сервер',serverName()||(connectionReady()?'Без сервера':'Нет связи'))}${row('Узел на устройстве',runtimeText())}${row('Ждут отправки или подтверждения',pending??'Нет данных')}<div aria-live="polite">${transportNotice()}</div><p class="hint">Связь с сетью не значит, что собеседник сейчас на месте или уже получил сообщение.${status?.platform==='android'?' Android может останавливать ME55 в фоне. Как получать сообщения при закрытом приложении, выберите в разделе Уведомления.':''}</p><div class="button-row"><button type="button" class="secondary" data-action="retry-transport" ${transportLocked()?'disabled':''}>${icon('retry')}Переподключить</button><button type="button" class="secondary" data-action="transport-settings">Адреса серверов</button></div></section>`;
 }
 async function choosePolicy(policy){
   const view=state.transport;
@@ -161,16 +163,125 @@ async function choosePolicy(policy){
   await applyTransport({...view.settings,policy});
 }
 
-/* Резервная копия: the action itself comes with the backup work, not here. */
+/* Резервная копия */
+const dateTime=seconds=>new Date(seconds*1000).toLocaleString('ru-RU',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'});
+const backupStale=()=>state.backup.last_backup_at*1000<Date.now()-30*24*3600*1000;
+// Android asks where to put the file; until then the copy is not kept anywhere.
+const backupUnsaved=()=>preferences.get('backupUnsaved','')==='on';
+function backupTone(){return state.backup?.enabled&&state.backup.last_backup_at&&!state.backup.restore_pending&&!backupUnsaved()&&!backupStale()?'':'warn';}
+function backupSummary(){
+  const backup=state.backup;
+  if(!backup)return'Проверяем';
+  if(!backup.enabled)return'Недоступна в этой сборке';
+  if(backup.restore_pending)return'Нужен перезапуск ME55';
+  return backupUnsaved()?'Файл не сохранён':backup.last_backup_at?dateTime(backup.last_backup_at):'Ещё не сделана';
+}
+async function loadBackup(){
+  try{state.backup=await invoke('backup_status');}catch{/* Keep what is known: the pane says that it is checking. */}
+  refreshSettings();
+}
+function backupCard(){
+  const good=backupTone()==='',last=state.backup?.last_backup_at;
+  const text=!state.backup?'Проверяем, есть ли копия.':!state.backup.enabled?'В этой сборке ME55 резервной копии нет. Потеряете устройство, потеряете контакты и переписку.':good?'Если устройство сломается, профиль можно вернуть из файла по вашему паролю.':last?'Всё, что появилось после последней копии, в неё не вошло. Сделайте новую.':'Потеряете устройство, потеряете контакты и переписку.';
+  return`<section class="card ${good?'':'warn'}"><span class="pill">${dot(good?'':'warn')}${good?'Копия есть':'Важно'}</span><h3>${last&&!backupUnsaved()?`Копия: ${esc(dateTime(last))}`:'Нет резервной копии'}</h3><p>${text}</p><button type="button" class="secondary" data-pane="backup">${good||!state.backup?.enabled?'Подробнее':'Сделать копию'}</button></section>`;
+}
 function backupLive(){
-  return`<section class="card warn"><span class="pill">${dot('warn')}Скоро</span><h3>Резервной копии пока нет</h3><p>Эта версия ME55 ещё не умеет сохранять и восстанавливать профиль. Мы готовим копию под паролем, который знаете только вы.</p></section><section class="card"><h3>Что делать сейчас</h3><ul><li>Не удаляйте приложение и папку его данных: вместе с ними пропадут контакты и переписка.</li><li>Запишите контактные ID важных людей отдельно, чтобы найти их снова.</li><li>На новом устройстве у вас будет новый контактный код. Предупредите об этом собеседников.</li></ul></section>`;
+  const backup=state.backup;
+  if(!backup)return'<section class="card"><p role="status">Проверяем…</p></section>';
+  if(!backup.enabled)return`<section class="card warn"><h3>В этой сборке копии нет</h3><p>Сохранить и восстановить профиль можно в ME55 для Windows, macOS, Linux и Android.</p><ul><li>Не удаляйте приложение и папку его данных: вместе с ними пропадут контакты и переписка.</li><li>Запишите контактные ID важных людей отдельно, чтобы найти их снова.</li></ul></section>`;
+  if(backup.restore_pending)return`<section class="card warn"><span class="pill">${dot('warn')}Остался один шаг</span><h3>Перезапустите ME55</h3><p>Копия проверена и готова. Профиль из неё появится после перезапуска.</p><div class="button-row"><button type="button" class="primary" data-action="restart-app">Перезапустить</button></div></section>`;
+  const last=backup.last_backup_at,restored=backup.last_restore;
+  const result=!restored?'':restored.error_code?`<section class="card warn"><h3>Восстановление ${esc(dateTime(restored.at))} не выполнено</h3><p>${esc(humanError(restored.error_code))} Профиль остался таким, каким был.</p></section>`:`<section class="card"><h3>Профиль восстановлен</h3><p>${esc(dateTime(restored.at))}. С собеседниками ME55 договорится о новых ключах сам, это может занять немного времени. Сообщения, которые вы не успели отправить на старом устройстве, помечены в чатах: их нужно отправить заново.</p>${restored.previous_files?`<p class="hint">Прежние файлы профиля не удалены, они лежат в его папке: ${esc(restored.previous_files)}.</p>`:''}</section>`;
+  const unsaved=last&&backupUnsaved();
+  return`${result}<section class="card ${backupTone()}"><span class="pill">${dot(backupTone())}${unsaved?'Не сохранена':last?backupStale()?'Старая':'Есть':'Нет'}</span><h3>${unsaved?'Файл копии не сохранён':last?`Последняя копия: ${esc(dateTime(last))}`:'Копии ещё нет'}</h3><p>В файл попадут ваш контактный код, имя, контакты, группы, переписка и, если захотите, голосовые. Он зашифрован паролем, который знаете только вы.</p><div class="button-row"><button type="button" class="primary" data-action="create-backup">Сделать копию</button></div><p class="hint">Храните файл не только на этом устройстве. Новые сообщения в старую копию сами не попадут.</p></section><section class="card"><h3>Восстановить из копии</h3><p>Нужны файл копии и пароль от неё. Восстановить можно в новый профиль, где ещё нет переписки: ME55 не затирает её молча.</p><div class="button-row"><button type="button" class="secondary" data-action="restore-backup">Выбрать файл</button></div></section>`;
+}
+function createBackupSheet(){
+  showSheet('Новая копия',`<form id="backup-create-form"><label class="field">Пароль, не меньше 10 символов<input type="password" name="password" autocomplete="new-password" required autofocus></label><label class="field">Пароль ещё раз<input type="password" name="repeat" autocomplete="new-password" required></label><label class="check"><input type="checkbox" name="voice" checked> Включить голосовые сообщения</label><p class="notice">Забудете пароль, и копию не откроет никто. Восстановить его нельзя, ME55 его не хранит.</p><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Сделать копию</button></form>`);
+}
+async function createBackup(form){
+  const password=$('[name=password]',form).value,error=$('.form-error',form),submit=$('[type=submit]',form);
+  if(form.dataset.pending)return;
+  if([...password].length<10){error.textContent=humanError('backup_password_too_short');return;}
+  if(password!==$('[name=repeat]',form).value){error.textContent='Пароли не совпали. Введите их ещё раз.';return;}
+  form.dataset.pending='true';submit.disabled=true;submit.textContent='Делаем копию…';error.textContent='';
+  try{
+    const made=await invoke('backup_create',{password,includeVoice:$('[name=voice]',form).checked});
+    preferences.set('backupUnsaved',made.folder?'':'on');
+    const {counts}=made,skipped=counts.skipped?`<p class="form-error">Не прочитано записей: ${counts.skipped}. Они были повреждены ещё до копии и в неё не вошли.</p>`:'';
+    showSheet('Копия готова',`${row('Контакты',counts.contacts)}${row('Сообщения',counts.messages+counts.group_messages)}${row('Группы',counts.groups)}${row('Голосовые',made.includes_voice?counts.voice_messages:'Не включены')}${skipped}${made.folder?`<p>Файл <strong>${esc(made.file_name)}</strong> лежит в папке ${esc(made.folder)}. Перенесите его на другой диск или в облако: без пароля он бесполезен.</p><button type="button" class="primary wide" data-action="reveal-backup">Показать в папке</button>`:`<p>Осталось выбрать, куда её сохранить. Лучше не только на этот телефон.</p><button type="button" class="primary wide" data-action="save-backup" data-file="${esc(made.file_name)}">Сохранить файл</button>`}`);
+    await loadBackup();
+  }catch(problem){
+    if(error.isConnected)error.textContent=humanError(problem);else toast(humanError(problem));
+  }finally{delete form.dataset.pending;submit.disabled=false;submit.textContent='Сделать копию';}
+}
+// Android calls this when its own window for saving a file has closed.
+window.ME55BackupSaved=saved=>{
+  if(saved){preferences.set('backupUnsaved','');if($('#sheet').open&&$('#sheet-title')?.textContent==='Копия готова')closeSheet();}
+  toast(saved?'Копия сохранена':'Файл не сохранён. Попробуйте ещё раз.');refreshSettings();
+};
+
+const restoreTitle='Восстановление из копии';
+function restoreSheet(){
+  showSheet(restoreTitle,`<form id="backup-restore-form"><label class="field">Файл копии<input type="file" name="file" required></label><label class="field">Пароль от копии<input type="password" name="password" autocomplete="off" required></label><p class="hint" role="status" id="restore-progress"></p><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Проверить копию</button></form>`);
+}
+const BACKUP_PART=768*1024;
+async function uploadBackup(file,progress){
+  for(let offset=0;offset<file.size||offset===0;offset+=BACKUP_PART){
+    const bytes=new Uint8Array(await file.slice(offset,offset+BACKUP_PART).arrayBuffer());
+    let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+    await invoke('backup_choose',{offset,part:btoa(binary)});
+    progress(Math.min(100,Math.round(100*(offset+bytes.length)/Math.max(1,file.size))));
+  }
+}
+async function checkBackup(form){
+  const file=$('[name=file]',form).files?.[0],password=$('[name=password]',form).value,error=$('.form-error',form),submit=$('[type=submit]',form);
+  if(form.dataset.pending)return;
+  if(!file){error.textContent='Выберите файл копии.';return;}
+  form.dataset.pending='true';submit.disabled=true;error.textContent='';
+  const progress=text=>{if(!form.isConnected)throw new Error('cancelled');$('#restore-progress').textContent=text;};
+  try{
+    await uploadBackup(file,percent=>progress(`Читаем файл: ${percent}%`));
+    progress('Проверяем пароль и файл…');
+    const info=await invoke('backup_inspect',{password});
+    if(!form.isConnected||!$('#sheet').open)throw new Error('cancelled');
+    state.restore={password};
+    const {counts}=info;
+    showSheet(restoreTitle,`${row('Копия сделана',dateTime(info.created_at))}${row('Контактный код',`${info.peer_id.slice(0,12)}…${info.peer_id.slice(-6)}`)}${row('Контакты',counts.contacts)}${row('Сообщения',counts.messages+counts.group_messages)}${row('Группы',counts.groups)}${row('Голосовые',info.includes_voice?counts.voice_messages:'Не включены')}<p><strong>Старое устройство выключено?</strong> Один контактный код не может работать на двух устройствах сразу: сообщения начнут теряться.</p><label class="check"><input type="checkbox" id="restore-consent"> На старом устройстве ME55 больше не работает</label><p class="form-error" id="restore-error" role="alert"></p><button type="button" class="primary wide" id="restore-go" data-action="restore-go" disabled>Восстановить</button>`);
+  }catch(problem){
+    void invoke('backup_forget').catch(()=>{});
+    if(form.isConnected){error.textContent=humanError(problem);$('#restore-progress').textContent='';}
+  }finally{delete form.dataset.pending;submit.disabled=false;}
+}
+async function restoreBackup(setAsideUnreadable=false){
+  const chosen=state.restore,go=$('#restore-go');
+  if(!chosen||chosen.busy||!setAsideUnreadable&&!$('#restore-consent')?.checked)return;
+  chosen.busy=true;if(go){go.disabled=true;go.textContent='Восстанавливаем…';}
+  try{
+    await invoke('backup_restore',{password:chosen.password,setAsideUnreadable});
+    state.restore=null;
+    showSheet(restoreTitle,'<p>Копия проверена. Профиль из неё появится после перезапуска ME55.</p><button type="button" class="primary wide" data-action="restart-app">Перезапустить</button>');
+    await loadBackup();
+  }catch(problem){
+    chosen.busy=false;
+    if(!$('#sheet').open){state.restore=null;toast(humanError(problem));return;}
+    if(!setAsideUnreadable&&String(problem?.message||problem)==='backup_profile_broken'){showSheet(restoreTitle,'<p>Профиль на этом устройстве есть, но он не открывается.</p><p>Его файлы можно отложить в отдельную папку и поставить на их место профиль из копии. Ничего не удалится.</p><p class="form-error" id="restore-error" role="alert"></p><div class="form-footer"><button type="button" class="secondary" data-action="close-sheet">Отмена</button><button type="button" class="primary" id="restore-go" data-action="restore-aside">Отложить и восстановить</button></div>');return;}
+    const error=$('#restore-error');if(error)error.textContent=humanError(problem);
+    if(go?.isConnected){go.disabled=false;go.textContent=setAsideUnreadable?'Отложить и восстановить':'Восстановить';}
+  }
+}
+// The password and the file are forgotten with the window.
+$('#sheet').addEventListener('close',()=>{if(state.restore&&!state.restore.busy){state.restore=null;void invoke('backup_forget').catch(()=>{});}});
+async function restartApp(){
+  toast('Перезапускаем ME55…');closeSheet();
+  await invoke('restart_app');
+  await sync();await loadBackup();
 }
 
 /* Приватность и безопасность */
 function privacyLive(){
   const contacts=[...state.contacts].sort((a,b)=>a.name.localeCompare(b.name,'ru'));
   const list=contacts.map(c=>{const mark=verificationOf(c);return`<button type="button" class="contact-check" data-safety="${esc(c.id)}">${avatar(c)}<span><strong>${esc(c.name)}</strong><small class="mark-${mark}">${verificationLabels[mark]}</small></span>${icon('arrow')}</button>`;}).join('');
-  return`<section class="card"><h3>Проверка ключей собеседников</h3><p class="hint">Сверьте ключ при встрече или по другому каналу, и вы будете уверены, что пишете именно этому человеку. С новым ключом человек появится как новый, непроверенный контакт, и ME55 об этом предупредит.</p>${list||'<p class="hint">Контактов пока нет.</p>'}</section><section class="card"><h3>Что защищено</h3>${row('Текст и голосовые','Шифруются на устройстве, читает только собеседник')}${row('Серверы видят','Ваш адрес в сети, время и размер. Могут видеть, кому идёт сообщение. Содержание не видят')}${row('Переписка на диске','Тексты, голосовые и ваше имя зашифрованы')}${row('Не зашифрованы на диске','Имена и ID контактов, названия групп, файл с вашим ключом')}<p class="hint">Их защищает вход в вашу учётную запись и блокировка устройства. Не передавайте никому папку профиля.</p></section><section class="card"><h3>Что значат статусы</h3>${row('Сохранено на устройстве','Пока только у вас')}${row('В хранилище','Голосовое ждёт собеседника на сервере, зашифрованное')}${row('Получено устройством, Доставлено','Сохранено у собеседника. Это не значит, что он прочитал')}<div class="button-row"><button type="button" class="secondary" data-action="delivery-info">Подробнее о статусах</button></div></section>`;
+  return`<section class="card"><h3>Проверка ключей собеседников</h3><p class="hint">Сверьте ключ при встрече или по другому каналу, и вы будете уверены, что пишете именно этому человеку. С новым ключом человек появится как новый, непроверенный контакт, и ME55 об этом предупредит.</p>${list||'<p class="hint">Контактов пока нет.</p>'}</section><section class="card"><h3>Что защищено</h3>${row('Текст и голосовые','Шифруются на устройстве, читает только собеседник')}${row('Серверы видят','Ваш адрес в сети, время и размер. Могут видеть, кому идёт сообщение. Содержание не видят')}${row('Переписка на диске','Тексты, голосовые и ваше имя зашифрованы')}${state.backup?.identity_sealed?row('Ваш личный ключ','Зашифрован ключом из хранилища системы'):''}${row('Не зашифрованы на диске',`Имена и ID контактов, названия групп${state.backup?.identity_sealed?'':', файл с вашим ключом'}`)}<p class="hint">Их защищает вход в вашу учётную запись и блокировка устройства. Не передавайте никому папку профиля.</p></section><section class="card"><h3>Что значат статусы</h3>${row('Сохранено на устройстве','Пока только у вас')}${row('В хранилище','Голосовое ждёт собеседника на сервере, зашифрованное')}${row('Получено устройством, Доставлено','Сохранено у собеседника. Это не значит, что он прочитал')}<div class="button-row"><button type="button" class="secondary" data-action="delivery-info">Подробнее о статусах</button></div></section>`;
 }
 const safetyTitle='Сверка ключа';
 const safetyOpen=id=>$('#sheet').open&&$('#sheet-title')?.textContent===safetyTitle&&state.safety?.id===id;
@@ -203,7 +314,17 @@ async function setVerified(on){
 
 /* Уведомления */
 const toggle=(action,on,title,note)=>`<button type="button" class="setting setting-toggle" data-action="${action}" aria-pressed="${on}"><span><strong>${title}</strong><small>${note}</small></span><span class="toggle" aria-hidden="true"></span></button>`;
+function androidNotifications(phone,background){
+  const on=!!background?.alwaysOn;
+  const delay=on?background.batteryUnrestricted?'ME55 на связи постоянно, сообщения обычно приходят сразу.':'Android пока экономит батарею на ME55: когда телефон спит, сообщения будут опаздывать.':'При закрытом приложении сообщения приходят с задержкой: от 15 минут до нескольких часов.';
+  return`<section class="card ${phone.allowed?'':'warn'}"><h3>Уведомления Android</h3>${row('Сейчас',phone.allowed?'Включены':'Выключены')}<p class="hint">В уведомлении нет ни имени, ни текста сообщения.${phone.allowed?'':' Сообщения приходят и без уведомлений, но узнаете вы о них, только когда откроете ME55.'}</p><div class="button-row"><button type="button" class="secondary" data-action="android-notifications">Открыть настройки Android</button></div></section>${background?`<section class="card"><h3>Когда ME55 закрыт</h3>${toggle('toggle-always-on',on,'Всегда на связи','Больше расход батареи')}<p class="hint" role="status">${delay}</p>${phone.backgroundRestricted?'<p class="form-error">В настройках Android для ME55 запрещена работа в фоне. Разрешите её, иначе сообщения придут только при открытом приложении.</p>':''}${on&&!background.batteryUnrestricted?'<div class="button-row"><button type="button" class="secondary" data-action="android-battery">Не экономить батарею на ME55</button></div>':''}</section>`:''}`;
+}
+function setAlwaysOn(on){
+  const saved=window.ME55Background.setAlwaysOn(on);
+  closeSheet();toast(!saved?'Настройка не сохранилась. Повторите.':on?'ME55 будет всегда на связи':'Постоянная связь выключена');refreshSettings();
+}
 function notificationsLive(){
+  const phone=android('ME55Notifications');if(phone)return androidNotifications(phone,android('ME55Background'));
   if(!state.appInfo?.notifications)return`<section class="card"><h3>Уведомления</h3><p>${platformName()==='Android'?'Включаются и выключаются в настройках Android: Приложения, ME55, Уведомления. В них нет ни имени, ни текста сообщения.':'В этой сборке ME55 не показывает системные уведомления. Новые сообщения видны в списке чатов.'}</p></section>`;
   const on=notifyOn();
   return`<section class="card"><h3>Уведомления Windows</h3>${toggle('toggle-notify',on,'Сообщать о новых сообщениях','Когда окно ME55 не на переднем плане')}${on?toggle('toggle-notify-name',notifyNames(),'Показывать имя',notifyNames()?'Имя контакта или группы видно и на экране блокировки':'Сейчас видно только, что пришло сообщение'):''}<p class="hint">Текст сообщения в уведомление не попадает никогда. Когда ME55 закрыт, уведомления не приходят.</p>${on?'<div class="button-row"><button type="button" class="secondary" data-action="test-notify">Показать пример</button></div>':''}</section>`;
@@ -228,7 +349,7 @@ function welcomeSheet(){
     ['Как добавить человека','Обменяйтесь кодами: пришлите свой и попросите его код. Затем нажмите плюс в разделе "Чаты", вставьте код и напишите, как зовут человека.'],
     ['Как убедиться, что это он','Откройте контакт и нажмите "Сверить ключ". Если коды на двух устройствах совпали, между вами никто не встал.'],
     ['Как ME55 соединяется',why],
-    ['Резервная копия','Её пока нет. Профиль живёт только на этом устройстве: удалите приложение, и переписка пропадёт.'],
+    ['Резервная копия',state.backup?.enabled===false?'В этой сборке её нет. Профиль живёт только на этом устройстве: удалите приложение, и переписка пропадёт.':'Профиль живёт только на этом устройстве. Сделайте копию под паролем в разделе "Резервная копия" и храните файл отдельно.'],
   ];
   showSheet('Как это работает',`<ol class="steps">${steps.map(([title,text])=>`<li><strong>${title}</strong><span>${text}</span></li>`).join('')}</ol><button type="button" class="primary wide" data-action="add-contact">${icon('plus')}Добавить контакт</button><button type="button" class="secondary wide" data-action="my-qr">${icon('qr')}Показать мой код</button>`);
 }
@@ -236,15 +357,40 @@ function welcomeSheet(){
 const togglePreference=(key,value)=>{preferences.set(key,value);refreshSettings();};
 const settingsActions={
   welcome:welcomeSheet,
+  'create-backup':createBackupSheet,
+  'reveal-backup':()=>invoke('backup_reveal'),
+  'save-backup':element=>{if(typeof window.ME55Backup?.save!=='function')throw new Error('В этой сборке сохранить файл нельзя.');window.ME55Backup.save(element.dataset.file);},
+  'restore-backup':restoreSheet,
+  'restore-go':()=>restoreBackup(),
+  'restore-aside':()=>restoreBackup(true),
+  'restart-app':restartApp,
   'share-code':async()=>{const share=shareCode();if(!share)return;try{await share(state.peer);}catch(error){if(error?.name!=='AbortError')toast('Не удалось открыть окно "Поделиться". Скопируйте код.');}},
   'confirm-direct':async()=>{closeSheet();if(state.transport&&!transportLocked())await applyTransport({...state.transport.settings,policy:'legacy'});},
   'mark-verified':()=>setVerified(true),
   'unmark-verified':()=>setVerified(false),
   'toggle-notify':()=>togglePreference('notify',notifyOn()?'off':'on'),
   'toggle-notify-name':()=>togglePreference('notifyName',notifyNames()?'off':'on'),
+  'android-notifications':()=>window.ME55Notifications.openSettings(),
+  'android-battery':()=>window.ME55Background.askBattery(),
+  'toggle-always-on':()=>{
+    if(android('ME55Background')?.alwaysOn){setAlwaysOn(false);return;}
+    showSheet('Всегда на связи?','<p>ME55 будет на связи постоянно. Батарея сядет быстрее, в шторке останется уведомление, а сервер будет видеть, что телефон в сети круглые сутки.</p><p>Затем Android спросит, можно ли ME55 работать без экономии батареи. Без этого разрешения сообщения будут опаздывать, пока телефон спит.</p><div class="form-footer"><button type="button" class="secondary" data-action="close-sheet">Отмена</button><button type="button" class="primary" data-action="confirm-always-on">Включить</button></div>');
+  },
+  'confirm-always-on':()=>setAlwaysOn(true),
   'test-notify':()=>invoke('notify_message',{sender:null,group:false}),
 };
-document.addEventListener('change',event=>{if(event.target?.id==='display-name')void saveDisplayName(event.target.value);});
+document.addEventListener('change',event=>{
+  if(event.target?.id==='display-name')void saveDisplayName(event.target.value);
+  if(event.target?.id==='restore-consent')$('#restore-go').disabled=!event.target.checked;
+});
+document.addEventListener('submit',event=>{
+  const send={'backup-create-form':createBackup,'backup-restore-form':checkBackup}[event.target.id];
+  if(send){event.preventDefault();void send(event.target);}
+});
+// Answers given in Android's own windows show up on return.
+window.addEventListener('focus',refreshSettings);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshSettings();});
+void loadBackup();
 document.addEventListener('input',event=>{
   if(event.target?.id==='safety-compare')compareSafety(event.target.value);
   if(event.target?.id==='display-name'){const mark=$('#own-avatar');if(mark)mark.innerHTML=`<span>${esc(initials(event.target.value))}</span>`;}

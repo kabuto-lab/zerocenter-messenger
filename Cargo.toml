@@ -232,12 +232,13 @@ tauri-build = { version = "2", optional = true , features = [] }
 # Build: `cargo build --release --features gui`. Run: `ME55 --gui`.
 # The Tauri runtime + build script are pulled in only when this is on,
 # courtesy of the `optional = true` flags on the deps below.
-gui = ["dep:tauri", "dep:tauri-build", "dep:windows", "browser-tls"]
+gui = ["dep:tauri", "dep:tauri-build", "dep:windows", "browser-tls", "identity-seal", "profile-backup"]
 
-# R1, both off until the owner accepts plans/RELEASE_100/reports/R1_ADR.md.
+# R1, plans/RELEASE_100/reports/R1_ADR.md. Part of `gui`, and only together:
+# a sealed identity without a backup is lost with the key store.
 # `identity-seal`: encrypt identity.json with a key of the OS key store.
 # `profile-backup`: let the backup commands work. Code of both is always built
-# and tested; the features only switch it on.
+# and tested; the features only switch it on. Servers and the CLI do without.
 identity-seal = []
 profile-backup = []
 

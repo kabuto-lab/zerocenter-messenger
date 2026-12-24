@@ -7,6 +7,12 @@
     <!-- API 34+: a foreground service must declare its specific type
          permission to match foregroundServiceType="dataSync". -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- "Always connected", off by default: a node that is not stopped after
+         6 hours a day, comes back after a reboot, and may ask the user for
+         network access while the phone sleeps. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- API 33+: runtime permission to display notifications. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Allow short wake-locks so the node can finish receiving while dozing. -->
@@ -49,7 +55,21 @@
         <service
             android:name=".ME55Service"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a peer-to-peer messenger connected to receive messages without a push service. Turned on by the user, off by default." />
+        </service>
+
+        <!-- Not exported: the system still delivers its protected broadcasts. -->
+        <receiver
+            android:name=".AlwaysOnReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <provider
           android:name="androidx.core.content.FileProvider"

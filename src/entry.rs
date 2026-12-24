@@ -77,18 +77,6 @@ pub async fn run() -> Result<()> {
     info!("Profile: {}", cli.profile);
     info!("Data directory: {:?}", profile_dir);
 
-    // Load or create identity
-    let may_seal = !(cli.relay_server || cli.mailbox_keeper);
-    let identity = Identity::open_profile(&profile_lock, may_seal)?;
-    let peer_id = identity.peer_id();
-
-    // Look up (or generate) the at-rest data-encryption key in the OS keyring.
-    // F14 (WP-K): fail-closed — if the keyring is unreachable this returns Err
-    // and startup aborts (no silent ephemeral DEK), unless --allow-ephemeral-dek.
-    let dek_handle =
-        me55_keyring::load_or_create_dek(&cli.profile, &profile_dir, cli.allow_ephemeral_dek)?;
-    let dek = dek_handle.dek;
-
     // Parse the optional obfuscation key. Stored on Config for the
     // future transport wrapper; for now it's a no-op on the wire and
     // we warn loudly so nobody assumes traffic is obfuscated yet.
@@ -106,19 +94,6 @@ pub async fn run() -> Result<()> {
         },
         None => None,
     };
-
-    info!("Peer ID: {}", peer_id);
-    // Console banner — meaningful only for the CLI surface (the GUI
-    // build has no console window to print into). Gate it on
-    // `!use_gui` so we don't waste cycles formatting strings nobody
-    // will ever see.
-    if !use_gui {
-        println!("\n📡 ME55 Messenger");
-        println!("══════════════════════════════════════");
-        println!("Profile: {}", cli.profile);
-        println!("Peer ID: {}", peer_id);
-        println!("\nType 'help' for commands, 'quit' to exit.\n");
-    }
 
     // Surface jitter intent to the operator. The flag has no effect
     // without `--obfs-key`; we warn rather than error so users testing
@@ -192,11 +167,37 @@ pub async fn run() -> Result<()> {
     if use_gui && cli.webbridge.is_none() {
         // Every GUI generation uses the same coordinator/profile/DEK. The
         // initial ownership check precedes opening a window; release it before
-        // the coordinator acquires the profile for its first worker.
-        drop(identity);
+        // the coordinator acquires the profile for its first worker. Identity
+        // and keys are opened by the worker: when that fails, the window is
+        // there to say why and to restore a backup.
         drop(profile_lock);
         let locked_reason = transport_cli_lock_reason(&cli);
-        return run_owned_gui(base_config, explicit_transport, dek_handle, locked_reason).await;
+        return run_owned_gui(base_config, explicit_transport, cli.allow_ephemeral_dek, locked_reason).await;
+    }
+
+    // Load or create identity
+    let may_seal = !(cli.relay_server || cli.mailbox_keeper);
+    let identity = Identity::open_profile(&profile_lock, may_seal)?;
+    let peer_id = identity.peer_id();
+
+    // Look up (or generate) the at-rest data-encryption key in the OS keyring.
+    // F14 (WP-K): fail-closed — if the keyring is unreachable this returns Err
+    // and startup aborts (no silent ephemeral DEK), unless --allow-ephemeral-dek.
+    let dek_handle =
+        me55_keyring::load_or_create_dek(&cli.profile, &config.data_dir, cli.allow_ephemeral_dek)?;
+    let dek = dek_handle.dek;
+
+    info!("Peer ID: {}", peer_id);
+    // Console banner — meaningful only for the CLI surface (the GUI
+    // build has no console window to print into). Gate it on
+    // `!use_gui` so we don't waste cycles formatting strings nobody
+    // will ever see.
+    if !use_gui {
+        println!("\n📡 ME55 Messenger");
+        println!("══════════════════════════════════════");
+        println!("Profile: {}", cli.profile);
+        println!("Peer ID: {}", peer_id);
+        println!("\nType 'help' for commands, 'quit' to exit.\n");
     }
 
     // Initialize P2P node
@@ -425,11 +426,15 @@ fn transport_cli_lock_reason(cli: &Cli) -> Option<String> {
         .then(|| "Настройки соединения заданы параметрами запуска. Перезапустите приложение без этих параметров, чтобы изменить их здесь.".to_owned())
 }
 
+/// Lease of the desktop window on the node.
+#[cfg(feature = "gui")]
+pub(crate) const GUI_OWNER: u64 = 1;
+
 #[cfg(feature = "gui")]
 async fn run_owned_gui(
     base_config: Config,
     explicit_transport: Option<crate::network::TransportPolicy>,
-    dek_handle: me55_keyring::DekHandle,
+    allow_ephemeral_dek: bool,
     locked_reason: Option<String>,
 ) -> Result<()> {
     use crate::core::{NodeCoordinator, RuntimePhase, WorkerFactory};
@@ -437,21 +442,31 @@ async fn run_owned_gui(
     use std::sync::Arc;
     use std::time::Duration;
     let directory = base_config.data_dir.clone();
-    // Retain the already acquired key for this process, including an explicitly
+    // The first key obtained is retained for this process, including an explicitly
     // ephemeral run. Policy replacement must never generate a different DEK.
-    let dek = Arc::new(zeroize::Zeroizing::new(dek_handle.dek));
-    let dek_source = dek_handle.source;
+    let retained = Arc::new(std::sync::Mutex::new(None));
     let factory: WorkerFactory = Arc::new(move |commands, events, ready| {
         let mut config = base_config.clone();
-        let dek = dek.clone();
+        let retained = retained.clone();
         let worker = async move {
             let lock = ProfileLock::acquire(&config.data_dir)?;
             config.data_dir = lock.directory().to_path_buf();
             let settings = TransportSettings::for_start(&config.data_dir, explicit_transport)?;
             settings.apply_to_config(&mut config)?;
             let may_seal = !(config.enable_relay_server || config.enable_mailbox_keeper);
+            // After the identity: a profile that has lost it gets no new key.
             let identity = Identity::open_profile(&lock, may_seal)?;
-            let mut node = P2PNode::new(config, identity, **dek, dek_source, lock).await?;
+            let (dek, dek_source) = {
+                let mut retained = retained.lock().unwrap_or_else(|e| e.into_inner());
+                if retained.is_none() {
+                    let found = me55_keyring::load_or_create_dek(
+                        &config.profile, &config.data_dir, allow_ephemeral_dek,
+                    )?;
+                    *retained = Some((zeroize::Zeroizing::new(found.dek), found.source));
+                }
+                retained.clone().expect("just set")
+            };
+            let mut node = P2PNode::new(config, identity, *dek, dek_source, lock).await?;
             node.set_gui_event_sender(events);
             node.start().await?;
             let _ = ready.send(());
@@ -481,9 +496,9 @@ async fn run_owned_gui(
             }
         }
     });
-    coordinator.acquire(1)?;
+    coordinator.acquire(GUI_OWNER)?;
     let result = crate::gui::run_with_transport(coordinator.commands.clone(), event_rx, control).await;
-    coordinator.release(1);
+    coordinator.release(GUI_OWNER);
     let stopped = coordinator.wait_phase(RuntimePhase::Stopped, Duration::from_secs(10)).await;
     forwarder.abort();
     let _ = forwarder.await;

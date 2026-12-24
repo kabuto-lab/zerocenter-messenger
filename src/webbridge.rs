@@ -391,6 +391,8 @@ async fn handle_method(
                 .and_then(Value::as_str).map(str::to_string);
             query_result(cmd_tx, |reply| NodeCommand::SetVerified(peer, number, reply)).await
         }
+        // The bridge has no backup commands, whatever the build can do.
+        "backup_status" => Ok(json!(crate::storage::backup::BackupStatus::default())),
         "get_app_info" => Ok(json!(crate::core::app_info::AppInfo::current(false))),
         "delete_contact" => {
             let peer = parse_peer(params, &["peerId", "peer_id"])?;

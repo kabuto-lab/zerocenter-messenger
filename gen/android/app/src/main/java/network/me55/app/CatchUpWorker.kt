@@ -24,6 +24,7 @@ class CatchUpWorker(context: Context, params: WorkerParameters) : Worker(context
         // The visible UI and the Service after it already keep a node running,
         // but the Service may end at any moment. Only the UI makes this needless.
         if (UiPresence.shared.visible) return Result.success()
+        AlwaysOn.startIfEnabled(applicationContext)
         try {
             if (!NodeRuntime.acquireWork(applicationContext, CatchUpPlan.START_MS)) {
                 Log.w(TAG, "Background check: node did not start")

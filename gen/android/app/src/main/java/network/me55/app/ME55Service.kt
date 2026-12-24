@@ -25,6 +25,9 @@ import org.json.JSONObject
  * Background budget after the UI leaves is at most [BACKGROUND_BUDGET_MS]
  * (10 minutes); repeating start intents in the background do not extend it.
  * Both onTimeout overloads release the lease immediately.
+ *
+ * With [AlwaysOn] the budget does not apply and the Service has another type:
+ * Android 15 stops dataSync after 6 hours a day.
  */
 class ME55Service : Service() {
 
@@ -39,6 +42,7 @@ class ME55Service : Service() {
 
         const val ACTION_UI_VISIBLE = "network.me55.app.ACTION_UI_VISIBLE"
         const val ACTION_UI_HIDDEN = "network.me55.app.ACTION_UI_HIDDEN"
+        const val ACTION_ALWAYS_ON = "network.me55.app.ACTION_ALWAYS_ON"
 
         // SharedPreferences updates memory even when commit() fails. Do not
         // mistake that unpersisted value for durable state in a new Service.
@@ -102,6 +106,8 @@ class ME55Service : Service() {
             BACKGROUND_BUDGET_MS
         )
     }
+    private var alwaysOn = false
+    private var shownStatus = 0
     private val budgetExpired = Runnable {
         Log.i(TAG, "Background budget elapsed; releasing Service lease")
         stopGracefully("budget")
@@ -110,12 +116,12 @@ class ME55Service : Service() {
         override fun run() {
             // elapsedRealtime includes sleep while Handler delays use uptime.
             // Check again when scheduled work resumes, without a wake lock.
-            if (backgroundBudget.remaining() == ForegroundAllowance.Exhausted) {
+            if (!alwaysOn && backgroundBudget.remaining() == ForegroundAllowance.Exhausted) {
                 stopGracefully("budget")
                 return
             }
             updateRunningNotification()
-            handler.postDelayed(this, 5_000L)
+            handler.postDelayed(this, if (alwaysOn && !UiPresence.shared.visible) 60_000L else 5_000L)
         }
     }
 
@@ -134,14 +140,20 @@ class ME55Service : Service() {
         // reschedule the remaining deadline after Service recreation.
         val allowance = backgroundBudget.onStart(intent?.action == ACTION_UI_VISIBLE)
         handler.removeCallbacks(budgetExpired)
+        alwaysOn = AlwaysOn.enabled(this)
 
-        val notification = buildRunningNotification(R.string.service_starting)
+        shownStatus = R.string.service_starting
+        val notification = buildRunningNotification(shownStatus)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     RUNNING_NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    if (alwaysOn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    }
                 )
             } else {
                 startForeground(RUNNING_NOTIFICATION_ID, notification)
@@ -155,7 +167,9 @@ class ME55Service : Service() {
 
         // Notification setup may have consumed time; never acquire using a
         // stale allowance calculated before it.
-        val currentAllowance = if (allowance == ForegroundAllowance.Exhausted) {
+        val currentAllowance = if (alwaysOn) {
+            ForegroundAllowance.Visible
+        } else if (allowance == ForegroundAllowance.Exhausted) {
             allowance
         } else {
             backgroundBudget.remaining()
@@ -238,6 +252,8 @@ class ME55Service : Service() {
             "stopped" -> R.string.service_stopped
             else -> R.string.service_starting
         }
+        if (text == shownStatus) return
+        shownStatus = text
         // Never claim "Connected" — that confuses network/peer/ACK state.
         MessageNotifications.manager(this).notify(RUNNING_NOTIFICATION_ID, buildRunningNotification(text))
     }

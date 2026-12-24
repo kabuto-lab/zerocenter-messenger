@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::core::transport_settings::{TransportControl, TransportSettings, TransportSettingsView};
 use crate::core::{GuiEvent, NodeCommand};
+use crate::gui::backup_ipc::BackupPanel;
 
 /// Bounded lifetime for UI → node command send and oneshot reply.
 const UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +36,7 @@ const UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 struct AppState {
     cmd_tx: mpsc::Sender<NodeCommand>,
     transport: Option<TransportControl>,
+    backup: Option<BackupPanel>,
     forwarder: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
@@ -71,8 +73,10 @@ where
     R: tauri::Runtime,
     F: FnOnce() + Send + 'static,
 {
+    let backup = transport.clone().map(|control| BackupPanel::new(move || control.directory()));
     let state = AppState {
         cmd_tx,
+        backup,
         transport,
         forwarder: std::sync::Mutex::new(None),
     };
@@ -119,6 +123,14 @@ where
             cmd::send_voice_message,
             cmd::get_voice_blob,
             cmd::retry_voice,
+            cmd::backup_status,
+            cmd::backup_create,
+            cmd::backup_reveal,
+            cmd::backup_choose,
+            cmd::backup_forget,
+            cmd::backup_inspect,
+            cmd::backup_restore,
+            cmd::restart_app,
         ])
         .setup(move |app| {
             // Ensure the main window is visible on startup. Tauri 2.x
@@ -141,34 +153,7 @@ where
                 let handle = app.handle().clone();
                 let forwarder = tauri::async_runtime::spawn(async move {
                     while let Some(ev) = rx.recv().await {
-                        match ev {
-                            GuiEvent::DmReceived { peer } => {
-                                // System notifications are owned by the process
-                                // coordinator observer (Android), not each UI
-                                // forwarder — recreation must not double-notify.
-                                let _ = handle.emit("dm-received", peer);
-                            }
-                            GuiEvent::GroupMessageReceived { group_id, sender } => {
-                                let _ = handle.emit(
-                                    "group-msg-received",
-                                    serde_json::json!({
-                                        "group_id": group_id,
-                                        "sender": sender,
-                                    }),
-                                );
-                            }
-                            GuiEvent::VoiceProgress { client_id, voice_id, sent_parts, total_parts } => {
-                                let _ = handle.emit(
-                                    "voice-send-progress",
-                                    serde_json::json!({
-                                        "client_id": client_id,
-                                        "voice_id": voice_id,
-                                        "sent_parts": sent_parts,
-                                        "total_parts": total_parts,
-                                    }),
-                                );
-                            }
-                        }
+                        emit_event(&handle, ev);
                     }
                 });
                 *app.state::<AppState>()
@@ -196,6 +181,32 @@ where
                 };
             }
         })
+}
+
+/// One node event for the page. System notifications are not posted here: on
+/// Android the process owns them, a new window must not repeat them.
+pub(crate) fn emit_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: GuiEvent) {
+    let _ = match event {
+        GuiEvent::DmReceived { peer } => app.emit("dm-received", peer),
+        GuiEvent::GroupMessageReceived { group_id, sender } => app.emit(
+            "group-msg-received",
+            serde_json::json!({ "group_id": group_id, "sender": sender }),
+        ),
+        GuiEvent::VoiceProgress {
+            client_id,
+            voice_id,
+            sent_parts,
+            total_parts,
+        } => app.emit(
+            "voice-send-progress",
+            serde_json::json!({
+                "client_id": client_id,
+                "voice_id": voice_id,
+                "sent_parts": sent_parts,
+                "total_parts": total_parts,
+            }),
+        ),
+    };
 }
 
 /// Launch the Tauri application (desktop). Returns when the webview
@@ -235,6 +246,7 @@ mod cmd {
     use super::*;
     use crate::voice_ipc::{base64_decode, check_size, parse_voice_id, VoiceMeta};
     use crate::core::voice_api::VoiceSend;
+    use crate::gui::backup_ipc::Created;
     use crate::gui::windows_notify;
     use crate::protocol::voice::MAX_VOICE_BYTES;
     use tauri::http::HeaderMap;
@@ -391,6 +403,94 @@ mod cmd {
             .await
             .map_err(err)?
             .map_err(err)
+    }
+
+    // Backup commands bypass the node as well: a profile that does not open is
+    // exactly when a restore is needed. They block (Argon2, disk).
+    async fn backup<T, F>(state: &AppState, work: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(BackupPanel) -> Result<T, String> + Send + 'static,
+    {
+        let panel = state.backup.clone().ok_or("backup_disabled")?;
+        tokio::task::spawn_blocking(move || work(panel)).await.map_err(|error| {
+            tracing::error!("Backup: {error}");
+            "backup_failed".to_string()
+        })?
+    }
+
+    #[tauri::command]
+    pub async fn backup_status(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<crate::storage::backup::BackupStatus, String> {
+        backup(&state, |panel| panel.status()).await
+    }
+
+    #[tauri::command]
+    pub async fn backup_create(
+        state: tauri::State<'_, AppState>,
+        password: String,
+        include_voice: bool,
+    ) -> Result<Created, String> {
+        let password = zeroize::Zeroizing::new(password);
+        backup(&state, move |panel| panel.create(&password, include_voice)).await
+    }
+
+    #[tauri::command]
+    pub async fn backup_reveal(state: tauri::State<'_, AppState>) -> Result<(), String> {
+        backup(&state, |panel| panel.reveal()).await
+    }
+
+    #[tauri::command]
+    pub async fn backup_choose(
+        state: tauri::State<'_, AppState>,
+        offset: u64,
+        part: String,
+    ) -> Result<u64, String> {
+        backup(&state, move |panel| panel.choose(offset, &part)).await
+    }
+
+    #[tauri::command]
+    pub async fn backup_forget(state: tauri::State<'_, AppState>) -> Result<(), String> {
+        backup(&state, |panel| panel.forget()).await
+    }
+
+    #[tauri::command]
+    pub async fn backup_inspect(
+        state: tauri::State<'_, AppState>,
+        password: String,
+    ) -> Result<crate::storage::backup::BackupInfo, String> {
+        let password = zeroize::Zeroizing::new(password);
+        backup(&state, move |panel| panel.inspect(&password)).await
+    }
+
+    #[tauri::command]
+    pub async fn backup_restore(
+        state: tauri::State<'_, AppState>,
+        password: String,
+        set_aside_unreadable: bool,
+    ) -> Result<crate::storage::backup::RestoreStarted, String> {
+        let password = zeroize::Zeroizing::new(password);
+        backup(&state, move |panel| panel.restore(&password, set_aside_unreadable)).await
+    }
+
+    /// A restored profile is put in place by the next start. The desktop process
+    /// keeps the old database key, so it has to be a new process; on Android the
+    /// node reads its keys every time it starts.
+    #[tauri::command]
+    pub async fn restart_app<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<(), String> {
+        let control = transport_control(&state)?;
+        if cfg!(target_os = "android") {
+            return tokio::task::spawn_blocking(move || control.retry())
+                .await
+                .map_err(err)?
+                .map_err(err);
+        }
+        control.stop_node(crate::entry::GUI_OWNER).await.map_err(err)?;
+        app.restart()
     }
 
     #[tauri::command]

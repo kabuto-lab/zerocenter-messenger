@@ -58,6 +58,20 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            #[cfg(target_os = "macos")]
+            {
+                // An application started from Finder has no console either.
+                // Both texts come from our own table, so nothing to escape.
+                use ME55_messenger::core::start_failure;
+                let code = start_failure::classify(&e);
+                let script = format!(
+                    "display alert \"ME55 не запустился\" message \"{}\n\nКод: {code}\" as critical",
+                    start_failure::user_text(code)
+                );
+                let _ = std::process::Command::new("/usr/bin/osascript")
+                    .args(["-e", &script])
+                    .status();
+            }
             #[cfg(not(windows))]
             {
                 eprintln!("ME55 failed to start: {e:#}");

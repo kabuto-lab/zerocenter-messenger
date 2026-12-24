@@ -4,7 +4,7 @@
 .voice-button:hover:not(:disabled){color:var(--ink);background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .voice-button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .voice-button.voice-danger,.voice-button.voice-danger:hover:not(:disabled){color:var(--error)}
-.voice-button.voice-primary,.voice-button.voice-primary:hover:not(:disabled){background:var(--accent);color:var(--accent-text)}
+.voice-button.voice-primary,.voice-button.voice-primary:hover:not(:disabled){background:var(--accent-fill,var(--accent));color:var(--accent-text)}
 body.theme-custom[data-world] .voice-button{border-radius:var(--theme-control-radius,12px)}
 
 /* The microphone replaces "send" while the text field is empty. */

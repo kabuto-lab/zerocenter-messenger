@@ -154,6 +154,10 @@ fn used() -> Old {
     store
         .add_contact(&bob.to_bytes(), &bob.to_bytes(), Some("Боб"))
         .unwrap();
+    store.set_display_name("Анна").unwrap();
+    store
+        .set_verified_number(&bob.to_bytes(), Some("1234 5678"))
+        .unwrap();
     store
         .store_message(&bob.to_bytes(), &my, b"hello from bob", 30 * DAY)
         .unwrap();
@@ -256,6 +260,9 @@ fn clean_import_brings_history_and_leaves_every_sending_key_behind() {
     let (my, bob) = (old.me.peer_id().to_bytes(), old.bob.to_bytes());
     let store = new.store("fresh");
     assert_eq!(store.get_contacts().unwrap()[0].2.as_deref(), Some("Боб"));
+    assert_eq!(store.display_name().unwrap().as_deref(), Some("Анна"));
+    let verified = store.verified_number(&bob).unwrap();
+    assert_eq!(verified.as_deref(), Some("1234 5678"));
     let history = store.get_conversation(&my, &bob, 50).unwrap();
     let texts: Vec<_> = history
         .iter()

@@ -142,7 +142,7 @@ body[data-world=orbit] :is(.icon-button,.compact-control,.filter,.secondary):hov
   box-shadow: none;
 }
 body[data-world=orbit] :is(.compact-control.active,.filter.active) {
-  background: #2aabee;
+  background: #1a78b0;
   color: #ffffff;
   box-shadow: none;
 }
@@ -208,13 +208,15 @@ body[data-world=orbit] .mine .bubble {
   color: var(--outgoing-ink);
   box-shadow: none;
 }
+/* White text needs a darker blue than the accent: 4.8 to 1 instead of 2.6. */
+body[data-world=orbit]:not(.theme-custom) { --accent-fill: #1a78b0; }
 body[data-world=orbit] :is(.send-button,.primary) {
-  background: #2aabee;
+  background: #1a78b0;
   color: #ffffff;
   box-shadow: none;
 }
 body[data-world=orbit] :is(.send-button,.primary):hover:not(:disabled) {
-  background: #3bb4f3; filter: none;
+  background: #1f7ab0; filter: none;
 }
 body[data-world=orbit] .connection-button {
   padding-left: 4px; padding-right: 4px; background: transparent; box-shadow: none;

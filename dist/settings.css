@@ -10,7 +10,7 @@ body[data-world=lumen]:not(.theme-custom){--panel:#fff}
 .settings-me>div:last-child{min-width:0}
 .settings-me strong{display:block;font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .settings-me small,.settings-item small{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:11px;line-height:1.4;color:var(--quiet);min-width:0}
-.avatar.own{flex:none;background:var(--accent);color:var(--accent-text)}
+.avatar.own{flex:none;background:var(--accent-fill,var(--accent));color:var(--accent-text)}
 .settings-list-nav{display:flex;flex-direction:column;gap:3px}
 .settings-item{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:8px 10px;border:0;border-radius:14px;background:none;color:var(--ink);text-align:left;cursor:pointer}
 .settings-item:hover{background:color-mix(in srgb,var(--ink) 6%,transparent)}
@@ -65,7 +65,7 @@ body[data-world=lumen]:not(.theme-custom){--panel:#fff}
 .choice-title{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px}
 .choice small{font-size:11.5px;line-height:1.6;color:var(--quiet)}
 .choice-check{display:grid;place-items:center;flex:none;width:22px;height:22px;border-radius:50%;box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--ink) 30%,transparent)}
-.choice[aria-pressed=true] .choice-check{background:var(--accent);color:var(--accent-text);box-shadow:none}
+.choice[aria-pressed=true] .choice-check{background:var(--accent-fill,var(--accent));color:var(--accent-text);box-shadow:none}
 .choice-check svg{width:14px;height:14px}
 /* Previews show the theme they name, so these colours are fixed on purpose. */
 .theme-preview{display:flex;flex-direction:column;gap:7px;padding:14px;border-radius:10px;border:1px solid var(--line)}
@@ -87,9 +87,14 @@ body[data-world=lumen]:not(.theme-custom){--panel:#fff}
 .safety-code{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 6px;margin:16px 0;padding:16px 10px;border-radius:14px;background:color-mix(in srgb,var(--ink) 7%,transparent);font-size:16px;font-weight:650;text-align:center;user-select:all}
 .steps{margin:0 0 20px;padding:0;list-style:none;counter-reset:step}
 .steps li{position:relative;padding:0 0 16px 40px;counter-increment:step}
-.steps li::before{content:counter(step);position:absolute;left:0;top:0;display:grid;place-items:center;width:26px;height:26px;border-radius:50%;background:var(--accent);color:var(--accent-text);font-size:12px;font-weight:650}
+.steps li::before{content:counter(step);position:absolute;left:0;top:0;display:grid;place-items:center;width:26px;height:26px;border-radius:50%;background:var(--accent-fill,var(--accent));color:var(--accent-text);font-size:12px;font-weight:650}
 .steps strong{display:block;font-size:13px;line-height:26px}
 .steps span{display:block;margin-top:2px;font-size:12px;line-height:1.65;color:var(--quiet)}
+
+.check{display:flex;align-items:flex-start;gap:10px;margin:14px 0;font-size:13px;line-height:1.5;cursor:pointer}
+.check input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--accent-fill,var(--accent))}
+.sheet-body p.notice{display:block;padding:12px 14px;border-radius:10px}
+.field input[type=file]{padding:12px;min-height:46px}
 
 #key-notice{flex:none}
 .notice{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:12px 24px;font-size:12px;line-height:1.6;color:var(--ink);background:var(--warn-bg);border-left:4px solid var(--warn)}

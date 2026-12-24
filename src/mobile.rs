@@ -14,7 +14,7 @@ use crate::core::{
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
@@ -183,36 +183,22 @@ fn activity_leaving(id: i32) {
     }
 }
 
-/// Node events for the page, for every window of this process in turn. Same
-/// event names and payloads as the forwarder in `gui/app.rs`.
+/// Node events for the page, for every window of this process in turn.
 async fn forward_events(
     app: tauri::AppHandle,
     mut events: tokio::sync::broadcast::Receiver<GuiEvent>,
 ) {
     use tokio::sync::broadcast::error::RecvError;
     loop {
-        let _ = match events.recv().await {
-            Ok(GuiEvent::DmReceived { peer }) => app.emit("dm-received", peer),
-            Ok(GuiEvent::GroupMessageReceived { group_id, sender }) => app.emit(
-                "group-msg-received",
-                serde_json::json!({ "group_id": group_id, "sender": sender }),
-            ),
-            Ok(GuiEvent::VoiceProgress { client_id, voice_id, sent_parts, total_parts }) => app.emit(
-                "voice-send-progress",
-                serde_json::json!({
-                    "client_id": client_id,
-                    "voice_id": voice_id,
-                    "sent_parts": sent_parts,
-                    "total_parts": total_parts,
-                }),
-            ),
+        match events.recv().await {
+            Ok(event) => crate::gui::emit_event(&app, event),
             Err(RecvError::Lagged(_)) => {
                 // Bounded overflow: the page resyncs from the DB by revision.
                 warn!("ME55 GUI event broadcast lagged; UI should resync");
                 continue;
             }
             Err(RecvError::Closed) => break,
-        };
+        }
     }
 }
 
@@ -318,11 +304,17 @@ async fn setup_and_run_node(
     let profile_lock = ProfileLock::acquire(&profile_dir)?;
     let profile_dir = profile_lock.directory().to_path_buf();
 
-    info!("Starting ME55 (Android)");
+    let build = crate::update::build_info();
+    info!("Starting ME55 (Android) {build:?}");
     info!("Profile: {profile}");
     info!("Data directory: {profile_dir:?}");
 
-    let identity = Identity::load_or_create(&profile_lock)?;
+    // Off the async threads: the Keystore can take its time.
+    let (identity, profile_lock) = tokio::task::spawn_blocking(move || {
+        Identity::open_profile(&profile_lock, true).map(|identity| (identity, profile_lock))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("identity worker join: {e}"))??;
     info!("Peer ID: {}", identity.peer_id());
 
     let dek_handle = tokio::task::spawn_blocking({

@@ -13,7 +13,7 @@ const info = extra => ({version: '1.2.3', source_id: null, build_date: null, pla
 const settingsView = (policy = 'https_only', extra = {}) => ({settings: {version: 1, policy, bootstraps: [], relays: ['/dns4/r/x'], mailbox_keepers: []}, can_change: true, locked_reason: null, https_supported: true, runtime: {phase: 'running', generation: 1, error_code: null}, ...extra});
 // A small stateful node: what the page writes is what it reads back.
 async function start(options = {}) {
-  const node = {name: options.name ?? null, view: options.view || settingsView(), status: {connected_peers: 1, transport_policy: 'https_only', transport_degraded: false, strict_active: true, relay_reservations: 1, relayed_peers: [], listen_addresses: ['/dns4/xn--e1afmkfd.xn--p1ai/tcp/443/tls/ws/p2p/12D3/p2p-circuit/p2p/me'], pending_outgoing: 0, ui_revision: 1, platform: 'windows', ...options.status}};
+  const node = {backup: options.backup || {}, name: options.name ?? null, view: options.view || settingsView(), status: {connected_peers: 1, transport_policy: 'https_only', transport_degraded: false, strict_active: true, relay_reservations: 1, relayed_peers: [], listen_addresses: ['/dns4/xn--e1afmkfd.xn--p1ai/tcp/443/tls/ws/p2p/12D3/p2p-circuit/p2p/me'], pending_outgoing: 0, ui_revision: 1, platform: 'windows', ...options.status}};
   const contacts = options.contacts || [{peer_id: 'anna', alias: 'Анна', verification: 'unverified'}, {peer_id: 'boris', alias: '<img src=x onerror=1>', verification: 'unverified'}];
   const ui = await boot({closed: true, ...options, contacts, handlers: {
     get_peer_id: () => PEER, get_node_status: () => structuredClone(node.status), get_app_info: () => info(options.info),
@@ -24,6 +24,7 @@ async function start(options = {}) {
     get_safety: ({peerId}) => ({safety_number: CODE, verification: contacts.find(c => c.peer_id === peerId).verification}),
     set_verified: ({peerId, safetyNumber}) => { contacts.find(c => c.peer_id === peerId).verification = safetyNumber ? 'verified' : 'unverified'; node.status.ui_revision++; return null; },
     add_contact: ({peerId, alias}) => { const old = contacts.find(c => c.peer_id === peerId); if (old) old.alias = alias; else contacts.push({peer_id: peerId, alias, verification: 'unverified'}); node.status.ui_revision++; return null; },
+    backup_status: () => ({enabled: true, identity_sealed: true, restore_pending: false, last_backup_at: null, last_restore: null, ...node.backup}),
     notify_message: () => null, ...options.handlers,
   }});
   return Object.assign(ui, {node, contacts,
@@ -110,11 +111,82 @@ const tests = {
     assert.match(ui.pane(), /подтвержденияНет данных/); assert.match(ui.pane(), /СерверНет связи/); assert.match(ui.pane(), /Не удалось связаться с HTTPS-сервером/);
     ui = await start({status: {listen_addresses: ['/dns4/xn--80ak6aa92e.com/tcp/443/p2p-circuit']}}); await ui.settings('connection'); assert.match(ui.pane(), /xn--80ak6aa92e\.com|аррӏе\.com/); assert.doesNotMatch(ui.pane(), /аррӏе/, 'look-alikes stay encoded');
   },
-  async 'backup and about promise nothing'() {
+  async 'about promises nothing'() {
     const ui = await start(); await ui.settings('backup');
-    assert.match(ui.pane(), /пока нет/); assert.deepEqual(ui.$('.settings-pane').querySelectorAll('button').length, 0);
     await ui.click('.settings-item[data-pane=about]'); assert.match(ui.pane(), /1\.2\.3/); assert.match(ui.pane(), /сборка разработчика/); assert.doesNotMatch(ui.pane(), /обновлени/i);
     const release = await start({info: {source_id: 'abc123', build_date: '2026-12-24'}}); await release.settings('about'); assert.match(release.pane(), /2026-12-24/); assert.match(release.pane(), /abc123/);
+  },
+  async 'backup: the password is long, typed twice, and the file is named'() {
+    const ui = await start({handlers: {backup_create: () => ({folder: 'D:\\Документы', file_name: 'ME55-<b>.me55backup', includes_voice: false, counts: {contacts: 2, messages: 5, groups: 1, group_messages: 3, voice_messages: 0, skipped: 1}}), backup_reveal: () => null}});
+    await ui.settings('backup'); assert.match(ui.pane(), /Копии ещё нет/); assert.match(ui.list(), /Ещё не сделана/);
+    await ui.click('[data-action=create-backup]'); assert.match(ui.sheet(), /не откроет никто/);
+    const fill = (password, repeat) => ui.submit('#backup-create-form', {password, repeat}), error = () => ui.$('#backup-create-form .form-error').textContent;
+    await fill('короткий', 'короткий'); assert.match(error(), /10 символов/);
+    await fill('длинный пароль', 'другой пароль 1'); assert.match(error(), /не совпали/); assert.equal(ui.asked('backup_create').length, 0);
+    ui.$('#backup-create-form [name=voice]').checked = false; await fill('длинный пароль', 'длинный пароль');
+    assert.deepEqual(ui.asked('backup_create'), [{password: 'длинный пароль', includeVoice: false}]);
+    assert.match(ui.sheet(), /ME55-<b>\.me55backup/); assert.equal(ui.$('#sheet-content b'), null); assert.match(ui.sheet(), /Сообщения8/); assert.match(ui.sheet(), /Не прочитано записей: 1/); assert.doesNotMatch(ui.sheet(), /длинный пароль/);
+    await ui.click('[data-action=reveal-backup]'); assert.equal(ui.asked('backup_reveal').length, 1);
+  },
+  async 'backup on a phone is not called kept until the file has a place'() {
+    const ui = await start({handlers: {backup_create: () => { ui.node.backup.last_backup_at = Math.floor(Date.now() / 1000); return {folder: '', file_name: 'ME55-2026-12-25.me55backup', includes_voice: true, counts: {contacts: 0, messages: 0, groups: 0, group_messages: 0, voice_messages: 0, skipped: 0}}; }}});
+    const saved = []; ui.context.window.ME55Backup = {save: name => saved.push(name)};
+    await ui.settings('backup'); await ui.click('[data-action=create-backup]'); await ui.submit('#backup-create-form', {password: 'длинный пароль', repeat: 'длинный пароль'});
+    await ui.click('[data-action=save-backup]'); assert.deepEqual(saved, ['ME55-2026-12-25.me55backup']);
+    ui.context.window.ME55BackupSaved(false); assert.match(ui.pane(), /Файл копии не сохранён/); assert.match(ui.toast(), /не сохранён/);
+    ui.context.window.ME55BackupSaved(true); assert.match(ui.pane(), /Последняя копия/); assert.ok(!ui.$('#sheet').open);
+  },
+  async 'restore: whole file, consent about the old device, then a restart'() {
+    let broken = true; const parts = [];
+    const ui = await start({handlers: {backup_choose: ({offset, part}) => { const bytes = Buffer.from(part, 'base64'); assert.equal(offset, Buffer.concat(parts).length); parts.push(bytes); return offset + bytes.length; }, backup_forget: () => null,
+      backup_inspect: ({password}) => { if (password !== 'верный пароль') throw 'backup_wrong_password'; return {peer_id: PEER, created_at: 1766000000, includes_voice: true, counts: {contacts: 7, messages: 1, groups: 0, group_messages: 0, voice_messages: 2, skipped: 0}}; },
+      backup_restore: ({setAsideUnreadable}) => { if (broken && !setAsideUnreadable) throw 'backup_profile_broken'; ui.node.backup.restore_pending = true; return {peer_id: PEER, restart_required: true}; }, restart_app: () => null}});
+    const content = Buffer.alloc(1_700_000, 'ME55'), file = {size: content.length, slice: (a, b) => ({arrayBuffer: async () => new Uint8Array(content.subarray(a, b)).buffer})};
+    const choose = async password => { parts.length = 0; ui.$('#backup-restore-form [name=file]').files = [file]; await ui.submit('#backup-restore-form', {password}); for (let i = 0; i < 20; i++) await flush(); };
+    await ui.settings('backup'); await ui.click('.settings-pane [data-action=restore-backup]');
+    await ui.submit('#backup-restore-form', {password: 'x'}); assert.match(ui.$('#backup-restore-form .form-error').textContent, /Выберите файл/);
+    await choose('неверный'); assert.match(ui.$('#backup-restore-form .form-error').textContent, /Пароль не подошёл/); assert.equal(ui.asked('backup_forget').length, 1);
+    await choose('верный пароль'); assert.ok(Buffer.concat(parts).equals(content)); assert.equal(parts.length, 3); assert.match(ui.sheet(), /Контакты7/); assert.match(ui.sheet(), /Старое устройство выключено/);
+    assert.ok(ui.$('#restore-go').disabled); await ui.run('restoreBackup()'); assert.equal(ui.asked('backup_restore').length, 0, 'no consent, no restore');
+    const consent = ui.$('#restore-consent'); consent.checked = true; consent.emit('change'); await flush(); assert.ok(!ui.$('#restore-go').disabled);
+    await ui.click('#restore-go'); assert.match(ui.sheet(), /не удалится/);
+    await ui.click('[data-action=restore-aside]'); assert.deepEqual(ui.asked('backup_restore').map(r => r.setAsideUnreadable), [false, true]); assert.match(ui.sheet(), /после перезапуска/); assert.match(ui.pane(), /Перезапустите ME55/);
+    await ui.click('#sheet-content [data-action=restart-app]'); assert.equal(ui.asked('restart_app').length, 1);
+  },
+  async 'closing the window forgets the chosen file and the password'() {
+    const ui = await start({handlers: {backup_forget: () => null}}); ui.run("state.restore={password:'тайна'}"); ui.run("showSheet('x','')"); ui.run('closeSheet()'); ui.$('#sheet').emit('close'); await flush();
+    assert.equal(ui.run('state.restore'), null); assert.ok(ui.asked('backup_forget').length >= 1);
+  },
+  async 'every backup code has a Russian text, and a build without it says so'() {
+    const source = ['backup.rs', 'backup_format.rs', 'backup_rows.rs'].map(name => path.join(__dirname, '../src/storage', name)).filter(fs.existsSync).map(name => fs.readFileSync(name, 'utf8')).join('');
+    const codes = new Set(source.match(/"(?:backup_[a-z_]+|disk_full|profile_not_ready|clock_moved_back|key_store_unavailable)"/g).map(code => code.slice(1, -1))); codes.delete('backup_io');
+    const ui = await start({backup: {enabled: false}}); assert.ok(codes.size >= 15, [...codes].join());
+    for (const code of codes) { ui.context.raw = code; assert.doesNotMatch(ui.run('humanError(raw)'), /[a-z]+_[a-z]+/, code); }
+    await ui.settings('backup'); assert.match(ui.pane(), /В этой сборке копии нет/); assert.equal(ui.$('.settings-pane [data-action=create-backup]'), null);
+  },
+  async 'a profile that lost its key offers a restore'() {
+    const failed = {phase: 'failed', generation: 1, error_code: 'start_failed', error_reason: 'identity_key_missing'};
+    const ui = await start({contacts: [], view: settingsView('https_only', {runtime: failed}), handlers: {get_groups: () => []}}); ui.run("state.backup={enabled:true};state.booting=false;state.status=null;state.error='identity_key_missing';state.runtime={phase:'failed'};setSection('chats');renderRows()");
+    assert.match(ui.list(), /Ключ личности пропал/); assert.ok(ui.$('#chat-list [data-action=restore-backup]')); await ui.click('#chat-list [data-action=restore-backup]'); assert.ok(ui.$('#backup-restore-form'));
+    ui.run("closeSheet();state.error='port_in_use';renderRows()"); assert.equal(ui.$('#chat-list [data-action=restore-backup]'), null);
+  },
+  async 'Android: real status, always connected only after consent'() {
+    const ui = await start({info: {notifications: false, platform: 'android'}, status: {platform: 'android'}}), asked = [], phone = {v: 1, allowed: false, backgroundRestricted: true}, background = {v: 1, alwaysOn: false, batteryUnrestricted: false};
+    Object.assign(ui.context.window, {ME55Notifications: {status: () => JSON.stringify(phone), openSettings: () => asked.push('settings')}, ME55Background: {status: () => JSON.stringify(background), setAlwaysOn: on => { background.alwaysOn = on; asked.push(on); return true; }, askBattery: () => asked.push('battery')}});
+    await ui.settings('notifications'); assert.match(ui.pane(), /СейчасВыключены/); assert.match(ui.pane(), /от 15 минут до нескольких часов/); assert.match(ui.pane(), /запрещена работа в фоне/);
+    await ui.click('[data-action=android-notifications]'); await ui.click('[data-action=toggle-always-on]'); assert.deepEqual(asked, ['settings']); assert.match(ui.sheet(), /Батарея сядет быстрее.*круглые сутки/);
+    await ui.click('[data-action=confirm-always-on]'); assert.deepEqual(asked, ['settings', true]); assert.match(ui.pane(), /экономит батарею/); await ui.click('[data-action=android-battery]');
+    background.batteryUnrestricted = true; ui.run('refreshSettings()'); assert.match(ui.pane(), /обычно приходят сразу/); await ui.click('[data-action=toggle-always-on]'); assert.deepEqual(asked, ['settings', true, 'battery', false]);
+  },
+  async 'a peer that went back to the old format is named'() {
+    const ui = await start({contacts: [{peer_id: 'anna', alias: 'Анна', verification: 'unverified', format_withdrawn: true}, {peer_id: 'boris', alias: 'Борис', verification: 'unverified', format_withdrawn: false}]});
+    await ui.open('d:anna'); await ui.run("action('chat-info')"); assert.match(ui.$('#format-withdrawn').textContent, /старый формат/); await ui.open('d:boris'); await ui.run("action('chat-info')"); assert.equal(ui.$('#format-withdrawn'), null);
+  },
+  async 'white text on Orbit buttons is readable'() {
+    const css = read('materials.css'), light = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => c <= .03928 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
+    const fills = [/--accent-fill: (#\w{6})/, /orbit\] :is\(\.send-button,\.primary\) \{\s*background: (#\w{6})/, /orbit\] :is\(\.send-button,\.primary\):hover[^{]*\{\s*background: (#\w{6})/, /orbit\] :is\(\.compact-control\.active,\.filter\.active\) \{\s*background: (#\w{6})/].map(pattern => pattern.exec(css)[1]);
+    for (const fill of fills) assert.ok(1.05 / (light(fill) + .05) >= 4.5, fill);
+    for (const name of ['styles.css', 'voice.css', 'settings.css']) assert.doesNotMatch(read(name), /background:var\(--accent\);color:var\(--accent-text\)/, name);
   },
   async 'appearance: previews, one check, focus stays, motion toggles'() {
     const ui = await start(); await ui.settings('appearance');

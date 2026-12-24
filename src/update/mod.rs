@@ -47,7 +47,7 @@ pub const DB_SCHEMA: i64 = 11;
 
 /// Raise by one whenever anything else in the profile directory changes so that
 /// the previous release could no longer read it (identity file, keys, settings).
-pub const PROFILE_FORMAT: u32 = 1;
+pub const PROFILE_FORMAT: u32 = 2;
 
 /// A directory on an HTTPS server; the port is always 443.
 #[derive(Clone, Copy, Debug)]
