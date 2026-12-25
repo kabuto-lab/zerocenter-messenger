@@ -16,6 +16,8 @@ struct Limits {
     recipient: i64,
     publisher: i64,
     pair: i64,
+    /// Letters of one author while there is room, see `Usage::fits`.
+    letters: i64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -27,6 +29,7 @@ impl Default for Limits {
             recipient: 32 * MIB,
             publisher: 4 * MIB,
             pair: 2 * MIB,
+            letters: 256,
         }
     }
 }
@@ -34,10 +37,32 @@ const MIB: i64 = 1024 * 1024;
 /// Everything in keeper.db together. Not larger than before: an older program
 /// must be able to open the file again.
 const MAX_FILE: i64 = 128 * MIB;
-/// People whose messages somebody has taken, or who were written to first.
-const KNOWN_PER_PERSON: i64 = 256;
+/// People one person has written to, and people whose letters it has only taken.
+/// Counted apart: letters from outside never push out somebody written to.
+const WRITTEN_PER_PERSON: i64 = 256;
+const TAKEN_PER_PERSON: i64 = 64;
 const KNOWN_TOTAL: i64 = 65536;
 const KNOWN_FOR: i64 = 30 * 24 * 3600;
+/// An acquaintance made up on the spot does not get the last part of the space.
+const CLOSE_AFTER: i64 = 24 * 3600;
+
+/// What the recipient itself has shown about the author, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    Stranger,
+    /// The recipient took a letter. A program does this for any valid letter,
+    /// so it says little.
+    Taken,
+    /// The recipient wrote to the author.
+    Written,
+    /// Both, and the acquaintance is at least a day old.
+    Close,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Took,
+    Wrote,
+}
 
 /// What the store already holds, before a new record.
 struct Usage {
@@ -49,35 +74,40 @@ struct Usage {
     pair: i64,
 }
 impl Usage {
-    /// New identities cost nothing, so strangers share a part of the space, and
-    /// the fuller it is, the less one of them gets: filling it takes hundreds of
-    /// identities, and even then people who know each other have their own part.
-    fn fits(&self, cost: i64, known: bool, limits: &Limits) -> bool {
+    /// New identities cost nothing, and two of them can also make up an
+    /// acquaintance. So nobody has space without a limit: the fuller the store,
+    /// the less one author gets, the last quarter is closed for strangers and the
+    /// last eighth for everybody but old mutual acquaintances. This raises the
+    /// number of identities needed to fill the store, it does not make it impossible.
+    fn fits(&self, cost: i64, tie: Tie, limits: &Limits) -> bool {
+        // Eighths of the space that this record may still be put into.
+        let below = |eighths: i64| {
+            self.total + cost <= limits.total / 8 * eighths
+                && self.count < (limits.records * eighths / 8).max(1)
+        };
         let base = self.count < limits.records
             && self.total + cost <= limits.total
             && self.inbox + cost <= limits.recipient
             && self.author + cost <= limits.publisher
             && self.pair + cost <= limits.pair;
-        let share = if known {
-            // An acquaintance can be made up as well, only a little slower.
-            self.total < limits.total / 2 || self.author + cost <= MIB
-        } else {
-            let crowded = self.total >= limits.total / 4
-                || self.count >= limits.records / 4
-                || self.inbox >= limits.recipient / 3;
+        let crowded = self.total >= limits.total / 4
+            || self.count >= limits.records / 4
+            || self.inbox >= limits.recipient / 3;
+        let (bytes, letters, eighths) = match tie {
             // Crowded: still one message of any size, or a few short ones.
-            let (bytes, records) = if crowded {
-                (320 * 1024, 16)
-            } else {
-                (limits.publisher, 256)
-            };
-            self.author + cost <= bytes
-                && self.author_count < records
-                && self.total + cost <= limits.total / 4 * 3
-                && self.count < (limits.records / 4 * 3).max(1)
-                && self.inbox + cost <= limits.recipient / 4 * 3
+            Tie::Stranger if crowded => (320 * 1024, limits.letters / 16, 6),
+            Tie::Taken | Tie::Written if crowded => (MIB, limits.letters / 4, 7),
+            Tie::Stranger => (limits.publisher, limits.letters, 6),
+            Tie::Taken | Tie::Written => (limits.publisher, limits.letters, 7),
+            Tie::Close if below(4) => (limits.publisher, limits.letters * 4, 8),
+            Tie::Close if below(7) => (MIB, limits.letters, 8),
+            Tie::Close => (MIB / 2, limits.letters / 4, 8),
         };
-        base && share
+        let inbox = if tie >= Tie::Written { 4 } else { 3 };
+        base && below(eighths)
+            && self.author + cost <= bytes
+            && self.author_count < letters
+            && self.inbox + cost <= limits.recipient / 4 * inbox
     }
 }
 
@@ -187,21 +217,23 @@ impl KeeperStore {
         )?;
         // Additions an older program does not look at, so the version stays.
         let filled: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='keeper_known')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='keeper_ties')",
             [],
             |r| r.get(0),
         )?;
         if !filled {
-            // Confirmed records are the acquaintances of an existing keeper.
+            // Confirmed records are what an existing keeper knows about people.
             tx.execute_batch(
-                "CREATE TABLE keeper_known (
+                "DROP TABLE IF EXISTS keeper_known;
+                CREATE TABLE keeper_ties (
                     recipient_tag BLOB NOT NULL, publisher_tag BLOB NOT NULL,
-                    expires_at INTEGER NOT NULL,
+                    wrote INTEGER NOT NULL, took INTEGER NOT NULL,
+                    since INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                     PRIMARY KEY(recipient_tag,publisher_tag)) WITHOUT ROWID;
-                CREATE INDEX keeper_known_expiry ON keeper_known(expires_at);",
+                CREATE INDEX keeper_ties_expiry ON keeper_ties(expires_at);",
             )?;
             tx.execute(
-                "INSERT INTO keeper_known SELECT recipient_tag,publisher_tag,max(expires_at)+?1
+                "INSERT INTO keeper_ties SELECT recipient_tag,publisher_tag,0,1,0,max(expires_at)+?1
                 FROM keeper_records WHERE acknowledged=1 GROUP BY 1,2 LIMIT ?2",
                 [KNOWN_FOR - 7 * 24 * 3600, KNOWN_TOTAL],
             )?;
@@ -293,38 +325,76 @@ impl KeeperStore {
         true
     }
 
-    fn is_known(&self, recipient: &[u8], publisher: &[u8], now: i64) -> Result<bool> {
-        Ok(self.inner.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM keeper_known
-            WHERE recipient_tag=?1 AND publisher_tag=?2 AND expires_at>?3)",
-            params![recipient, publisher, now],
-            |r| r.get(0),
-        )?)
+    fn tie(&self, recipient: &[u8], publisher: &[u8], now: i64) -> Result<Tie> {
+        let row: Option<(bool, bool, i64)> = self
+            .inner
+            .conn
+            .query_row(
+                "SELECT wrote,took,since FROM keeper_ties
+                WHERE recipient_tag=?1 AND publisher_tag=?2 AND expires_at>?3",
+                params![recipient, publisher, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            None => Tie::Stranger,
+            Some((true, true, since)) if now.saturating_sub(since) >= CLOSE_AFTER => Tie::Close,
+            Some((true, _, _)) => Tie::Written,
+            Some(_) => Tie::Taken,
+        })
     }
 
-    /// `recipient` itself has shown that it knows `publisher`. One person can
-    /// push out only acquaintances of its own.
-    fn remember(&self, recipient: &[u8], publisher: &[u8], now: i64) -> Result<()> {
+    /// `recipient` itself has done something for `publisher`. What it writes can
+    /// push out only acquaintances of its own, and what it merely takes only
+    /// others whose letters it merely took.
+    fn remember(&self, recipient: &[u8], publisher: &[u8], mark: Mark, now: i64) -> Result<()> {
         let conn = &self.inner.conn;
+        let wrote = mark == Mark::Wrote;
         let until = now.saturating_add(KNOWN_FOR);
-        let renewed = conn.execute(
-            "UPDATE keeper_known SET expires_at=max(expires_at,?3)
-            WHERE recipient_tag=?1 AND publisher_tag=?2",
-            params![recipient, publisher, until],
-        )?;
-        if renewed > 0 {
+        let had: Option<bool> = conn
+            .query_row(
+                "SELECT wrote FROM keeper_ties WHERE recipient_tag=?1 AND publisher_tag=?2",
+                params![recipient, publisher],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if had.is_none() || (wrote && had == Some(false)) {
+            let room = if wrote {
+                WRITTEN_PER_PERSON
+            } else {
+                TAKEN_PER_PERSON
+            };
+            conn.execute(
+                "DELETE FROM keeper_ties WHERE recipient_tag=?1 AND publisher_tag IN
+                (SELECT publisher_tag FROM keeper_ties
+                WHERE recipient_tag=?1 AND wrote=?2 AND publisher_tag<>?3
+                ORDER BY took DESC,expires_at DESC LIMIT -1 OFFSET ?4)",
+                params![recipient, wrote, publisher, room - 1],
+            )?;
+        }
+        if had.is_some() {
+            conn.execute(
+                "UPDATE keeper_ties SET wrote=max(wrote,?3),took=max(took,?4),
+                expires_at=max(expires_at,?5) WHERE recipient_tag=?1 AND publisher_tag=?2",
+                params![recipient, publisher, wrote, !wrote, until],
+            )?;
             return Ok(());
         }
+        let total: i64 = conn.query_row("SELECT count(*) FROM keeper_ties", [], |r| r.get(0))?;
+        if total >= KNOWN_TOTAL {
+            // Whoever has the most gives up the weakest.
+            conn.execute(
+                "DELETE FROM keeper_ties WHERE (recipient_tag,publisher_tag)=
+                (SELECT recipient_tag,publisher_tag FROM keeper_ties WHERE recipient_tag=
+                (SELECT recipient_tag FROM keeper_ties GROUP BY 1 ORDER BY count(*) DESC LIMIT 1)
+                ORDER BY wrote,took,expires_at LIMIT 1)",
+                [],
+            )?;
+        }
         conn.execute(
-            "DELETE FROM keeper_known WHERE recipient_tag=?1 AND publisher_tag IN
-            (SELECT publisher_tag FROM keeper_known WHERE recipient_tag=?1
-            ORDER BY expires_at DESC LIMIT -1 OFFSET ?2)",
-            params![recipient, KNOWN_PER_PERSON - 1],
-        )?;
-        conn.execute(
-            "INSERT INTO keeper_known SELECT ?1,?2,?3
-            WHERE (SELECT count(*) FROM keeper_known)<?4",
-            params![recipient, publisher, until, KNOWN_TOTAL],
+            "INSERT INTO keeper_ties(recipient_tag,publisher_tag,wrote,took,since,expires_at)
+            VALUES(?1,?2,?3,?4,?5,?6)",
+            params![recipient, publisher, wrote, !wrote, now, until],
         )?;
         Ok(())
     }
@@ -333,7 +403,7 @@ impl KeeperStore {
         let mut total = 0;
         self.inner
             .conn
-            .execute("DELETE FROM keeper_known WHERE expires_at<=?1", [now])?;
+            .execute("DELETE FROM keeper_ties WHERE expires_at<=?1", [now])?;
         loop {
             self.bound_wal()?;
             let deleted = self.inner.conn.execute(
@@ -526,8 +596,8 @@ impl KeeperStore {
             entry,
         })?;
         let cost = Self::cost(&blob);
-        let known = self.is_known(&recipient, &publisher, now)?;
-        if !usage.fits(cost, known, &self.limits) {
+        let tie = self.tie(&recipient, &publisher, now)?;
+        if !usage.fits(cost, tie, &self.limits) {
             return Ok(ResponseBody::Rejected {
                 code: RejectCode::QuotaExceeded,
             });
@@ -544,6 +614,7 @@ impl KeeperStore {
         self.remember(
             &self.recipient_tag(&record.sender),
             &self.publisher_tag(&record.recipient),
+            Mark::Wrote,
             now,
         )?;
         tx.commit()?;
@@ -666,6 +737,7 @@ impl KeeperStore {
         self.remember(
             &self.recipient_tag(&ack.recipient),
             &self.publisher_tag(&ack.sender),
+            Mark::Took,
             now,
         )?;
         tx.commit()?;
