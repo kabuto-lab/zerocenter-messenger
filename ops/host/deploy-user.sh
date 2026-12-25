@@ -37,9 +37,15 @@ create)
     if [[ -f /root/.ssh/authorized_keys ]] && ssh-keygen -lf /root/.ssh/authorized_keys | grep -qF "$print"; then
         die 'root already uses this key. Make a separate one for deployment'
     fi
-    command -v sudo >/dev/null || die 'install sudo first: apt-get install sudo'
     printf 'user %s with key %s and full sudo\n' "$user" "$print"
+    command -v sudo >/dev/null || echo 'sudo is not installed here, it will be'
     [[ $apply == 1 ]] || { echo 'Nothing was changed. Add --apply to do it.'; exit 0; }
+    if ! command -v sudo >/dev/null; then # a bare Debian has none
+        { apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q sudo; } >/dev/null || die 'cannot install sudo'
+    fi
+    # Steps 2 and 3 are run by the new user, who has no copy of this file yet.
+    self=$(readlink -f -- "${BASH_SOURCE[0]}")
+    [[ $self == /usr/local/sbin/deploy-user.sh ]] || install -m 0755 -- "$self" /usr/local/sbin/deploy-user.sh
     getent passwd "$user" >/dev/null || useradd --create-home --shell /bin/bash "$user"
     install -d -m 0700 -o "$user" -g "$user" "/home/$user/.ssh"
     install -m 0600 -o "$user" -g "$user" "$pubkey" "$keys"

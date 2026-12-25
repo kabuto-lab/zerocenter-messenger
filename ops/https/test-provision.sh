@@ -175,6 +175,7 @@ publish none >/dev/null 2>&1 || fail 'publication on the primary'
 for name in me55/bootstrap/manifest.json assets/site-data.json; do for end in '' .sig; do
     curl -sk --resolve "$host:443:127.0.0.1" "https://$host/$name$end" | cmp - "$work/ops/bootstrap/manifest.json$end" || fail "$name$end differs"
 done; done
+rm -r "$saved" # the owner shreds the copy after the check from outside
 before=$(tree)
 bash "$https/provision-ingress.sh" "${primary[@]}" --apply >primary2.log 2>&1 || { tail -n 30 primary2.log; fail 'primary, second run'; }
 [[ $(tree) == "$before" && $(</etc/me55-edge/peer-id) == "$peer" ]] || fail 'second run of the primary changed something'

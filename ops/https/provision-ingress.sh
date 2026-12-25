@@ -83,7 +83,8 @@ step 'checks, nothing is changed'
 [[ -f $binary ]] || die "no such file: $binary"
 printf '%s  %s\n' "$binary_sha" "$binary" | sha256sum -c --status - || die 'the binary does not match --binary-sha256'
 [[ -f $site/index.html && -f $site/404.html ]] || die "$site needs index.html and 404.html"
-if [[ -n $restore ]]; then
+# The saved copy may be shredded already: with an identity in place it is not needed.
+if [[ -n $restore && ! ( -f $peer_file && -f $profile_dir/identity.json ) ]]; then
     [[ -s $restore/identity.json && -s $restore/dek.key ]] || die '--restore needs identity.json and dek.key'
     restore=$(readlink -f -- "$restore")
 fi
