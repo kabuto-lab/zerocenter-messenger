@@ -15,7 +15,7 @@ const state = {
   section:'chats',selected:null,detail:false,query:'',filter:'all',searchOpen:false,
   peer:'',contacts:[],groups:[],status:null,booting:true,error:'',historyError:'',
   world:savedTheme==='lumen'?'lumen':'orbit',themeMode:'builtin',customPack:null,pendingTheme:null,
-  reduced:preferences.get('motion','system')==='reduced',drafts:new Map(),histories:new Map(),
+  reduced:preferences.get('motion','system')==='reduced',drafts:new Map(),histories:new Map(),textRequests:new Map(),ownUpTo:new Map(),
   pending:new Set(),sendErrors:new Map(),reads:{},searchConversation:'',viewGeneration:0,loadSequence:new Map(),
   uiRevision:0,
   settingsPane:'profile',displayName:null,appInfo:null,transportError:'',safety:null,notified:new Map(), // displayName null: not read yet, '': not set
@@ -494,6 +494,7 @@ async function loadThread(key,older=false){
   if(generation!==state.viewGeneration||state.selected!==key||sequence!==state.loadSequence.get(key))return;
   const keepOlder=!older&&existing?.rows.length>60;
   const merged=older?[...rows,...(existing?.rows||[])]:keepOlder?[...existing.rows,...rows]:rows;
+  settleText(key,rows);
   const live=[...new Map(merged.map(m=>[m.id,m])).values()].filter(m=>m.expires_at==null||m.expires_at>Date.now()/1000);
   state.histories.set(key,{rows:live,hasOlder:keepOlder?existing.hasOlder:rows.length===60});
   state.historyError='';renderMessages(older?'older':!existing);
@@ -725,16 +726,35 @@ async function copyText(value){try{await navigator.clipboard.writeText(value);to
 async function sendMessage(){
   const chat=currentChat(),input=$('#message-input');if(!chat||!input||state.pending.has(chat.key))return;
   const content=input.value.trim();if(!content)return;
-  const key=chat.key,before=state.histories.get(key)?.rows.at(-1)?.id||0;
+  // The same text repeated after a lost answer keeps its number, and the node
+  // stores it only once.
+  const key=chat.key;let request=state.textRequests.get(key);
+  if(request?.content!==content){
+    request={content,id:requestNumber(),before:Math.max(state.ownUpTo.get(key)||0,state.histories.get(key)?.rows.at(-1)?.id||0)};
+    state.textRequests.set(key,request);
+  }
   state.drafts.set(key,input.value);state.pending.add(key);state.sendErrors.delete(key);updateSendButton();renderMessages();
   try{
-    await invoke(chat.group?'send_group_message':'send_message',chat.group?{groupId:chat.id,content}:{recipient:chat.id,content});
-    if(chat.group){const rows=await invoke('get_group_messages',{groupId:chat.id});if(!rows.some(m=>m.id>before&&m.is_own&&m.content===content))throw new Error('Локальное сохранение не подтверждено. Проверьте переписку перед повторной отправкой.');}
-    if(state.drafts.get(key)?.trim()===content)state.drafts.delete(key);
-    if(state.selected===key&&$('#message-input')?.value.trim()===content){$('#message-input').value='';$('#message-input').style.height='';}
+    const id=await invoke(chat.group?'send_group_message':'send_message',{...(chat.group?{groupId:chat.id}:{recipient:chat.id}),content,requestId:request.id});
+    if(chat.group){const rows=await invoke('get_group_messages',{groupId:chat.id});if(!settleText(key,rows)&&state.textRequests.get(key)===request)throw new Error('Локальное сохранение не подтверждено. Проверьте переписку перед повторной отправкой.');}
+    if(id)state.ownUpTo.set(key,Math.max(state.ownUpTo.get(key)||0,id));
+    textSent(key,request);
     await sync();
-  }catch(e){state.sendErrors.set(key,'Текст сохранён в поле ввода. '+humanError(e));}
+  }catch(e){if(state.textRequests.get(key)===request)state.sendErrors.set(key,'Текст сохранён в поле ввода. '+humanError(e));}
   finally{state.pending.delete(key);if(state.selected===key){updateSendButton();renderMessages(true);}}
+}
+function textSent(key,request){
+  const {content}=request,input=$('#message-input');
+  if(state.textRequests.get(key)===request)state.textRequests.delete(key);
+  if(state.drafts.get(key)?.trim()===content)state.drafts.delete(key);
+  if(state.selected===key&&input?.value.trim()===content){input.value='';input.style.height='';}
+}
+/** The history shows a text whose answer was lost: it is sent, and the same words again are a new message. */
+function settleText(key,rows){
+  const request=state.textRequests.get(key),row=request&&rows.find(m=>m.id>request.before&&m.is_own&&m.content===request.content);
+  if(!row)return false;
+  state.ownUpTo.set(key,Math.max(state.ownUpTo.get(key)||0,row.id));state.sendErrors.delete(key);
+  textSent(key,request);updateSendButton();return true;
 }
 function updateSendButton(){const b=$('.send-button');if(b)b.disabled=!$('#message-input')?.value.trim()||state.pending.has(state.selected);}
 function requestNumber(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');}

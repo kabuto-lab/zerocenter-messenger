@@ -1,5 +1,13 @@
 //! Node-side entry points for the atomic group delivery store.
 use super::*;
+use sha2::{Digest, Sha256};
+
+/// A text that was stored under a number of the interface.
+pub(super) struct TextRequest {
+    request: [u8; 16],
+    digest: [u8; 32],
+    row: Option<i64>,
+}
 
 impl P2PNode {
     pub(super) fn kick_group_deliveries(&mut self, swarm: &mut Swarm<Behaviour>) {
@@ -96,6 +104,33 @@ impl P2PNode {
         result?;
         self.kick_group_deliveries(swarm);
         Ok(())
+    }
+
+    /// Kept in memory only, like the numbers of groups: a page never outlives
+    /// its node. Only a hash of the text is kept.
+    pub(super) fn send_text_once(
+        &mut self, swarm: &mut Swarm<Behaviour>, request: [u8; 16], chat: crate::core::voice_api::VoiceChat, content: String,
+    ) -> Result<Option<i64>> {
+        use crate::core::voice_api::VoiceChat;
+        const REMEMBERED: usize = 256;
+        let mut digest = Sha256::new();
+        match &chat {
+            VoiceChat::Direct(peer) => { digest.update([0]); digest.update(Sha256::digest(peer.to_bytes())); }
+            VoiceChat::Group(group) => { digest.update([1]); digest.update(group); }
+        }
+        digest.update(content.as_bytes());
+        let digest: [u8; 32] = digest.finalize().into();
+        if let Some(known) = self.text_requests.iter().find(|known| known.request == request) {
+            anyhow::ensure!(known.digest == digest, "This request number belongs to another message");
+            return Ok(known.row);
+        }
+        let row = match chat {
+            VoiceChat::Direct(peer) => Some(self.try_send_or_queue(swarm, peer, content)?),
+            VoiceChat::Group(group) => { self.durable_group_send(swarm, group, &content)?; None }
+        };
+        if self.text_requests.len() == REMEMBERED { self.text_requests.pop_front(); }
+        self.text_requests.push_back(TextRequest { request, digest, row });
+        Ok(row)
     }
 
     /// Kept in memory only. After a restart of the node the page finds the group
