@@ -19,6 +19,8 @@
 # that runs on the same system. An ALARM means: reinstall, do not clean.
 set -u
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# bash keeps very long here-strings in a file for a moment: in memory, not on the disk.
+export TMPDIR=/dev/shm
 
 main() {
 local -a good_sha=() good_keys=()
@@ -213,6 +215,12 @@ while IFS= read -r file; do
     esac
 done < <(find /tmp /var/tmp /dev/shm -xdev -type f -perm /111 -size +0 2>/dev/null | head -200)
 while IFS= read -r file; do check "hidden folder in a temporary folder: $file"; done < <(find /tmp /var/tmp /dev/shm -xdev -mindepth 1 -maxdepth 3 -name '.*' ! -name .X11-unix ! -name .ICE-unix ! -name .font-unix ! -name .XIM-unix ! -name .Test-unix ! -name '.X*-lock' 2>/dev/null | head -20)
+# The relay writes only data to its own folder. A program there was put by somebody else.
+while IFS= read -r file; do
+    case $(head -c4 "$file" 2>/dev/null | tr -d '\0' | tr -c '[:print:]' .) in
+    .ELF | '#!'*) alarm "program in the data folder of the relay: $file" ;;
+    esac
+done < <(find /var/lib/me55* -xdev -type f -size +0 2>/dev/null | head -500)
 for file in /tmp/.sys /tmp/stop/run.sh; do [[ ! -e $file ]] || alarm "file known from the break-in of 45: $file"; done
 
 step 'ME55'

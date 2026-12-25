@@ -193,13 +193,13 @@ ssh -i $K46 $S46 "${R46}bash me55/ops/https/provision-ingress.sh --primary $V --
 Повторять безопасно, готовое пропускается. Ошибку в nginx скрипт откатывает сам.
 Откат: `ssh -i $K46 $S46 "${R46}systemctl disable --now me55-edge"`. Вернуть старую систему: снимок из 3.4.
 
-**3.11 [меняет]** Только вариант А, когда сработал 3.12. Стереть копию ключа с сервера:
+**3.11 [чтение]** Проверка снаружи: часть 7, шаги 7.5 и 7.6, для обоих адресов: `/me55/transport/v1` и `/live/updates`.
+
+**3.12 [меняет]** Только вариант А, когда сошёлся 3.11. Стереть копию ключа с сервера:
 ```powershell
 ssh -i $K46 $S46 'find profile me55-46-profile.tgz -type f -exec shred -u {} +'
 ```
 Должно быть: ничего не напечатано. Отката нет, твоя копия из 3.2 остаётся.
-
-**3.12 [чтение]** Проверка снаружи: часть 7, шаги 7.6 и 7.7, для обоих адресов: `/me55/transport/v1` и `/live/updates`.
 
 **3.13** Дальше часть 4. В варианте Б без неё уже выпущенные программы новый узел не найдут.
 
@@ -209,7 +209,7 @@ ssh -i $K46 $S46 'find profile me55-46-profile.tgz -type f -exec shred -u {} +'
 Сайт этоии.рф возвращай, когда ME55 работает. Лучше на другой сервер: чужое приложение рядом с узлом и есть самый
 вероятный путь взлома. Если всё же сюда: в его блок `server` с `listen 443` добавь две строки
 `include /etc/nginx/snippets/me55-transport.conf;` и `include /etc/nginx/snippets/me55-bootstrap.conf;`, а наш файл
-`/etc/nginx/sites-enabled/me55-edge.conf` убери. Потом снова 7.6 и 7.7.
+`/etc/nginx/sites-enabled/me55-edge.conf` убери. Потом снова 7.5 и 7.6.
 
 ---
 
@@ -300,7 +300,7 @@ $H2='<INGRESS2_HOST>'; $IP2='<INGRESS2_IP>'; $K2='ПУТЬ_К_КЛЮЧУ'; $S2="
 
 **5.5 [меняет]** Отдельный вход для работ: часть 9 целиком, с `$K2`, `$S2`. Дальше `$S2="deploy@$IP2"; $R2='sudo '`.
 
-**5.6** Поменяй тексты и цвета в `ops/https/cover-site` под свой домен (`index.html` и `404.html` обязательны), сохрани в git, повтори 0.3.
+**5.6** Поменяй тексты и цвета в `ops/https/cover-site` под свой домен (`index.html` и `404.html` обязательны), сохрани в git у себя (без push: домен и тексты второго входа публичными быть не должны), повтори 0.3.
 Две одинаковые обложки сами становятся приметой.
 
 **5.7 [меняет]** Передать файлы:
@@ -317,7 +317,11 @@ ssh -i $K2 $S2 'tar -xzvf me55-ops.tgz'
 ```powershell
 ssh -i $K2 $S2 "${R2}bash me55/ops/https/provision-ingress.sh --host $H2 --path $P2 --acme-email MAIL --binary ME55-linux --binary-sha256 $SHA"
 ```
-Должно быть: `Nothing was changed`, нет `STOP`. Затем та же команда с `--apply` в конце. Второе окно SSH держи открытым.
+Должно быть: `Nothing was changed`, нет `STOP`. Откат: не нужен.
+Теперь то же с `--apply`. Второе окно SSH держи открытым.
+```powershell
+ssh -i $K2 $S2 "${R2}bash me55/ops/https/provision-ingress.sh --host $H2 --path $P2 --acme-email MAIL --binary ME55-linux --binary-sha256 $SHA --apply"
+```
 Должно быть: `READY` и блок с новым PeerId для списка узлов. Сохрани его.
 Откат: `ssh -i $K2 $S2 "${R2}systemctl disable --now me55-edge nginx"`.
 
@@ -397,9 +401,13 @@ $urls="https://$H46/me55/bootstrap/manifest.json"; $cmd="& '$W\check-expiry.ps1'
 
 **6.5** Сертификаты продлевает certbot сам. Проверка на каждом сервере [чтение]:
 ```powershell
-ssh -i $K46 $S46 "${R46}certbot renew --dry-run && systemctl is-enabled certbot.timer"
+ssh -i $K46 $S46 "${R46}certbot renew --dry-run"
 ```
-Должно быть: `success`, `enabled`. Предупреждение о сертификате из 6.3 значит, что автопродление сломалось: эта же команда покажет причину.
+Должно быть: `success`.
+```powershell
+ssh -i $K46 $S46 "systemctl is-enabled certbot.timer"
+```
+Должно быть: `enabled`. Предупреждение о сертификате из 6.3 значит, что автопродление сломалось: эта же команда покажет причину.
 
 ---
 
@@ -432,13 +440,13 @@ ssh -i $K46 $S46 'bash me55/ops/https/hide-path-46.sh --apply'
 ```
 Должно быть: `test is successful`, `DONE`. При ошибке скрипт сам возвращает прежние файлы. Откат: **откат 7**.
 
-**7.6 [чтение]** Снаружи:
+**7.5 [чтение]** Снаружи:
 ```powershell
 powershell -ExecutionPolicy Bypass -File ops\https\check-camouflage.ps1 -HostName $H46 -Path /me55/transport/v1 -ConnectTo $IP46 -Closed 19443
 ```
 Должно быть: `ИТОГ: адрес неотличим от несуществующей страницы`. Откат: **откат 7**.
 
-**7.7** Уже выпущенная программа "Через веб": сообщение и отметка о доставке. Сайт этоии.рф: вход и главная как раньше. Не так: **откат 7**.
+**7.6** Уже выпущенная программа "Через веб": сообщение и отметка о доставке. Сайт этоии.рф: вход и главная как раньше. Не так: **откат 7**.
 
 **Откат 7:**
 ```powershell
@@ -477,7 +485,7 @@ ssh -i $K46 $S46 "bash me55/ops/bootstrap/rollback-keeper.sh ПАПКА_BACKUP"
 ```
 Должно быть: `Nothing was changed`, затем с `--apply`: `DONE`.
 
-**8.4** Повтори 7.6 и 7.7.
+**8.4** Повтори 7.5 и 7.6.
 
 ---
 
@@ -517,7 +525,7 @@ ssh -i $KD "deploy@$IP2" 'sudo deploy-user.sh --close-root --apply'
 ```powershell
 ssh -i $KD "deploy@$IP2" 'sudo deploy-user.sh --confirm'
 ```
-Должно быть: `Root login over SSH stays off`. Откат: `ssh -i $KD "deploy@$IP2" 'sudo rm /etc/ssh/sshd_config.d/00-me55.conf && sudo systemctl reload ssh'`.
+Должно быть: `Root login over SSH stays off`. Откат: `ssh -i $KD "deploy@$IP2" 'sudo rm /etc/ssh/sshd_config.d/00-me55.conf'`, затем `ssh -i $KD "deploy@$IP2" 'sudo systemctl reload ssh'`.
 Дальше `$K2=$KD; $S2="deploy@$IP2"; $R2='sudo '`.
 
 ---
