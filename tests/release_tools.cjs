@@ -142,6 +142,8 @@ try {
       assert.ok(!/secrets\s*[.[]|pull_request_target|contents:\s*write|id-token/.test(text), name);
       assert.equal(uses.filter(use => use.startsWith('actions/checkout@')).length, text.match(/persist-credentials: false/g).length, name);
       assert.ok(text.includes(`RUST_VERSION: "${pins.rust}"`) && text.includes(`TAURI_CLI_VERSION: "${pins.tauriCli}"`) && text.includes(`NDK_VERSION: "${pins.ndk}"`), name);
+      // The minimal profile has no rustfmt, and the bindings of BoringSSL need it (see env.ps1).
+      assert.equal(text.match(/components: (?:clippy, )?rustfmt$/gm)?.length, uses.filter(use => use.startsWith('dtolnay/rust-toolchain@')).length, name);
     }
     assert.ok(!/pull_request|branches/.test(fs.readFileSync(path.join(directory, 'release.yml'), 'utf8').split('\njobs:')[0].replace(/^#.*$/mg, '')));
     assert.match(fs.readFileSync(path.join(root, 'release/libclang.txt'), 'utf8'), /^libclang==18\.1\.1 --hash=sha256:[0-9a-f]{64}\s*$/m);

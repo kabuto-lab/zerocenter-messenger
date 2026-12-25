@@ -6,7 +6,8 @@ Prepares the current PowerShell session to build with `--features browser-tls`
   . vendor/libp2p-websocket/build/env.ps1 -Android        # + Android (NDK r27)
 
 Nothing is installed or downloaded. Required: Visual Studio C++ tools, CMake and
-Ninja (both come with them), NASM, libclang (LLVM or `pip install libclang`), git.
+Ninja (both come with them), NASM, libclang (LLVM or `pip install libclang`), git,
+rustfmt of the toolchain in use (`rustup component add rustfmt`).
 Pass -Nasm / -LibClang when they are not found automatically.
 #>
 param(
@@ -39,6 +40,18 @@ if (-not $env:LIBCLANG_PATH) { throw 'libclang.dll not found: pass -LibClang <di
 foreach ($tool in 'nasm', 'ninja', 'cmake', 'git') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool not found in PATH (NASM can be given as -Nasm <directory>)." }
 }
+# Without rustfmt bindgen only warns and writes the bindings in one line. boring-sys
+# looks for "ERR_LIB_SSL:" there, does not find it and assumes `_bindgen_ty_1`. For
+# ARM64 that is right by chance; for x86_64 Android the build ends with
+# "unresolved import `_bindgen_ty_1`". rustup installs no rustfmt with the minimal
+# profile, and its rustfmt.exe exists even then, so it has to be run.
+$rustfmt = if ($env:RUSTFMT) { $env:RUSTFMT } else { 'rustfmt' }
+$works = $false
+if (Get-Command $rustfmt -ErrorAction SilentlyContinue) {
+    & $rustfmt --version 2>$null | Out-Null
+    $works = $LASTEXITCODE -eq 0
+}
+if (-not $works) { throw 'rustfmt does not run, and without it the BoringSSL bindings come out broken. Install it: rustup component add rustfmt' }
 $env:CMAKE_GENERATOR = 'Ninja'
 if ($Android) {
     if (-not $Ndk -or -not (Test-Path -LiteralPath $Ndk)) { throw 'Android NDK not found: pass -Ndk or set ANDROID_NDK_HOME.' }
