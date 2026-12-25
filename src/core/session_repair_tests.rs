@@ -1,5 +1,6 @@
-use super::pending_delivery_tests::established_pair;
+use super::pending_delivery_tests::{cache_prekey, established_pair, node_with};
 use super::*;
+use crate::crypto::keyring::{IdentityKeyStore, SecretKey};
 use crate::crypto::ratchet::EstablishmentSuite;
 use crate::protocol::session_repair::{nonce, RepairBody as B, RepairContext, RepairFrame as F};
 
@@ -682,4 +683,96 @@ async fn a_repair_lost_with_a_failed_dial_resumes_on_connection_and_releases_mes
     let store = f.lower.message_store.as_ref().unwrap();
     assert!(store.pending_repair(&upper.to_bytes()).unwrap().is_none());
     assert_eq!(one(message), 0);
+}
+
+struct FixedKeys;
+impl crate::storage::backup::ProfileKeys for FixedKeys {
+    fn dek(&self, _: &str, _: &std::path::Path) -> Result<Option<SecretKey>> {
+        Ok(Some(SecretKey::new([0; 32])))
+    }
+    fn create_dek(&self, _: &str, _: &std::path::Path) -> Result<SecretKey> {
+        Ok(SecretKey::new([0; 32]))
+    }
+    fn identity(&self, _: &str, _: &std::path::Path) -> Box<dyn IdentityKeyStore> {
+        Box::new(NoKey)
+    }
+    fn seals(&self) -> bool {
+        false
+    }
+}
+struct NoKey;
+impl IdentityKeyStore for NoKey {
+    fn load(&self) -> Result<Option<SecretKey>> {
+        Ok(None)
+    }
+    fn create(&self) -> Result<SecretKey> {
+        anyhow::bail!("not sealed in this test")
+    }
+}
+
+/// The copy has no receipts of messages. The first message of a conversation can
+/// be opened without a session, with the signed prekey that the copy does keep, so
+/// a keeper that offers it again must not make a second message of it.
+#[tokio::test]
+async fn the_same_first_message_after_a_restore_is_not_received_twice() {
+    let (_ad, mut a) = node_with(Default::default()).await;
+    let (bd, mut b) = node_with(Default::default()).await;
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    b.identity.save(&b._profile_lock).unwrap();
+    cache_prekey(&a, &b.identity);
+    cache_prekey(&b, &a.identity);
+    let hello = a.try_encrypt_offline(bp, "only once").unwrap();
+    let mut swarm = b.swarm.take().unwrap();
+    assert!(b.process_incoming_dm(&mut swarm, ap, &hello).is_applied());
+
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("copy.me55backup");
+    let service = crate::storage::backup::Service::for_test(&FixedKeys);
+    let password = "correct horse battery";
+    service
+        .create(bd.path(), &file, password, false, false)
+        .unwrap();
+    drop((swarm, b));
+    let home = place.path().join("restored");
+    service.restore(&home, &file, password, false).unwrap();
+    let lock = ProfileLock::acquire(&home).unwrap();
+    crate::storage::backup::finish_restore(&lock).unwrap();
+    let identity = Identity::load_or_create(&lock).unwrap();
+    assert_eq!(identity.peer_id(), bp);
+    let mut config = a.config.clone();
+    config.data_dir = home;
+    let source = crate::crypto::keyring::DekSource::Ephemeral;
+    let mut b = P2PNode::new(config, identity, [0; 32], source, lock)
+        .await
+        .unwrap();
+    b.start().await.unwrap();
+    let mut swarm = b.swarm.take().unwrap();
+    let texts = |node: &P2PNode| {
+        let store = node.message_store.as_ref().unwrap();
+        let all = store.get_conversation(&bp.to_bytes(), &ap.to_bytes(), 50);
+        all.unwrap().len()
+    };
+    assert_eq!(texts(&b), 1);
+    assert!(!b.process_incoming_dm(&mut swarm, ap, &hello).is_applied());
+    assert_eq!(texts(&b), 1);
+
+    // Nor after the conversation has been repaired and goes on.
+    let store = b.message_store.as_ref().unwrap();
+    let waiting = store.pending_repair(&ap.to_bytes()).unwrap().unwrap();
+    let mut frame = Some(waiting.outgoing.clone());
+    // Which side leads depends on the random identities.
+    for step in 0..8 {
+        let Some(sent) = frame.take() else { break };
+        frame = if step % 2 == 0 {
+            a.process_session_repair(bp, &sent).unwrap()
+        } else {
+            b.process_session_repair(ap, &sent).unwrap()
+        };
+    }
+    assert!(frame.is_none() && b.sessions.contains_key(&ap));
+    assert!(!b.process_incoming_dm(&mut swarm, ap, &hello).is_applied());
+    assert_eq!(texts(&b), 1);
+    let next = a.try_encrypt_offline(bp, "goes on").unwrap();
+    assert!(b.process_incoming_dm(&mut swarm, ap, &next).is_applied());
+    assert_eq!(texts(&b), 2);
 }
