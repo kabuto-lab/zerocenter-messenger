@@ -2,9 +2,10 @@
 //!
 //! The first start seals `identity.json` with a key of Windows, and versions
 //! before 1.0.0 cannot read it any more. They cannot make a backup either, so
-//! this asks before anything is changed and offers a plain copy of the folder.
-use crate::core::{identity, protect_identity_file, start_failure, ProfileLock};
-use std::io;
+//! this asks before anything is changed and offers a copy they can open. The copy
+//! is not the folder as it is: sessions put back to work would repeat their keys.
+use crate::core::{identity, start_failure, ProfileLock};
+use crate::storage::backup::{copy_for_older, Outcome};
 use std::path::{Path, PathBuf};
 use tracing::{error, info};
 
@@ -18,17 +19,22 @@ enum Answer {
 /// Returns false when the person chose to close, or the copy failed: then the
 /// profile is as it was.
 pub(crate) fn allow_upgrade(profile: &ProfileLock) -> bool {
-    allow_with(profile.directory(), ask, tell)
+    allow_with(profile.directory(), copy_for_older, ask, tell)
 }
 
-fn allow_with(folder: &Path, ask: impl Fn(&str) -> Answer, tell: impl Fn(&str)) -> bool {
-    if !made_by_older(folder) {
+fn allow_with(
+    folder: &Path,
+    copy: impl Fn(&Path, &Path) -> Outcome<()>,
+    ask: impl Fn(&str) -> Answer,
+    tell: impl Fn(&str),
+) -> bool {
+    if !identity::would_be_sealed(folder) {
         return true;
     }
     match ask(QUESTION) {
         Answer::Open => true,
         Answer::Close => false,
-        Answer::Copy => match copy_beside(folder) {
+        Answer::Copy => match copy_beside(folder, copy) {
             Ok(copy) => {
                 info!("Copied the profile of an older version");
                 tell(&copied_text(&copy));
@@ -36,7 +42,10 @@ fn allow_with(folder: &Path, ask: impl Fn(&str) -> Answer, tell: impl Fn(&str)) 
             }
             Err(problem) => {
                 error!("Profile copy: {problem}");
-                let reason = start_failure::classify(&problem.into());
+                let reason = match problem.code() {
+                    code @ ("disk_full" | "key_store_unavailable") => code,
+                    _ => start_failure::classify(&problem.into()),
+                };
                 tell(&format!(
                     "Копию сделать не удалось. {}\n\nПрофиль не изменён, ME55 закроется.",
                     start_failure::user_text(reason)
@@ -45,14 +54,6 @@ fn allow_with(folder: &Path, ask: impl Fn(&str) -> Answer, tell: impl Fn(&str)) 
             }
         },
     }
-}
-
-/// An identity that can be read and is still open. A new profile has none, a
-/// damaged one is for the start itself to report.
-fn made_by_older(folder: &Path) -> bool {
-    identity::SEALING_ENABLED
-        && identity::peer_id_on_disk(folder).is_some()
-        && !identity::sealed_on_disk(folder)
 }
 
 const QUESTION: &str = "Этот профиль сделан старой версией ME55. Сейчас новая версия закроет вашу личность ключом Windows, и старая этот профиль больше не откроет.\n\n\
@@ -65,7 +66,8 @@ fn copied_text(copy: &Path) -> String {
     let (profile, place) = (name(copy), copy.parent().map(name).unwrap_or_default());
     format!(
         "Копия готова:\n%LOCALAPPDATA%\\{place}\\{profile}\n\n\
-Чтобы вернуться на старую версию, закройте ME55, уберите из папки %LOCALAPPDATA%\\ME55 папку {profile} и положите на её место эту копию. Новых сообщений в копии не будет.\n\n\
+Чтобы вернуться на старую версию, закройте ME55, уберите из папки %LOCALAPPDATA%\\ME55 папку {profile} и положите на её место эту копию. Убранную папку в работу больше не возвращайте.\n\n\
+В копии личность, контакты, группы и переписка до этой минуты. Ключи бесед старая версия согласует с собеседниками заново, на это нужно, чтобы вы оба были в сети.\n\n\
 Копия подходит только для этого компьютера, и личность в ней не закрыта ключом. Когда убедитесь, что новая версия работает, удалите её. На случай поломки сделайте в настройках резервную копию под паролем."
     )
 }
@@ -78,8 +80,8 @@ fn name(folder: &Path) -> String {
 /// one more profile of the same person, and a restore refuses to make a second one.
 /// The caller owns the profile, so nothing is writing to it. The profile's name
 /// appears only when the copy is complete.
-fn copy_beside(folder: &Path) -> io::Result<PathBuf> {
-    let home = folder.parent().ok_or(io::ErrorKind::NotFound)?;
+fn copy_beside(folder: &Path, copy: impl Fn(&Path, &Path) -> Outcome<()>) -> Outcome<PathBuf> {
+    let home = folder.parent().ok_or(std::io::Error::from(std::io::ErrorKind::NotFound))?;
     let base = format!("{}-before-1.0.0", name(home));
     let target = (1..)
         .map(|n| home.with_file_name(if n == 1 { base.clone() } else { format!("{base}-{n}") }))
@@ -92,30 +94,12 @@ fn copy_beside(folder: &Path) -> io::Result<PathBuf> {
     if partial.exists() {
         std::fs::remove_dir_all(&partial)?; // of a copy that was interrupted
     }
-    let copied = copy_folder(folder, &partial).and_then(|()| std::fs::rename(&partial, &target));
+    let copied = copy(folder, &partial).and_then(|()| Ok(std::fs::rename(&partial, &target)?));
     if copied.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
         let _ = std::fs::remove_dir(place); // only if empty
     }
     copied.map(|()| target)
-}
-
-fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::create_dir(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let (kind, target) = (entry.file_type()?, to.join(entry.file_name()));
-        if kind.is_dir() {
-            copy_folder(&entry.path(), &target)?;
-        } else if kind.is_file() && entry.file_name() != ".me55.lock" {
-            std::fs::copy(entry.path(), &target)?;
-            if entry.file_name() == "identity.json" {
-                protect_identity_file(&target).map_err(io::Error::other)?;
-            }
-            std::fs::OpenOptions::new().write(true).open(&target)?.sync_all()?;
-        }
-    }
-    Ok(())
 }
 
 #[link(name = "user32")]
@@ -151,7 +135,36 @@ fn tell(text: &str) {
 mod tests {
     use super::*;
     use crate::core::Identity;
+    use crate::crypto::keyring::{IdentityKeyStore, SecretKey};
+    use crate::storage::backup::{ProfileKeys, Service};
+    use crate::storage::MessageStore;
     use std::cell::RefCell;
+
+    /// The database key of every profile here; the real key store is not touched.
+    struct Keys;
+    impl ProfileKeys for Keys {
+        fn dek(&self, _: &str, _: &Path) -> anyhow::Result<Option<SecretKey>> {
+            Ok(Some(SecretKey::new([7; 32])))
+        }
+        fn create_dek(&self, _: &str, _: &Path) -> anyhow::Result<SecretKey> {
+            anyhow::bail!("a copy creates no keys")
+        }
+        fn identity(&self, _: &str, _: &Path) -> Box<dyn IdentityKeyStore> {
+            Box::new(NoKey)
+        }
+    }
+    struct NoKey;
+    impl IdentityKeyStore for NoKey {
+        fn load(&self) -> anyhow::Result<Option<SecretKey>> {
+            Ok(None)
+        }
+        fn create(&self) -> anyhow::Result<SecretKey> {
+            anyhow::bail!("a copy creates no keys")
+        }
+    }
+    fn copy(from: &Path, to: &Path) -> Outcome<()> {
+        Service::for_test(&Keys).copy_for_older(from, to)
+    }
 
     /// An open identity, as every version before 1.0.0 wrote it.
     fn old_profile() -> (tempfile::TempDir, PathBuf) {
@@ -159,9 +172,8 @@ mod tests {
         let folder = place.path().join("ME55").join("main");
         let lock = ProfileLock::acquire(&folder).unwrap();
         Identity::load_or_create(&lock).unwrap();
-        std::fs::write(folder.join("messages.db"), "history").unwrap();
-        std::fs::create_dir(folder.join("inner")).unwrap();
-        std::fs::write(folder.join("inner/file"), "inner").unwrap();
+        let store = MessageStore::open(&folder, [7; 32]).unwrap();
+        store.add_contact(&[1; 38], &[2; 32], Some("Bob")).unwrap();
         (place, folder)
     }
     fn names(place: &Path) -> Vec<String> {
@@ -176,20 +188,18 @@ mod tests {
         let (place, folder) = old_profile();
         let _held = ProfileLock::acquire(&folder).unwrap(); // as in a real start
         let told = RefCell::new(String::new());
-        assert!(allow_with(&folder, |_| Answer::Copy, |text| *told.borrow_mut() = text.into()));
-        let copy = place.path().join("ME55-before-1.0.0").join("main");
-        for file in ["identity.json", "messages.db", "inner/file"] {
-            let read = |folder: &Path| std::fs::read(folder.join(file)).unwrap();
-            assert_eq!(read(&folder), read(&copy), "{file}");
-        }
-        assert!(!copy.join(".me55.lock").exists());
+        assert!(allow_with(&folder, copy, |_| Answer::Copy, |text| *told.borrow_mut() = text.into()));
+        let made = place.path().join("ME55-before-1.0.0").join("main");
+        assert_eq!(names(&made), ["identity.json", "messages.db"]);
         assert!(told.borrow().contains("%LOCALAPPDATA%\\ME55-before-1.0.0\\main"));
         // The copy opens and is the same person.
-        let lock = ProfileLock::acquire(&copy).unwrap();
+        let lock = ProfileLock::acquire(&made).unwrap();
         let again = Identity::load_or_create(&lock).unwrap();
         assert_eq!(Some(again.peer_id()), identity::peer_id_on_disk(&folder));
+        let contacts = MessageStore::open(&made, [7; 32]).unwrap().get_contacts().unwrap();
+        assert_eq!(contacts[0].2.as_deref(), Some("Bob"));
 
-        assert!(allow_with(&folder, |_| Answer::Copy, |_| ()));
+        assert!(allow_with(&folder, copy, |_| Answer::Copy, |_| ()));
         assert_eq!(names(place.path()), ["ME55", "ME55-before-1.0.0", "ME55-before-1.0.0-2"]);
     }
 
@@ -197,8 +207,8 @@ mod tests {
     fn closing_and_opening_without_a_copy_change_nothing() {
         let (place, folder) = old_profile();
         let before = std::fs::read(folder.join("identity.json")).unwrap();
-        assert!(!allow_with(&folder, |_| Answer::Close, |_| ()));
-        assert!(allow_with(&folder, |_| Answer::Open, |_| ()));
+        assert!(!allow_with(&folder, copy, |_| Answer::Close, |_| ()));
+        assert!(allow_with(&folder, copy, |_| Answer::Open, |_| ()));
         assert_eq!(std::fs::read(folder.join("identity.json")).unwrap(), before);
         assert_eq!(names(place.path()), ["ME55"]);
     }
@@ -210,7 +220,7 @@ mod tests {
         let mut alone = std::fs::OpenOptions::new();
         let _held = alone.read(true).share_mode(0).open(folder.join("messages.db")).unwrap();
         let told = RefCell::new(String::new());
-        assert!(!allow_with(&folder, |_| Answer::Copy, |text| *told.borrow_mut() = text.into()));
+        assert!(!allow_with(&folder, copy, |_| Answer::Copy, |text| *told.borrow_mut() = text.into()));
         assert!(told.borrow().contains("Профиль не изменён"));
         assert_eq!(names(place.path()), ["ME55"]);
     }
@@ -219,11 +229,11 @@ mod tests {
     fn new_sealed_and_damaged_profiles_are_not_asked_about() {
         let place = tempfile::tempdir().unwrap();
         let never = |_: &str| -> Answer { panic!("asked") };
-        assert!(allow_with(place.path(), never, |_| ()));
+        assert!(allow_with(place.path(), copy, never, |_| ()));
         let path = place.path().join("identity.json");
         std::fs::write(&path, "{").unwrap();
-        assert!(allow_with(place.path(), never, |_| ()));
+        assert!(allow_with(place.path(), copy, never, |_| ()));
         std::fs::write(&path, r#"{"format":"ME55-identity-sealed","version":1}"#).unwrap();
-        assert!(allow_with(place.path(), never, |_| ()));
+        assert!(allow_with(place.path(), copy, never, |_| ()));
     }
 }

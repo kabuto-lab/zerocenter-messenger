@@ -15,7 +15,7 @@ mod prekey_lifecycle;
 use prekey_lifecycle::{PrekeyLifetime, RetainedPrekey, RetainedPrekeyFile};
 #[path = "identity_seal.rs"]
 mod seal;
-pub(crate) use seal::{peer_id_on_disk, sealed_on_disk};
+pub(crate) use seal::{peer_id_on_disk, sealed_on_disk, would_be_sealed};
 pub use seal::SEALING_ENABLED;
 use seal::{HeldKey, SealedIdentity};
 

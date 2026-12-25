@@ -26,6 +26,7 @@ pub const BACKUP_ENABLED: bool = cfg!(feature = "profile-backup");
 
 const JOURNAL: &str = "restore.json";
 const STATE: &str = "backup-state.json";
+const TRANSPORT_SETTINGS: &str = "transport-settings.json";
 const STAGING: &str = ".restore-";
 const SCRATCH: &str = ".backup-";
 /// Everything that belongs to one identity. The identity is last: until it is
@@ -217,6 +218,14 @@ pub fn backup_restore(
 ) -> Outcome<RestoreStarted> {
     enabled()?;
     Service::system().restore(directory, path, password, set_aside_unreadable)
+}
+
+/// Make `target`, a profile for a version that cannot read a sealed identity.
+/// It carries what a backup carries, so that putting it to work later repeats no
+/// key; see `backup_rows.rs`. `directory` is only read, the caller holds its lock.
+/// `target` keeps the name of the profile: the database key is found by it.
+pub fn copy_for_older(directory: &Path, target: &Path) -> Outcome<()> {
+    Service::system().copy_for_older(directory, target)
 }
 
 fn enabled() -> Outcome<()> {
@@ -517,6 +526,49 @@ impl<'a> Service<'a> {
             peer_id: peer,
             restart_required: true,
         })
+    }
+
+    /// See [`copy_for_older`].
+    pub fn copy_for_older(&self, directory: &Path, target: &Path) -> Outcome<()> {
+        let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let name = profile_name(directory);
+        std::fs::create_dir(target)?;
+        if directory.join("messages.db").exists() {
+            let dek = self
+                .keys
+                .dek(&name, directory)
+                .map_err(no_store)?
+                .ok_or_else(|| fail("profile_not_ready", "no lasting database key"))?;
+            // Opening a database may roll back its journal and update the schema,
+            // so that happens to a copy of the files. The rows then go into a new
+            // database: a cleaned one could keep the old keys in its free pages.
+            let raw = Scratch::new(target, SCRATCH)?;
+            for file in ["messages.db", "messages.db-wal", "messages.db-journal"] {
+                if directory.join(file).exists() {
+                    std::fs::copy(directory.join(file), raw.0.join(file))?;
+                }
+            }
+            let old = MessageStore::open(&raw.0, *dek)?;
+            let skipped =
+                MessageStore::open(target, *dek)?.backup_import_store(unix_now(), &old)?;
+            if skipped > 0 {
+                tracing::warn!("{skipped} unreadable rows are not in the copy of the profile");
+            }
+            drop(old);
+            std::fs::remove_dir_all(&raw.0)?;
+        }
+        if directory.join(TRANSPORT_SETTINGS).exists() {
+            std::fs::copy(
+                directory.join(TRANSPORT_SETTINGS),
+                target.join(TRANSPORT_SETTINGS),
+            )?;
+        }
+        let (_, document) = Identity::export(directory, &*self.keys.identity(&name, directory))?;
+        let lock = ProfileLock::acquire(target)?;
+        Identity::from_backup(&document, None)?.save(&lock)?;
+        drop(lock);
+        std::fs::remove_file(target.join(".me55.lock"))?;
+        Ok(())
     }
 }
 

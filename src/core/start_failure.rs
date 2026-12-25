@@ -10,6 +10,7 @@ pub const UNKNOWN: &str = "unknown";
 /// Text that identifies a failure, and its code. Order matters: first match wins.
 /// `tests` below produce the real errors, so a reworded message fails there.
 const MESSAGES: &[(&str, &str)] = &[
+    ("--seal-old-profile", "old_profile"),
     ("profile is already in use", "profile_in_use"),
     ("was created by a newer client", "database_newer"),
     ("identity prekey format is newer", "identity_newer"),
@@ -66,6 +67,7 @@ pub fn user_text(code: &str) -> &'static str {
         "database_newer" => "Переписка уже обновлена более новой версией ME55. Установите последнюю версию.",
         "identity_newer" => "Профиль создан более новой версией ME55. Установите последнюю версию.",
         "database_key_mismatch" => "Ключ в хранилище системы не подходит к переписке этого профиля. Не удаляйте папку профиля.",
+        "old_profile" => "Профиль сделан старой версией ME55. Откройте его один раз обычным запуском с окном.",
         "identity_missing" => "В профиле есть переписка, но нет файла личности. Восстановите профиль из резервной копии. Не удаляйте папку профиля.",
         "identity_damaged" => "Файл личности повреждён. Восстановите профиль из резервной копии. Не удаляйте папку профиля.",
         "identity_key_missing" => "Ключ личности пропал из хранилища системы. Личность можно вернуть из резервной копии. Не удаляйте папку профиля.",

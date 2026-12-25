@@ -415,6 +415,125 @@ fn no_secret_that_encrypts_is_in_the_plaintext_of_the_copy() {
     }
 }
 
+fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| !path.ends_with(".me55.lock"))
+        .map(|path| (file_name(&path), std::fs::read(path).unwrap()))
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_copy_for_an_older_version_takes_only_what_is_allowed_and_changes_nothing() {
+    let old = used();
+    let (from, to) = (old.computer.dir("old"), old.computer.dir(".old.tmp"));
+    std::fs::write(from.join("transport-settings.json"), "{}").unwrap();
+    std::fs::write(from.join("messages.db.before-something"), "stray").unwrap();
+    let db = raw(&from);
+    db.execute_batch(
+        "CREATE TABLE of_a_later_version(state TEXT);
+         INSERT INTO of_a_later_version VALUES('state of a later version');",
+    )
+    .unwrap();
+    // As they lie in the file: every one of them is found there before the copy.
+    let mut secrets = vec![b"state of a later version".to_vec()];
+    for (column, table) in [
+        ("state_blob", "ratchet_sessions"),
+        ("state_blob", "my_sender_keys"),
+        ("x25519_priv", "my_otpks"),
+        ("ciphertext", "outbox"),
+    ] {
+        let sql = format!("SELECT {column} FROM {table} LIMIT 1");
+        let mut blob: Vec<u8> = db.query_row(&sql, [], |r| r.get(0)).unwrap();
+        blob.truncate(40);
+        secrets.push(blob);
+    }
+    drop(db);
+    // A power cut in the middle of a change: the file alone is not consistent.
+    let live = raw(&from);
+    live.execute_batch(
+        "PRAGMA cache_size=1; PRAGMA cache_spill=1; BEGIN IMMEDIATE;
+         UPDATE messages SET ciphertext=randomblob(9000); UPDATE contacts SET alias='half';",
+    )
+    .unwrap();
+    let cut = old.computer.root.path().join("cut").join("old");
+    std::fs::create_dir_all(&cut).unwrap();
+    for (file, data) in files(&from) {
+        std::fs::write(cut.join(file), data).unwrap();
+    }
+    drop(live);
+    assert!(cut.join("messages.db-journal").exists());
+    let before = files(&cut);
+    let holds = |file: &[u8], what: &[u8]| file.windows(what.len()).any(|w| w == what);
+    let database = |all: &[(String, Vec<u8>)]| {
+        let found = all.iter().find(|(file, _)| file == "messages.db");
+        found.unwrap().1.clone()
+    };
+    for secret in &secrets {
+        assert!(holds(&database(&before), secret), "the search itself works");
+    }
+
+    old.computer.service().copy_for_older(&cut, &to).unwrap();
+    assert!(files(&cut) == before, "the profile was changed");
+    let copy = files(&to);
+    let names: Vec<_> = copy.iter().map(|(file, _)| file.as_str()).collect();
+    assert_eq!(names, ["identity.json", "messages.db", "transport-settings.json"]);
+    for secret in &secrets {
+        assert!(!holds(&database(&copy), secret));
+    }
+
+    let db = raw(&to);
+    let mut query = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap();
+    let tables = query.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let mut filled: Vec<_> = tables
+        .map(Result::unwrap)
+        .filter(|table| number(&db, &format!("SELECT count(*) FROM {table}")) > 0)
+        .collect();
+    filled.sort();
+    assert_eq!(
+        filled,
+        [
+            "contacts",
+            "dek_fingerprint",
+            "dm_deliveries",
+            "group_members",
+            "group_messages",
+            "group_own_generation",
+            "groups",
+            "local_profile",
+            "messages",
+            "session_anchors",
+            "their_sender_keys",
+            "their_sender_watermarks",
+            "voice_chunks",
+            "voice_files",
+            "voice_targets",
+        ]
+    );
+    drop(query);
+    drop(db);
+
+    // It opens with the same database key, and the identity is open.
+    let store = MessageStore::open(&to, old.computer.dek("old")).unwrap();
+    let (my, bob) = (old.me.peer_id().to_bytes(), old.bob.to_bytes());
+    assert_eq!(store.get_conversation(&my, &bob, 50).unwrap().len(), 4);
+    assert_eq!(store.get_contacts().unwrap()[0].2.as_deref(), Some("Боб"));
+    assert!(!identity::sealed_on_disk(&to));
+    let copied = Identity::load_or_create(&ProfileLock::acquire(&to).unwrap()).unwrap();
+    assert_eq!(copied.peer_id(), old.me.peer_id());
+    assert!(copied.signed_prekey_gen() > old.me.signed_prekey_gen());
+
+    // Without the database key there is no copy.
+    let nobody = Computer::new();
+    let to = nobody.dir("copy");
+    assert_eq!(code(nobody.service().copy_for_older(&cut, &to)), "profile_not_ready");
+}
+
 #[test]
 fn wrong_password_and_damage_change_nothing() {
     let old = used();

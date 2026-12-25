@@ -120,6 +120,12 @@ pub struct Cli {
     #[arg(long = "allow-classical", conflicts_with = "pq_mandatory")]
     pub allow_classical: bool,
 
+    /// Agree that the identity of a profile made by a version before 1.0.0 is
+    /// encrypted with a key of this system; that version cannot open it afterwards.
+    /// Only for starts without a window: the window asks by itself.
+    #[arg(long = "seal-old-profile")]
+    pub seal_old_profile: bool,
+
     /// WP-K (F14): permit starting with an EPHEMERAL DEK when the OS keyring is
     /// unreachable. Off by default = fail-closed (refuse to start rather than
     /// silently corrupt at-rest data after restart). Headless/test use only —
