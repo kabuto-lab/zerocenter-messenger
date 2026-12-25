@@ -113,3 +113,6 @@ m5-*.txt
 m6-*.png
 m6-*.txt
 
+
+# Release candidates are built, checked and handed over, never committed
+PUB/RELEASE/
