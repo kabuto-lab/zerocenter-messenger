@@ -107,6 +107,10 @@ if ((by_proc > by_ps + 8)); then check "ps shows $by_ps processes, /proc has $by
 
 step 'automatic start'
 local file line found=0
+# Nothing honest starts by itself from a temporary folder, and the relay user has no cron.
+autostart() { # WHAT COMMAND
+    if [[ $2 =~ (^|[[:space:]=\"\'])/(tmp|var/tmp|dev/shm)/ || $1 == 'cron of me55'* ]]; then alarm "$1: $2"; else check "$1: $2"; fi
+}
 while IFS= read -r file; do
     [[ -f $file ]] || continue
     while IFS= read -r line; do alarm "$file: $(mask <<<"$line")"; found=1; done < <(grep -E "$bad" "$file" 2>/dev/null | head -5)
@@ -114,17 +118,17 @@ done < <(find /etc/cron* /var/spool/cron /etc/systemd/system /run/systemd/system
 ((found)) || ok 'no known malicious commands in cron, services, shells'
 for file in /var/spool/cron/crontabs/* /var/spool/cron/root; do
     [[ -f $file ]] || continue
-    while IFS= read -r line; do check "cron of ${file##*/}: $(mask <<<"$line")"; done < <(grep -vE '^\s*(#|$)' "$file" | head -20)
+    while IFS= read -r line; do autostart "cron of ${file##*/}" "$(mask <<<"$line")"; done < <(grep -vE '^\s*(#|$)' "$file" | head -20)
 done
 while IFS= read -r file; do
-    packaged "$file" || check "cron file outside packages: $file"
+    packaged "$file" || autostart "cron file outside packages: $file" "$(grep -vE '^\s*(#|$|[A-Z]+=)' "$file" 2>/dev/null | head -1 | mask)"
 done < <(find /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly -type f ! -name .placeholder 2>/dev/null)
 while IFS= read -r file; do
     packaged "$file" && continue
     line=$(grep -m1 -E '^ExecStart=.' "$file" 2>/dev/null | mask)
     case $file in
     */me55-* | */snap[.-]* | */snapd*) info "service $file: ${line:-no command}" ;;
-    *) check "service outside packages: $file: ${line:-no command}" ;;
+    *) autostart "service outside packages: $file" "${line:-no command}" ;;
     esac
 done < <(find /etc/systemd/system /usr/local/lib/systemd /run/systemd/system -type f \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf' \) 2>/dev/null)
 while IFS= read -r file; do check "personal service of a user: $file"; done < <(find /root/.config/systemd /home/*/.config/systemd /var/lib/*/.config/systemd -type f 2>/dev/null)
@@ -210,7 +214,10 @@ while IFS= read -r file; do info "in /usr/local or /opt: $file"; done < <(find /
 while IFS= read -r file; do
     # The mode alone says little: files unpacked from Windows are all "executable".
     case $(head -c4 "$file" 2>/dev/null | tr -d '\0' | tr -c '[:print:]' .) in
-    .ELF) alarm "program in a temporary folder: $file" ;;
+    .ELF)
+        line=$(sha256sum "$file" 2>/dev/null | cut -d' ' -f1)
+        if ((${#good_sha[@]})) && [[ " ${good_sha[*]} " == *" $line "* ]]; then info "copy of a published ME55 build, left by its installation: $file"
+        else alarm "program in a temporary folder: $file"; fi ;;
     '#!'*) check "script in a temporary folder: $file" ;;
     esac
 done < <(find /tmp /var/tmp /dev/shm -xdev -type f -perm /111 -size +0 2>/dev/null | head -200)
