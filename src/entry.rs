@@ -174,9 +174,8 @@ pub async fn run() -> Result<()> {
         {
             crate::gui::windows_notify::name_process();
             // A server node is never sealed, see `may_seal` below.
-            if !(cli.relay_server || cli.mailbox_keeper)
-                && !crate::gui::old_profile::allow_upgrade(&profile_lock)
-            {
+            let server = cli.relay_server || cli.mailbox_keeper;
+            if !server && !crate::gui::old_profile::allow_upgrade(&profile_lock) {
                 return Ok(());
             }
         }
