@@ -61,9 +61,16 @@ jobs:
           done
 
   test:
-    name: Rust tests (Windows, browser-tls)
+    name: Rust tests (Windows, browser-tls, ${{ matrix.shard }})
+    strategy:
+      # One failed part must not hide the result of the others.
+      fail-fast: false
+      matrix:
+        # The parts are defined in ops/ci/test-shards.cjs; tests/release_tools.cjs
+        # checks that this list names all of them.
+        shard: [lib-core, lib-rest, e2e-chat, e2e-keeper, rest]
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -73,10 +80,12 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: choco install nasm --version 2.16.3 -y --no-progress && choco install ninja --version 1.13.2 -y --no-progress
-      - name: Library and integration tests
+      - name: Pinned libclang
+        run: ./release/get-libclang.ps1 -Out "$env:RUNNER_TEMP/libclang"
+      - name: Part ${{ matrix.shard }} of the library and integration tests
         run: |
-          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM"
-          cargo test --locked --no-fail-fast --lib --tests --features browser-tls,webbridge
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM" -LibClang "$env:RUNNER_TEMP/libclang/clang/native"
+          node ops/ci/test-shards.cjs ${{ matrix.shard }}
           exit $LASTEXITCODE
 
   clippy:
@@ -93,9 +102,11 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: choco install nasm --version 2.16.3 -y --no-progress && choco install ninja --version 1.13.2 -y --no-progress
+      - name: Pinned libclang
+        run: ./release/get-libclang.ps1 -Out "$env:RUNNER_TEMP/libclang"
       - name: Compare with ops/ci/clippy-baseline.json
         run: |
-          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM"
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM" -LibClang "$env:RUNNER_TEMP/libclang/clang/native"
           node ops/ci/clippy-baseline.cjs browser-tls,webbridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node ops/ci/clippy-baseline.cjs gui,webbridge
@@ -114,11 +125,13 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: choco install nasm --version 2.16.3 -y --no-progress && choco install ninja --version 1.13.2 -y --no-progress
+      - name: Pinned libclang
+        run: ./release/get-libclang.ps1 -Out "$env:RUNNER_TEMP/libclang"
       - name: Build
         env:
           ME55_SOURCE_ID: ${{ github.sha }}
         run: |
-          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM"
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM" -LibClang "$env:RUNNER_TEMP/libclang/clang/native"
           cargo build --locked --release --features gui --bin ME55AGUI
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -170,10 +183,14 @@ jobs:
           distribution: temurin
           java-version: 21
       - run: choco install nasm --version 2.16.3 -y --no-progress && choco install ninja --version 1.13.2 -y --no-progress
+      - name: Pinned libclang
+        run: ./release/get-libclang.ps1 -Out "$env:RUNNER_TEMP/libclang"
       - name: NDK and Tauri CLI
         run: |
           1..20 | ForEach-Object { 'y' } | & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "ndk;$env:NDK_VERSION" | Out-Null
           if (-not (Test-Path "$env:ANDROID_HOME/ndk/$env:NDK_VERSION")) { throw 'NDK was not installed' }
+          # Tauri takes the newest NDK it finds and ignores NDK_HOME, so only ours may stay.
+          Get-ChildItem "$env:ANDROID_HOME/ndk" -Directory | Where-Object Name -ne $env:NDK_VERSION | Remove-Item -Recurse -Force
           cargo install tauri-cli --locked --version $env:TAURI_CLI_VERSION
           exit $LASTEXITCODE
       - name: Build
@@ -182,7 +199,7 @@ jobs:
         run: |
           if (Test-Path gen/android/keystore.properties) { throw 'CI must not have a signing key' }
           $ndk = "$env:ANDROID_HOME/ndk/$env:NDK_VERSION"
-          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM" -Android -Ndk $ndk
+          . ./vendor/libp2p-websocket/build/env.ps1 -Nasm "$env:ProgramFiles/NASM" -LibClang "$env:RUNNER_TEMP/libclang/clang/native" -Android -Ndk $ndk
           $env:NDK_HOME = $ndk
           cargo tauri android build --apk --ci --target aarch64 x86_64 --features gui
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

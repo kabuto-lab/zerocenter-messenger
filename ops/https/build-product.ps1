@@ -27,7 +27,12 @@ Set-Location $root
 if ($Release -and -not $Out) { throw '-Release needs -Out DIR.' }
 if (-not $Ndk) { $Ndk = $env:NDK_HOME }
 . ./vendor/libp2p-websocket/build/env.ps1 -Android:$Android -Nasm $Nasm -LibClang $LibClang -Ndk $Ndk
-if ($Android) { $env:NDK_HOME = $env:ANDROID_NDK_HOME }
+if ($Android) {
+    $env:NDK_HOME = $env:ANDROID_NDK_HOME
+    # Tauri overrides NDK_HOME with the last directory in the SDK and packs libc++ from there.
+    $used = Get-ChildItem -LiteralPath (Join-Path $env:ANDROID_HOME 'ndk') -Directory -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+    if ($used -and $used.Name -ne (Split-Path $env:ANDROID_NDK_HOME -Leaf)) { throw "Tauri would build with NDK $($used.Name) instead of $env:ANDROID_NDK_HOME. Remove it from the SDK." }
+}
 
 function Invoke-Checked([string]$Title, [scriptblock]$Command) {
     Write-Host "== $Title =="

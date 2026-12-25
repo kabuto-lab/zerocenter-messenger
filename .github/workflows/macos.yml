@@ -6,10 +6,9 @@ name: macOS
 # What it does not mean: nobody listened to a recording, answered a permission
 # dialog or looked at the window, and no server was contacted. The .dmg has no
 # Developer ID signature unless the owner started the run with "sign".
+#
+# Started by hand only: version 1.0.0 comes out without a Mac build.
 on:
-  push:
-    branches: [main, "release/**"]
-  pull_request:
   workflow_dispatch:
     inputs:
       sign:
