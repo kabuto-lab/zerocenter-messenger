@@ -1,11 +1,12 @@
 # Серверы ME55: пошаговая инструкция для владельца
 
-Составлено 24.12.2026 (R2). Ни одна команда отсюда на настоящих серверах не выполнялась: скрипты
-проверены в одноразовых контейнерах и на локальном nginx, результаты в `plans/RELEASE_100/reports/R2.md`.
+Составлено 24.12.2026 (R2), исправлено 25.12.2026 после репетиции в одноразовых контейнерах с файлом кандидата
+(`plans/RELEASE_100/reports/W2_SERVER.md`). На настоящих серверах ни одна команда отсюда ещё не выполнялась.
 
 Как пользоваться:
 
-- Одна команда за раз, в одном и том же окне **PowerShell 7** (`pwsh`), из корня репозитория.
+- Одна команда за раз, в одном и том же окне **PowerShell 7** (`pwsh`), из корня репозитория. По SSH в каждом шаге ровно одна команда:
+  посмотрел на ответ, потом следующая.
 - У каждого шага три строки: команда, **Должно быть**, **Откат**. Не сошлось: откат этого шага и стоп.
 - **[чтение]** ничего не меняет. **[меняет]** меняет сервер. **[руками]** делаешь сам в панели хостинга.
 - Второй сервер здесь называется `<INGRESS2_HOST>`. Его домен, адрес и путь к ключу в git не записывай: репозиторий публичный.
@@ -14,12 +15,12 @@
 
 | № | Что | Когда |
 |---|---|---|
-| 0 | Подготовка окна | каждый раз |
-| 1 | Удалить старый сервер 45 | сразу |
-| 2 | Проверить 46 на взлом | сразу, до любых изменений на 46 |
-| 3 | Переустановить 46 с нуля | по итогу части 2 |
+| 1 | Проверить 46 на взлом | сразу, до любых изменений на 46 |
+| 2 | Удалить старый сервер 45 | сразу |
+| 0 | Подготовка окна | перед частями 3-9, каждый раз |
+| 3 | Переустановить 46 с нуля | по итогу части 1 |
 | 7 | Скрыть путь туннеля на 46 | только если 46 НЕ переустанавливали |
-| 4 | Новый список серверов без 45 | после 3 или 7 |
+| 4 | Новый список серверов без 45 | после 3 или 7, а если 46 пока не трогаем, то сразу |
 | 5 | Второй вход | после переноса CRM |
 | 4 | Список с двумя серверами | после 5 |
 | 6 | Зеркала, сроки, напоминание | после второго списка |
@@ -27,6 +28,27 @@
 
 Нельзя, пока у людей стоят уже выпущенные программы: убирать на этоии.рф адреса `/me55/transport/v1` и
 `/me55/bootstrap/manifest.json`, закрывать порт 4001 на 46.
+
+---
+
+## 1. Проверить 46 на взлом [чтение]
+
+Самое короткое, подготовка не нужна. Открой PowerShell 7 в корне репозитория и вставь одну строку:
+```powershell
+Get-Content -Raw ops/host/host-audit.sh | ssh root@46.21.250.147 "tr -d '\r' | bash -s -- --me55-sha256 43d0e289ca8f8b6b2fc406a710b59afd78ace497a87a9b863fc2171c1d5b4791"
+```
+Если ключ SSH лежит не в обычном месте, после `ssh` добавь `-i ПУТЬ_К_КЛЮЧУ`.
+Должно быть: через минуту в конце строка `ALARM ..., CHECK ...`. Откат: не нужен, команда ничего не записывает на сервер
+и не печатает ключей, паролей и адресов людей. Число в команде: отпечаток программы, поставленной на 46 02.11.2026.
+Скопируй вывод в файл у себя, в git его не клади. Не дошло до последней строки: проверка не состоялась, пришли, что напечатано.
+
+| Итог | Что делать |
+|---|---|
+| есть `ALARM` | Взлом вероятен. Ничего не чистить. Часть 3, вариант Б (новый ключ узла). Всё, что лежало на 46, сменить |
+| только `CHECK` | Каждую строку должен объяснить тот, кто настраивал сервер. Не смог: считай как `ALARM` |
+| `ALARM 0, CHECK 0` | Следов нет, но это не доказательство. Рекомендация ниже остаётся |
+
+Чтобы свой ключ не попадал в CHECK, допиши в конец команды внутри кавычек `--ssh-key` и отпечаток из `ssh-keygen -lf ФАЙЛ.pub`.
 
 ### Моя рекомендация по 46
 
@@ -37,13 +59,38 @@
 
 ---
 
+## 2. Удалить сервер 45
+
+В программе он уже отозван: новые версии не соединяются с ним ни при каких условиях. Но старые программы ему
+ещё доверяют, и он открыт. Пока сервер жив, взломщик владеет рабочим узлом с ключом ME55.
+
+**2.1 [руками]** Beget, раздел с VPS, сервер 45.9.40.37. Нужно расследование, почему его взломали: сначала сделай снимок диска
+и не запускай его нигде. Не нужно: пропусти. Причина взлома тогда останется неизвестной.
+Должно быть: снимок в списке. Откат: удалить снимок.
+
+**2.2 [руками]** Там же: выключить сервер.
+Должно быть: статус "выключен". Откат: включить (не советую).
+
+**2.3 [чтение]** Проверить:
+```powershell
+foreach ($p in 22,443,4001) { "$p $((Test-NetConnection 45.9.40.37 -Port $p -WarningAction SilentlyContinue).TcpTestSucceeded)" }
+```
+Должно быть: три раза `False`. Включённый VPN может отвечать за любой адрес: тогда проверь без него.
+
+**2.4 [руками]** Удалить VPS и его резервные копии. **Отката нет**: ключ узла 45 потерян навсегда, это и нужно.
+
+**2.5 [руками]** Всё, что лежало на 45 (пароли, токены, ключи API, пароли от баз), считай украденным и смени.
+Записи DNS, которые указывают на 45.9.40.37, удали: следующий арендатор получит этот адрес.
+
+---
+
 ## 0. Подготовка окна
 
 **0.1 [чтение]** Подставь свои пути к ключам. В файл их не записывай.
 ```powershell
 $K46='ПУТЬ_К_КЛЮЧУ_ОТ_46'; $S46='root@46.21.250.147'; $R46=''; $H46='xn--h1aaqp8c.xn--p1ai'; $IP46='46.21.250.147'
 ```
-Должно быть: ничего не напечатано. Откат: не нужен.
+Должно быть: ничего не напечатано. Откат: не нужен. Закрыл окно: выполни снова, переменные живут только в нём.
 После переустановки 46 вместо этого: `$S46='deploy@46.21.250.147'; $R46='sudo '` и новый ключ.
 
 **0.2 [чтение]** Собери свежий `me55-tools`. Файл `me55-tools.exe` из корня репозитория **не** бери, он старый.
@@ -54,63 +101,18 @@ cargo build --release --locked --bin me55-tools; $T="$(if ($env:CARGO_TARGET_DIR
 
 **0.3 [чтение]** Упакуй папку `ops`. Именно так: обычное копирование с Windows портит переводы строк, и скрипты на Linux не запускаются.
 ```powershell
-git archive --format=tar.gz -o "$env:TEMP\me55-ops.tgz" HEAD ops; Get-Item "$env:TEMP\me55-ops.tgz"
+git archive --format=tar.gz --prefix=me55/ -o "$env:TEMP\me55-ops.tgz" HEAD ops; Get-Item "$env:TEMP\me55-ops.tgz"
 ```
 Должно быть: файл размером в десятки килобайт. Откат: удалить файл.
 
-**0.4** Программа для серверов: Linux-сборка `ME55` из коммита выпуска, на системе не новее Debian 12:
-`cargo build --release --locked --features https-transport --bin ME55`. Положи её как `$env:TEMP\ME55-linux` и запомни отпечаток:
+**0.4 [чтение]** Программа для серверов: файл `ME55-relay-linux-x86_64` из папки кандидата или выпуска. Собирать самому не надо.
+Подставь папку. Файл получит короткое имя, отпечаток останется в окне:
 ```powershell
-$SHA=(Get-FileHash "$env:TEMP\ME55-linux" -Algorithm SHA256).Hash.ToLower(); $SHA
+$C='PUB\RELEASE\1.0.0-rc'; Copy-Item "$C\ME55-relay-linux-x86_64" "$env:TEMP\ME55-linux"; $SHA=(Get-FileHash "$env:TEMP\ME55-linux" -Algorithm SHA256).Hash.ToLower(); $SHA; Select-String $SHA "$C\SHA256SUMS.txt"
 ```
-Должно быть: 64 знака, те же, что в опубликованных SHA256SUMS выпуска. Откат: не нужен.
+Должно быть: 64 знака и ниже строка из `SHA256SUMS.txt` с тем же числом и `ME55-relay-linux-x86_64`. Второй строки нет: файл не тот, стоп.
+Откат: удалить файл.
 
----
-
-## 1. Удалить сервер 45
-
-В программе он уже отозван: новые версии не соединяются с ним ни при каких условиях. Но старые программы ему
-ещё доверяют, и он открыт. Пока сервер жив, взломщик владеет рабочим узлом с ключом ME55.
-
-**1.1 [руками]** Beget, раздел с VPS, сервер 45.9.40.37. Нужно расследование, почему его взломали: сначала сделай снимок диска
-и не запускай его нигде. Не нужно: пропусти. Причина взлома тогда останется неизвестной.
-Должно быть: снимок в списке. Откат: удалить снимок.
-
-**1.2 [руками]** Там же: выключить сервер.
-Должно быть: статус "выключен". Откат: включить (не советую).
-
-**1.3 [чтение]** Проверить:
-```powershell
-foreach ($p in 22,443,4001) { "$p $((Test-NetConnection 45.9.40.37 -Port $p -WarningAction SilentlyContinue).TcpTestSucceeded)" }
-```
-Должно быть: три раза `False`. Включённый VPN может отвечать за любой адрес: тогда проверь без него.
-
-**1.4 [руками]** Удалить VPS и его резервные копии. **Отката нет**: ключ узла 45 потерян навсегда, это и нужно.
-
-**1.5 [руками]** Всё, что лежало на 45 (пароли, токены, ключи API, пароли от баз), считай украденным и смени.
-Записи DNS, которые указывают на 45.9.40.37, удали: следующий арендатор получит этот адрес.
-
----
-
-## 2. Проверить 46 на взлом [чтение]
-
-Скрипт ничего не записывает на сервер и не печатает ключей, паролей и адресов пользователей.
-Число в команде: отпечаток программы, поставленной на 46 02.11.2026 (HC13).
-
-**2.1**
-```powershell
-Get-Content -Raw ops/host/host-audit.sh | ssh -i $K46 $S46 "tr -d '\r' | ${R46}bash -s -- --me55-sha256 43d0e289ca8f8b6b2fc406a710b59afd78ace497a87a9b863fc2171c1d5b4791" | Tee-Object "$env:TEMP\audit-46.txt"
-```
-Должно быть: в конце строка `ALARM 0, CHECK ...`. Откат: не нужен.
-Чтобы свой ключ не попадал в CHECK, добавь `--ssh-key` и отпечаток из `ssh-keygen -lf ФАЙЛ.pub`.
-
-| Итог | Что делать |
-|---|---|
-| есть `ALARM` | Взлом вероятен. Ничего не чистить. Часть 3, вариант Б (новый ключ узла). Всё, что лежало на 46, сменить |
-| только `CHECK` | Каждую строку должен объяснить тот, кто настраивал сервер. Не смог: считай как `ALARM` |
-| пусто | Следов нет, но это не доказательство. Рекомендация выше остаётся |
-
-Отчёт хранить у себя, в git не класть.
 
 ---
 
@@ -121,16 +123,16 @@ Get-Content -Raw ops/host/host-audit.sh | ssh -i $K46 $S46 "tr -d '\r' | ${R46}b
 
 | | Вариант А: прежний ключ | Вариант Б: новый ключ (рекомендую) |
 |---|---|---|
-| Когда можно | только если в части 2 нет `ALARM` | всегда |
+| Когда можно | только если в части 1 нет `ALARM` | всегда |
 | Уже выпущенные программы | работают сразу | работают после того, как скачают новый список (часть 4) |
 | Ждущие офлайн-сообщения | сохраняются | копия на сервере пропадает, отправитель шлёт снова, пока не получит подтверждение |
 | Если ключ всё-таки украли | взломщик может выдавать себя за 46 | старый ключ бесполезен |
 
-**3.1 [меняет]** Только вариант А. Остановить узел и снять копию профиля:
+**3.1 [меняет]** Только вариант А. Остановить узел и снять копию профиля. С этой минуты входа нет ни у кого:
 ```powershell
-ssh -i $K46 $S46 'systemctl stop me55-relay@standby && cd /var/lib/me55-standby/ME55/relay-standby && umask 077 && tar -czf /root/me55-profile.tgz identity.json dek.key messages.db* keeper.db* && sha256sum /root/me55-profile.tgz'
+Get-Content -Raw ops/host/save-profile.sh | ssh -i $K46 $S46 "tr -d '\r' | bash"
 ```
-Должно быть: отпечаток файла. Откат: `ssh -i $K46 $S46 'rm -f /root/me55-profile.tgz; systemctl start me55-relay@standby'`.
+Должно быть: `relay: inactive`, список файлов с `identity.json` и `dek.key`, отпечаток `sha256`. Откат: `ssh -i $K46 $S46 'systemctl start me55-relay@standby'`.
 
 **3.2 [чтение]** Только вариант А. Забрать копию. В ней приватный ключ узла: храни как пароль.
 ```powershell
@@ -141,47 +143,61 @@ scp -i $K46 "${S46}:/root/me55-profile.tgz" "$env:USERPROFILE\me55-46-profile.tg
 **3.3 [руками]** Копия сайта этоии.рф и его базы: своим способом. Проверь, что она открывается.
 
 **3.4 [руками]** Панель Zomro: снимок сервера (если есть), затем переустановка ОС: Debian 12 или Ubuntu 24.04, вход по **новому** ключу SSH.
-Должно быть: чистая система. Откат: вернуть снимок из 3.4 (только если в части 2 не было `ALARM`).
+Должно быть: чистая система. Откат: вернуть снимок из 3.4 (только если в части 1 не было `ALARM`).
 
-**3.5 [чтение]** Забыть старый ключ сервера и подключиться:
+**3.5 [меняет этот ПК]** Забыть старый отпечаток сервера и подставить новый ключ SSH:
 ```powershell
-ssh-keygen -R 46.21.250.147; $K46='ПУТЬ_К_НОВОМУ_КЛЮЧУ'; ssh -i $K46 $S46 'cat /etc/os-release | head -2; ls /var/lib | grep -c me55'
+ssh-keygen -R 46.21.250.147; $K46='ПУТЬ_К_НОВОМУ_КЛЮЧУ'; $S46='root@46.21.250.147'; $R46=''
 ```
-Должно быть: название системы и `0`. Сверь отпечаток сервера с тем, что показывает панель.
+Должно быть: `updated` или `not found`. Откат: не нужен.
+Подключиться:
+```powershell
+ssh -i $K46 $S46 'ls /var/lib /etc/os-release /etc/debian_version'
+```
+Должно быть: вопрос про отпечаток сервера, сверь его с панелью хостинга и ответь `yes`. В списке нет папок `me55...`. Откат: не нужен.
 
 **3.6 [меняет]** Отдельный вход для работ: выполни часть 9 целиком. Дальше `$S46='deploy@46.21.250.147'; $R46='sudo '`.
 
 **3.7 [меняет]** Передать файлы в домашнюю папку:
 ```powershell
-ssh -i $K46 $S46 'mkdir -p me55'; scp -i $K46 "$env:TEMP\me55-ops.tgz" "$env:TEMP\ME55-linux" "${S46}:me55/"; ssh -i $K46 $S46 'cd me55 && tar -xzf me55-ops.tgz && ls ops/https/provision-ingress.sh'
+scp -i $K46 "$env:TEMP\me55-ops.tgz" "$env:TEMP\ME55-linux" "${S46}:"
 ```
-Должно быть: `ops/https/provision-ingress.sh`. Откат: `ssh -i $K46 $S46 'rm -rf me55'`.
+Должно быть: два файла, 100%. Откат: `ssh -i $K46 $S46 'rm -f me55-ops.tgz ME55-linux'`.
+Распаковать:
+```powershell
+ssh -i $K46 $S46 'tar -xzvf me55-ops.tgz'
+```
+Должно быть: список файлов, среди них `me55/ops/https/provision-ingress.sh`. Откат: `ssh -i $K46 $S46 'rm -rf me55'`.
 
 **3.8 [меняет]** Только вариант А. Вернуть профиль на сервер:
 ```powershell
-scp -i $K46 "$env:USERPROFILE\me55-46-profile.tgz" "${S46}:me55/"; ssh -i $K46 $S46 'cd me55 && install -d -m 0700 profile && tar -xzf me55-46-profile.tgz -C profile && ls profile'
+scp -i $K46 "$env:USERPROFILE\me55-46-profile.tgz" "${S46}:"
 ```
-Должно быть: `dek.key identity.json keeper.db messages.db`. Откат: `ssh -i $K46 $S46 'rm -rf me55/profile me55/me55-46-profile.tgz'`.
-
-**3.9 [чтение]** Показать план. Вариант А: `$V='--restore me55/profile'`. Вариант Б: `$V=''`. `MAIL`: почта для Let's Encrypt.
+Должно быть: 100%. Откат: `ssh -i $K46 $S46 'shred -u me55-46-profile.tgz'`.
 ```powershell
-ssh -i $K46 $S46 "${R46}bash me55/ops/https/provision-ingress.sh --primary $V --host $H46 --acme-email MAIL --binary me55/ME55-linux --binary-sha256 $SHA"
+ssh -i $K46 $S46 'tar -xzvf me55-46-profile.tgz --one-top-level=profile'
+```
+Должно быть: `identity.json`, `dek.key`, `messages.db`, `keeper.db`. Откат: `ssh -i $K46 $S46 'rm -rf profile'`.
+
+**3.9 [чтение]** Показать план. Вариант А: `$V='--restore profile'`. Вариант Б: `$V=''`. `MAIL`: почта для Let's Encrypt.
+```powershell
+ssh -i $K46 $S46 "${R46}bash me55/ops/https/provision-ingress.sh --primary $V --host $H46 --acme-email MAIL --binary ME55-linux --binary-sha256 $SHA"
 ```
 Должно быть: в конце `Nothing was changed`, строки `STOP` нет, в разделе firewall назван твой порт SSH.
 
 **3.10 [меняет]** Та же команда с `--apply`. Второе окно SSH держи открытым.
 ```powershell
-ssh -i $K46 $S46 "${R46}bash me55/ops/https/provision-ingress.sh --primary $V --host $H46 --acme-email MAIL --binary me55/ME55-linux --binary-sha256 $SHA --apply"
+ssh -i $K46 $S46 "${R46}bash me55/ops/https/provision-ingress.sh --primary $V --host $H46 --acme-email MAIL --binary ME55-linux --binary-sha256 $SHA --apply"
 ```
 Должно быть: `READY` и блок для списка узлов. Вариант А: прежний PeerId `12D3KooWAqzm...`. Вариант Б: новый, сохрани его.
 Повторять безопасно, готовое пропускается. Ошибку в nginx скрипт откатывает сам.
 Откат: `ssh -i $K46 $S46 "${R46}systemctl disable --now me55-edge"`. Вернуть старую систему: снимок из 3.4.
 
-**3.11 [меняет]** Только вариант А. Убрать копию ключа с сервера:
+**3.11 [меняет]** Только вариант А, когда сработал 3.12. Стереть копию ключа с сервера:
 ```powershell
-ssh -i $K46 $S46 'shred -u me55/profile/identity.json me55/profile/dek.key; rm -rf me55/profile me55/me55-46-profile.tgz; ls me55'
+ssh -i $K46 $S46 'find profile me55-46-profile.tgz -type f -exec shred -u {} +'
 ```
-Должно быть: `ME55-linux me55-ops.tgz ops`. Отката нет, твоя копия из 3.2 остаётся.
+Должно быть: ничего не напечатано. Отката нет, твоя копия из 3.2 остаётся.
 
 **3.12 [чтение]** Проверка снаружи: часть 7, шаги 7.6 и 7.7, для обоих адресов: `/me55/transport/v1` и `/live/updates`.
 
@@ -202,21 +218,22 @@ ssh -i $K46 $S46 'shred -u me55/profile/identity.json me55/profile/dek.key; rm -
 Список на этоии.рф просрочен с 26.11.2026 и называет 45. Подписываешь только ты: ключ никому не давать, на серверы не копировать.
 Делай список в день подписи. `ops/bootstrap/manifest-https-20261224.UNSIGNED.json` лишь показывает, как он выглядит.
 
-**4.1** Список узлов, файл вне git:
+**4.1 [меняет этот ПК]** Папка для списков, вне git, и список узлов:
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\me55-manifest" | Out-Null; $M="$env:USERPROFILE\me55-manifest"; Copy-Item ops\https\nodes.example.json "$M\nodes.json"; notepad "$M\nodes.json"
+$M="$env:USERPROFILE\me55-manifest"; New-Item -ItemType Directory -Force $M | Out-Null; Copy-Item ops\https\nodes.example.json "$M\nodes.json"; Get-Content "$M\nodes.json"
 ```
-Должно быть: один узел, 46. После варианта Б замени `peer_id` на новый. Два сервера: возьми `ops\https\nodes-two-ingress.example.json`
+Должно быть: один узел, `46.21.250.147`. Ключ узла 46 прежний (46 не переустанавливали или вариант А): править ничего не надо, иди к 4.2.
+После варианта Б: `notepad "$M\nodes.json"` и замени `peer_id` на новый. Два сервера: скопируй так же `ops\https\nodes-two-ingress.example.json`
 и замени всё в `<...>` на данные из 5.8. Для 46 путь остаётся `/me55/transport/v1`: другого старые программы не знают.
-Откат: удалить файл.
+Откат: удалить папку.
 
-**4.2** Собрать. Имя с датой, чтобы старые версии не затирались:
+**4.2 [меняет этот ПК]** Собрать. Имя с датой, чтобы старые версии не затирались:
 ```powershell
 $D="$M\$(Get-Date -Format yyyyMMdd-HHmm)"; New-Item -ItemType Directory $D | Out-Null; & $T build-manifest --nodes "$M\nodes.json" --out "$D\manifest.json" --days 80
 ```
-Должно быть: `UNSIGNED manifest written`. Адрес или ключ 45 команда не примет. Откат: удалить папку `$D`.
+Должно быть: `UNSIGNED manifest written`, `1 nodes, valid 80 days`. Адрес или ключ 45 команда не примет. Откат: удалить папку `$D`.
 
-**4.3** Подписать, делаешь ты:
+**4.3 [меняет этот ПК]** Подписать, делаешь только ты, у себя:
 ```powershell
 & $T sign --key 'ПУТЬ_К_КЛЮЧУ_ПОДПИСИ' --in "$D\manifest.json"
 ```
@@ -226,13 +243,14 @@ $D="$M\$(Get-Date -Format yyyyMMdd-HHmm)"; New-Item -ItemType Directory $D | Out
 ```powershell
 & $T validate-manifest --in "$D\manifest.json"; Select-String '45\.9\.40\.37|12D3KooWQ643' "$D\manifest.json"; $A=(Get-FileHash "$D\manifest.json").Hash.ToLower(); $B=(Get-FileHash "$D\manifest.json.sig").Hash.ToLower()
 ```
-Должно быть: `VALID`, верное число `HTTPS endpoints`, ниже пусто (45 не найден).
+Должно быть: `VALID`, `1 legacy seeds, 1 keeper identities, 1 HTTPS endpoints` (для двух серверов 1, 2, 2), строка с адресом 46, ниже пусто: 45 не найден.
+`signature did not verify`: подписано не тем ключом, публиковать нельзя.
 
-**4.5 [меняет]** Передать на 46. Папка `me55` есть после 3.7 или 7.2.
+**4.5 [меняет]** Передать на 46. Папка `me55` есть после 3.7. Если 46 не переустанавливали, сначала 7.2.
 ```powershell
 scp -i $K46 "$D\manifest.json" "$D\manifest.json.sig" "${S46}:me55/"
 ```
-Должно быть: два файла переданы. Откат: `ssh -i $K46 $S46 'rm -f me55/manifest.json*'`.
+Должно быть: два файла переданы. Откат: `ssh -i $K46 $S46 'rm -f me55/manifest.json me55/manifest.json.sig'`.
 
 **4.6 [чтение]** Что опубликовано сейчас:
 ```powershell
@@ -287,13 +305,17 @@ $H2='<INGRESS2_HOST>'; $IP2='<INGRESS2_IP>'; $K2='ПУТЬ_К_КЛЮЧУ'; $S2="
 
 **5.7 [меняет]** Передать файлы:
 ```powershell
-ssh -i $K2 $S2 'mkdir -p me55'; scp -i $K2 "$env:TEMP\me55-ops.tgz" "$env:TEMP\ME55-linux" "${S2}:me55/"; ssh -i $K2 $S2 'cd me55 && tar -xzf me55-ops.tgz && ls ops/https/provision-ingress.sh'
+scp -i $K2 "$env:TEMP\me55-ops.tgz" "$env:TEMP\ME55-linux" "${S2}:"
 ```
-Должно быть: путь к скрипту. Откат: `ssh -i $K2 $S2 'rm -rf me55'`.
+Должно быть: два файла, 100%. Откат: `ssh -i $K2 $S2 'rm -f me55-ops.tgz ME55-linux'`.
+```powershell
+ssh -i $K2 $S2 'tar -xzvf me55-ops.tgz'
+```
+Должно быть: список файлов. Откат: `ssh -i $K2 $S2 'rm -rf me55'`.
 
 **5.8 [чтение], потом [меняет]** Сначала план:
 ```powershell
-ssh -i $K2 $S2 "${R2}bash me55/ops/https/provision-ingress.sh --host $H2 --path $P2 --acme-email MAIL --binary me55/ME55-linux --binary-sha256 $SHA"
+ssh -i $K2 $S2 "${R2}bash me55/ops/https/provision-ingress.sh --host $H2 --path $P2 --acme-email MAIL --binary ME55-linux --binary-sha256 $SHA"
 ```
 Должно быть: `Nothing was changed`, нет `STOP`. Затем та же команда с `--apply` в конце. Второе окно SSH держи открытым.
 Должно быть: `READY` и блок с новым PeerId для списка узлов. Сохрани его.
@@ -386,35 +408,29 @@ ssh -i $K46 $S46 "${R46}certbot renew --dry-run && systemctl is-enabled certbot.
 Сейчас `/me55/transport/v1` отвечает 426, а другие адреса 404: проверяющий сразу видит, что там что-то есть.
 Программа ME55 не перезапускается, открытые соединения не рвутся. Здесь `$S46` это root, `$R46` пусто.
 
-**7.1 [чтение]**
+**7.1 [меняет: только домашняя папка]** Передать скрипты:
 ```powershell
-ssh -i $K46 $S46 'nginx -v; nginx -t; systemctl is-active me55-relay@standby; ss -ltn | grep -E ":(443|4001|19443) "; grep -rln "me55" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/'
+scp -i $K46 "$env:TEMP\me55-ops.tgz" "${S46}:"
 ```
-Должно быть: nginx не старее 1.17.6, `test is successful`, `active`, 19443 слушает только 127.0.0.1.
+Должно быть: 100%. Откат: `ssh -i $K46 $S46 'rm -f me55-ops.tgz'`.
 
-**7.2 [меняет: только домашняя папка]**
+**7.2 [меняет: только домашняя папка]** Распаковать:
 ```powershell
-ssh -i $K46 $S46 'mkdir -p me55'; scp -i $K46 "$env:TEMP\me55-ops.tgz" "${S46}:me55/"; ssh -i $K46 $S46 'cd me55 && tar -xzf me55-ops.tgz && ls ops/https/nginx-transport.conf'
+ssh -i $K46 $S46 'tar -xzvf me55-ops.tgz'
 ```
-Должно быть: путь к файлу. Откат: `ssh -i $K46 $S46 'rm -rf me55'`.
+Должно быть: список файлов. Откат: `ssh -i $K46 $S46 'rm -rf me55'`.
 
-**7.3 [меняет: создаёт копию]**
+**7.3 [чтение]** Подходит ли сервер:
 ```powershell
-ssh -i $K46 $S46 'install -d -m 0700 /var/backups/me55/edge && cp -an /etc/nginx/conf.d/me55-https-limits.conf /etc/nginx/snippets/me55-transport.conf /etc/nginx/snippets/me55-bootstrap.conf /var/backups/me55/edge/ && ls /var/backups/me55/edge'
+ssh -i $K46 $S46 'bash me55/ops/https/hide-path-46.sh'
 ```
-Должно быть: три файла. Откат: не нужен.
+Должно быть: `Nothing was changed`, строки `STOP` нет. Откат: не нужен.
 
-**7.4 [меняет: файлы, пока не действуют]**
+**7.4 [меняет]** Сохранить прежние три файла nginx, поставить новые, включить:
 ```powershell
-ssh -i $K46 $S46 'install -m 0644 me55/ops/https/nginx-http-limits.conf /etc/nginx/conf.d/me55-https-limits.conf && sed "s/ME55_WS_PORT/19443/" me55/ops/https/nginx-transport.conf > /etc/nginx/snippets/me55-transport.conf && install -m 0644 me55/ops/bootstrap/nginx-manifest.conf /etc/nginx/snippets/me55-bootstrap.conf && nginx -t'
+ssh -i $K46 $S46 'bash me55/ops/https/hide-path-46.sh --apply'
 ```
-Должно быть: `test is successful`. Откат: **откат 7**.
-
-**7.5 [меняет]** Включить:
-```powershell
-ssh -i $K46 $S46 'nginx -t && systemctl reload nginx && sleep 2 && systemctl is-active nginx me55-relay@standby'
-```
-Должно быть: `active` дважды. Откат: **откат 7**.
+Должно быть: `test is successful`, `DONE`. При ошибке скрипт сам возвращает прежние файлы. Откат: **откат 7**.
 
 **7.6 [чтение]** Снаружи:
 ```powershell
@@ -426,8 +442,9 @@ powershell -ExecutionPolicy Bypass -File ops\https\check-camouflage.ps1 -HostNam
 
 **Откат 7:**
 ```powershell
-ssh -i $K46 $S46 'cd /var/backups/me55/edge && cp -a me55-https-limits.conf /etc/nginx/conf.d/ && cp -a me55-transport.conf me55-bootstrap.conf /etc/nginx/snippets/ && nginx -t && systemctl reload nginx'
+ssh -i $K46 $S46 'bash me55/ops/https/hide-path-46.sh --back'
 ```
+Должно быть: `test is successful`, `DONE. The previous files are back`.
 
 ---
 
@@ -440,17 +457,17 @@ ssh -i $K46 $S46 'cd /var/backups/me55/edge && cp -a me55-https-limits.conf /etc
 ```powershell
 $OLD=(ssh -i $K46 $S46 'sha256sum /proc/$(systemctl show me55-relay@standby -p MainPID --value)/exe').Split(' ')[0]; $OLD
 ```
-Должно быть: `43d0e289...`. Другое: стоп, вернись к части 2.
+Должно быть: `43d0e289...`. Другое: стоп, вернись к части 1.
 
-**8.2 [меняет: временная папка]** Сначала 7.2, затем:
+**8.2 [меняет: только домашняя папка]** Сначала 7.1 и 7.2, затем передать программу:
 ```powershell
-scp -i $K46 "$env:TEMP\ME55-linux" "${S46}:me55/"; ssh -i $K46 $S46 'rm -rf /tmp/me55-p12.bin; install -d -m 0700 /tmp/me55-p12.bin && cp me55/ME55-linux /tmp/me55-p12.bin/ME55 && cp me55/ops/bootstrap/me55-relay@.service /tmp/me55-p12.bin/ && sha256sum /tmp/me55-p12.bin/*'
+scp -i $K46 "$env:TEMP\ME55-linux" "${S46}:"
 ```
-Должно быть: у `ME55` отпечаток `$SHA`. Второй отпечаток запиши: `$UNIT='...'`. Откат: `ssh -i $K46 $S46 'rm -rf /tmp/me55-p12.bin'`.
+Должно быть: 100%. Откат: `ssh -i $K46 $S46 'rm -f ME55-linux'`.
 
 **8.3 [меняет]**
 ```powershell
-ssh -i $K46 $S46 "bash me55/ops/bootstrap/install-keeper.sh /tmp/me55-p12.bin standby $SHA $SHA $UNIT $OLD"
+ssh -i $K46 $S46 "bash me55/ops/bootstrap/upgrade-46.sh ME55-linux $SHA $OLD"
 ```
 Должно быть: `Installed role=standby`, прежний PeerId `12D3KooWAqzm...`, в конце `backup=/var/backups/me55/p12-...`. **Запиши эту папку.**
 При ошибке в ходе установки скрипт сам возвращает прежнюю программу. Если он написал `Schema advanced`, узел остановлен: выполни откат.
@@ -475,11 +492,20 @@ $KD="$env:USERPROFILE\.ssh\me55_deploy_НАЗВАНИЕ"; ssh-keygen -t ed25519 
 ```
 Должно быть: два файла. Откат: удалить их.
 
-**9.2 [меняет]** Создать пользователя. Вход root пока остаётся:
+**9.2 [меняет]** Передать скрипты и открытую часть ключа:
 ```powershell
-scp -i $K2 ops/host/deploy-user.sh "$KD.pub" "${S2}:/root/"; ssh -i $K2 $S2 "sed -i 's/\r$//' /root/deploy-user.sh; install -m 0755 /root/deploy-user.sh /usr/local/sbin/ && deploy-user.sh --pubkey /root/$(Split-Path "$KD.pub" -Leaf) --apply"
+scp -i $K2 "$env:TEMP\me55-ops.tgz" "$KD.pub" "${S2}:"
 ```
-Должно быть: `DONE. Root login still works`. Откат: `ssh -i $K2 $S2 'userdel -r deploy; rm -f /etc/sudoers.d/me55-deploy'`.
+Должно быть: два файла, 100%. Откат: не нужен.
+```powershell
+ssh -i $K2 $S2 'tar -xzvf me55-ops.tgz'
+```
+Должно быть: список файлов. Откат: `ssh -i $K2 $S2 'rm -rf me55'`.
+Создать пользователя. Вход root пока остаётся:
+```powershell
+ssh -i $K2 $S2 "bash me55/ops/host/deploy-user.sh --pubkey $(Split-Path "$KD.pub" -Leaf) --apply"
+```
+Должно быть: `DONE. Root login still works`. Откат: `ssh -i $K2 $S2 'userdel -r deploy'`.
 
 **9.3 [меняет]** Закрыть вход root и вход по паролю. Команда идёт уже от `deploy`: если он не работает, ничего не закроется.
 ```powershell
@@ -503,4 +529,5 @@ ssh -i $KD "deploy@$IP2" 'sudo deploy-user.sh --confirm'
 | Проверка нашла `ALARM` на любом сервере | Выключить в панели, не чистить. Другой вход держит связь. Новый список без этого узла (часть 4), переустановка с новым ключом |
 | Украден ключ подписи списка | Заменить его можно только новым выпуском программы (`MAINTAINER_PUBKEY`). Пока выпуска нет, взломщик может назначать серверы, но не читать переписку |
 | Оба входа недоступны | Сообщения ждут у отправителей. Поднять любой новый сервер по части 5 и опубликовать список на зеркале |
+| Первый вход (46) недоступен надолго | У людей с обычным входом есть только он: второй сервер принимает только "Через веб". Пусть включат "Через веб", или поднимай 46 по части 3, вариант А |
 | Список просрочен | Программа переходит на встроенный адрес 46. Часть 4 |
