@@ -61,7 +61,7 @@ impl MessageStore {
             return Ok(());
         }
         // P11/P12 reserved this table but shipped no writer. Never discard unknown data.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::SchemaStep::begin(&self.conn)?;
         let count: i64 = tx.query_row("SELECT count(*) FROM mailbox_fetch", [], |r| r.get(0))?;
         ensure!(
             count == 0,

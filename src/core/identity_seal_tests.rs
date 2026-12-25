@@ -266,8 +266,9 @@ fn seal_flag_is_off_by_default() {
 #[test]
 fn restored_identity_has_a_generation_above_any_former_one() {
     let (_dir, lock) = profile();
-    let now = prekey_lifecycle::now();
     let mut old = Identity::load_with(&lock, &Store::default(), false).unwrap();
+    // After the first key: a machine slow by a second must not rotate into its past.
+    let now = prekey_lifecycle::now();
     let copy = serde_json::to_vec(&old.to_file()).unwrap();
     // The old device goes on and rotates after the copy.
     for step in 1..=5 {

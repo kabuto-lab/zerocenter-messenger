@@ -183,6 +183,8 @@ pub struct P2PNode {
     /// the webview can detect missed push (bounded channel overflow) and force
     /// a full history resync instead of trusting a single subscribe/timer.
     ui_revision: AtomicU64,
+    /// Numbers of the latest group requests that did create a group.
+    group_requests: std::collections::VecDeque<[u8; 16]>,
     /// Declared last so storage, sessions and network handles drop first.
     _profile_lock: ProfileLock,
 }
@@ -288,7 +290,9 @@ pub enum NodeCommand {
     /// Self-issued: leave the group.
     GroupLeave(crate::protocol::GroupId),
     /// GUI/bridge commands acknowledge the durable commit, not channel enqueue.
-    GroupCreateStored(String, Vec<PeerId>, tokio::sync::oneshot::Sender<Result<(), String>>),
+    /// The third field numbers the user's request: when an answer was lost or came
+    /// too late and the page asks again with the same number, nothing is created.
+    GroupCreateStored(String, Vec<PeerId>, Option<[u8; 16]>, tokio::sync::oneshot::Sender<Result<(), String>>),
     GroupSendStored(crate::protocol::GroupId, String, tokio::sync::oneshot::Sender<Result<(), String>>),
     GroupLeaveStored(crate::protocol::GroupId, tokio::sync::oneshot::Sender<Result<(), String>>),
 
@@ -518,6 +522,7 @@ impl P2PNode {
             cached_pq_prekeys: HashMap::new(),
             gui_tx: None,
             ui_revision: AtomicU64::new(0),
+            group_requests: Default::default(),
             _profile_lock: profile_lock,
         })
     }
@@ -1495,8 +1500,8 @@ impl P2PNode {
                             self.handle_group_create(&mut swarm, name, members);
                             self.bump_ui_revision();
                         }
-                        Some(NodeCommand::GroupCreateStored(name, members, reply)) => {
-                            let result = self.durable_group_create(&mut swarm, name, members).map_err(|e| e.to_string());
+                        Some(NodeCommand::GroupCreateStored(name, members, request, reply)) => {
+                            let result = self.create_group_once(&mut swarm, name, members, request).map_err(|e| e.to_string());
                             if result.is_ok() { self.bump_ui_revision(); }
                             let _ = reply.send(result);
                         }
@@ -4899,6 +4904,7 @@ impl P2PNode {
             return Ok(());
         }
         let needed = (Self::OTPK_POOL_TARGET - unused) as usize;
+        let mut keys = zeroize::Zeroizing::new(Vec::with_capacity(needed));
         for _ in 0..needed {
             let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
             let public = X25519Pub::from(&secret);
@@ -4909,8 +4915,9 @@ impl P2PNode {
                 .identity
                 .signing_key()
                 .sign(&prekey_signing_bytes(public.as_bytes()));
-            store.add_my_otpk(&secret.to_bytes(), public.as_bytes(), &sig.to_bytes())?;
+            keys.push((secret.to_bytes(), public.to_bytes(), sig.to_bytes()));
         }
+        store.add_my_otpks(&keys)?;
         info!(
             "Replenished OTPK pool: generated {} new keys (was {} unused, target {})",
             needed,
@@ -6514,6 +6521,42 @@ mod skd_gate_tests {
 #[cfg(test)]
 mod otpk_gate_tests {
     use super::*;
+
+    /// A phone or a cheap laptop may need 20 ms and more for one wait, and the
+    /// first start used to wait hundreds of times. Time is only printed: the
+    /// number of waits is what this code decides.
+    #[tokio::test]
+    async fn the_first_start_does_not_wait_for_the_disk_hundreds_of_times() {
+        use crate::storage::disk_meter;
+        for delay in [Duration::ZERO, Duration::from_millis(20)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = Config::with_profile("first-start-test")
+                .with_data_dir(dir.path().into()).with_port(0);
+            config.disable_mdns = true;
+            config.use_default_bootstraps = false;
+            config.bootstrap_nodes.clear();
+            config.relay_addrs.clear();
+            let identity = Identity::generate();
+            let mut waits = Vec::new();
+            for _ in 0..2 {
+                let lock = ProfileLock::acquire(&config.data_dir).unwrap();
+                let began = std::time::Instant::now();
+                disk_meter::start(delay);
+                let mut node = P2PNode::new(config.clone(), identity.clone(), [0; 32],
+                    crate::crypto::keyring::DekSource::Ephemeral, lock).await.unwrap();
+                let opened = (disk_meter::stop(), began.elapsed());
+                disk_meter::start(delay);
+                node.start().await.unwrap();
+                let started = (disk_meter::stop(), began.elapsed());
+                println!("disk waits with +{delay:?} each: open {opened:?}, start {started:?}");
+                assert_eq!(node.message_store.as_ref().unwrap().unused_otpk_count().unwrap(), P2PNode::OTPK_POOL_TARGET);
+                waits.push(opened.0 + started.0);
+            }
+            assert!(waits[0] > 0, "the meter saw nothing");
+            assert!(waits[0] <= 12, "first start waited for the disk {} times", waits[0]);
+            assert!(waits[1] <= 4, "an ordinary start waited for the disk {} times", waits[1]);
+        }
+    }
 
     fn fresh_peer() -> PeerId {
         // Generate a unique PeerId from a random Ed25519 keypair —

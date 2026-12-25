@@ -54,10 +54,15 @@ jobs:
           distribution: temurin
           java-version: 21
       - run: choco install nasm --version 2.16.3 -y --no-progress && choco install ninja --version 1.13.2 -y --no-progress
+      - name: Pinned libclang
+        working-directory: ${{ matrix.directory }}
+        run: ./release/get-libclang.ps1 -Out "$env:RUNNER_TEMP/libclang"
       - name: NDK and Tauri CLI
         run: |
           1..20 | ForEach-Object { 'y' } | & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "ndk;$env:NDK_VERSION" | Out-Null
           if (-not (Test-Path "$env:ANDROID_HOME/ndk/$env:NDK_VERSION")) { throw 'NDK was not installed' }
+          # Tauri takes the newest NDK it finds and ignores NDK_HOME, so only ours may stay.
+          Get-ChildItem "$env:ANDROID_HOME/ndk" -Directory | Where-Object Name -ne $env:NDK_VERSION | Remove-Item -Recurse -Force
           cargo install tauri-cli --locked --version $env:TAURI_CLI_VERSION
           exit $LASTEXITCODE
       - name: A tag must name the version it builds
@@ -69,7 +74,7 @@ jobs:
           if ("v$($version.Split(' ')[0])" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME, version $version" }
       - name: Build
         working-directory: ${{ matrix.directory }}
-        run: ./ops/https/build-product.ps1 -Release -Android -SkipTests -Out "$env:RUNNER_TEMP/out" -Nasm "$env:ProgramFiles/NASM" -Ndk "$env:ANDROID_HOME/ndk/$env:NDK_VERSION"
+        run: ./ops/https/build-product.ps1 -Release -Android -SkipTests -Out "$env:RUNNER_TEMP/out" -Nasm "$env:ProgramFiles/NASM" -LibClang "$env:RUNNER_TEMP/libclang/clang/native" -Ndk "$env:ANDROID_HOME/ndk/$env:NDK_VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: UNSIGNED-${{ matrix.copy }}

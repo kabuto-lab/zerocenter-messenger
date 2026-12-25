@@ -134,13 +134,41 @@ try {
       const uses = [...text.matchAll(/uses:\s*(\S+)/g)].map(match => match[1]);
       assert.ok(uses.length > 0);
       for (const use of uses) assert.match(use, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${name}: ${use}`);
+      // One libclang and one NDK for every job that compiles BoringSSL.
+      const builds = text.match(/-Nasm "\$env:ProgramFiles\/NASM"/g).length;
+      assert.equal(text.match(/-LibClang "\$env:RUNNER_TEMP\/libclang\/clang\/native"/g)?.length, builds, name);
+      assert.equal(text.match(/release\/get-libclang\.ps1 -Out "\$env:RUNNER_TEMP\/libclang"/g)?.length, builds, name);
+      assert.equal(text.match(/sdkmanager\.bat/g).length, text.match(/Where-Object Name -ne \$env:NDK_VERSION \| Remove-Item/g)?.length, name);
       assert.ok(!/secrets\s*[.[]|pull_request_target|contents:\s*write|id-token/.test(text), name);
       assert.equal(uses.filter(use => use.startsWith('actions/checkout@')).length, text.match(/persist-credentials: false/g).length, name);
       assert.ok(text.includes(`RUST_VERSION: "${pins.rust}"`) && text.includes(`TAURI_CLI_VERSION: "${pins.tauriCli}"`) && text.includes(`NDK_VERSION: "${pins.ndk}"`), name);
     }
     assert.ok(!/pull_request|branches/.test(fs.readFileSync(path.join(directory, 'release.yml'), 'utf8').split('\njobs:')[0].replace(/^#.*$/mg, '')));
+    assert.match(fs.readFileSync(path.join(root, 'release/libclang.txt'), 'utf8'), /^libclang==18\.1\.1 --hash=sha256:[0-9a-f]{64}\s*$/m);
     const wrapper = fs.readFileSync(path.join(root, 'gen/android/gradle/wrapper/gradle-wrapper.properties'), 'utf8');
     assert.ok(wrapper.includes(`gradle-${pins.gradle}-bin.zip`) && /distributionSha256Sum=[0-9a-f]{64}/.test(wrapper));
+  });
+
+  test('the CI parts of the Rust tests cover everything once', () => {
+    const {shards, integrationTests, LIBRARY_CUT} = require('../ops/ci/test-shards.cjs');
+    const all = integrationTests(), parts = shards(), targets = Object.values(parts).flatMap(part => part.targets);
+    assert.ok(all.length > 20 && all.includes('two_node_e2e'));
+    assert.deepEqual(targets.filter((_, index) => targets[index - 1] === '--test').sort(), all);
+    assert.equal(targets.filter(target => target === '--bins').length, 1);
+    // The library runs twice: a filter and exactly its negation. Nobody else filters.
+    assert.deepEqual(Object.values(parts).filter(part => part.targets.includes('--lib')).map(part => part.filter), [[LIBRARY_CUT], ['--skip', LIBRARY_CUT]]);
+    assert.ok(Object.values(parts).every(part => part.targets.includes('--lib') ? part.targets.length === 1 : part.filter.length === 0));
+    assert.ok(shards([...all, 'brand_new']).rest.targets.includes('brand_new'), 'a new file runs without being named');
+    assert.throws(() => shards(all.filter(name => name !== 'two_node_e2e')), /does not exist/);
+    const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
+    assert.deepEqual(ci.match(/shard: \[(.+)\]/)[1].split(', '), Object.keys(parts));
+    assert.ok(ci.includes('node ops/ci/test-shards.cjs ${{ matrix.shard }}'));
+  });
+
+  test('the Mac workflow is started by hand only', () => {
+    const text = fs.readFileSync(path.join(root, '.github/workflows/macos.yml'), 'utf8').replace(/\r/g, '').replace(/^#.*$/mg, '');
+    const triggers = text.split('\non:')[1].split('\npermissions:')[0];
+    assert.deepEqual([...triggers.matchAll(/^  (\w+):/mg)].map(match => match[1]), ['workflow_dispatch']);
   });
   console.log(`release tools: ${passed} passed`);
 } finally {

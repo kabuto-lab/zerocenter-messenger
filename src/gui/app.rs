@@ -694,10 +694,12 @@ mod cmd {
         state: tauri::State<'_, AppState>,
         name: String,
         members: Vec<String>,
+        request_id: Option<String>,
     ) -> Result<(), String> {
+        let request = request_id.as_deref().map(crate::voice_ipc::parse_client_id).transpose()?;
         let parsed: Result<Vec<PeerId>, _> = members.iter().map(|s| s.parse::<PeerId>()).collect();
         let parsed = parsed.map_err(|e| format!("invalid member peer id: {}", e))?;
-        round_trip(&state, |reply| NodeCommand::GroupCreateStored(name, parsed, reply)).await?
+        round_trip(&state, |reply| NodeCommand::GroupCreateStored(name, parsed, request, reply)).await?
     }
 
     #[tauri::command]

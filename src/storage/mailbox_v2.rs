@@ -230,7 +230,7 @@ impl MessageStore {
             self.migrate_mailbox_fetch_identity()?;
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::SchemaStep::begin(&self.conn)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS mailbox_jobs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             source_kind INTEGER NOT NULL CHECK(source_kind IN (0,1)),

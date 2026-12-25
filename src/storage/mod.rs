@@ -1,4 +1,6 @@
 mod store;
+#[cfg(test)]
+pub(crate) mod disk_meter;
 /// Encrypted profile backup, off by default (R1).
 pub mod backup;
 

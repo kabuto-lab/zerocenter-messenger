@@ -82,7 +82,7 @@ impl MessageStore {
         if version >= 7 {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::SchemaStep::begin(&self.conn)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS receive_branches (
             tag BLOB PRIMARY KEY, expires_at INTEGER NOT NULL, size INTEGER NOT NULL, body BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS receive_branch_tombstones (tag BLOB PRIMARY KEY,expires_at INTEGER NOT NULL,body BLOB NOT NULL);

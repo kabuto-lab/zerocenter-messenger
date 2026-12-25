@@ -58,7 +58,7 @@ impl MessageStore {
         if version >= 6 {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::super::SchemaStep::begin(&self.conn)?;
         // Rebuild the CHECK constraint without changing identity/history links.
         tx.execute_batch("ALTER TABLE dm_deliveries RENAME TO dm_deliveries_v5;
             CREATE TABLE dm_deliveries (

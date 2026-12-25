@@ -55,7 +55,7 @@ async function harness() {
   };
   const window={__TAURI__:{core:{invoke:api},event:{listen:async(name,callback)=>{listeners.tauri[name]=callback;return()=>{unlistened++;};}}},addEventListener:(name,callback)=>(listeners.window[name]??=[]).push(callback),history:{pushState(){}}};
   const sandbox={window,document,console,Map,Set,Date,Math,Number,String,Boolean,Object,Array,JSON,Promise,
-    ME55_ICONS:new Proxy({},{get:()=>'<svg aria-hidden="true"></svg>'}),matchMedia:()=>({matches:false}),
+    crypto:require('node:crypto').webcrypto,Uint8Array,ME55_ICONS:new Proxy({},{get:()=>'<svg aria-hidden="true"></svg>'}),matchMedia:()=>({matches:false}),
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     setTimeout:(callback)=>setTimeout(callback,0),clearTimeout,setInterval:()=>1,clearInterval:()=>{cleared++;},
     location:{href:'tauri://localhost'},navigator:{clipboard:{writeText:async()=>{}}},

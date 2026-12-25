@@ -171,6 +171,14 @@ async fn silent_forged_and_expired_mirrors_do_not_stop_a_good_one() {
     let directory = tempfile::tempdir().unwrap();
     let good = list(60, 600);
 
+    // What a good mirror alone costs on this machine. Windows needs 2 s to refuse
+    // the IPv6 half of "localhost", once per connection, and that is not our wait.
+    let alone = mirror(&good, &owner, &owner).await;
+    let began = Instant::now();
+    discover(&ManifestSource::Lab(alone.source.clone()), directory.path()).await.unwrap();
+    let alone = began.elapsed();
+
+    let directory = tempfile::tempdir().unwrap();
     let (dead, _task) = silent().await;
     let last = mirror(&good, &owner, &owner).await;
     let mut source = last.source.clone();
@@ -181,10 +189,11 @@ async fn silent_forged_and_expired_mirrors_do_not_stop_a_good_one() {
         .unwrap();
     assert_eq!(origin, ManifestOrigin::Mirror);
     assert_eq!(found.issued_at, good["issued_at"]);
+    // Waiting the silent mirror out would add its whole download deadline.
+    let added = began.elapsed().saturating_sub(alone);
     assert!(
-        began.elapsed() < Duration::from_secs(6),
-        "silent mirror held startup for {:?}",
-        began.elapsed()
+        added < Duration::from_secs(4),
+        "silent mirror held startup for {added:?} more than {alone:?}"
     );
 
     let forged = mirror(&good, &stranger, &owner).await;

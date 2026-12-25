@@ -517,7 +517,7 @@ async fn a_group_of_three_with_one_member_offline_gets_the_same_recording() {
     acquaint(&alice, &carol).await;
     let members = vec![bob.peer(), carol.peer()];
     alice
-        .ask(|tx| NodeCommand::GroupCreateStored("Трое".into(), members, tx))
+        .ask(|tx| NodeCommand::GroupCreateStored("Трое".into(), members, None, tx))
         .await
         .unwrap();
     let group = alice.ask(NodeCommand::QueryGroups).await.remove(0);

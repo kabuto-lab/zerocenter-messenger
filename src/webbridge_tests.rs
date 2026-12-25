@@ -16,7 +16,7 @@ async fn group_api_waits_for_commit_and_propagates_storage_failure() {
             let command = tokio::time::timeout(Duration::from_secs(2),receiver.recv()).await.unwrap().unwrap();
             assert!(!request.is_finished(), "enqueue alone must not acknowledge {method}");
             let reply = match command {
-                NodeCommand::GroupCreateStored(_,_,reply) |
+                NodeCommand::GroupCreateStored(_,_,_,reply) |
                 NodeCommand::GroupSendStored(_,_,reply) |
                 NodeCommand::GroupLeaveStored(_,reply) => reply,
                 _ => panic!("group API did not use a durable command"),
@@ -69,11 +69,16 @@ impl Drop for Bridge {
 }
 
 async fn bridge() -> Bridge {
+    let (cmd, commands) = mpsc::channel(32);
+    bridge_to(cmd, commands, REPLY_LIMIT).await
+}
+
+/// `commands` stays with the test when it plays the node itself.
+async fn bridge_to(cmd: mpsc::Sender<NodeCommand>, commands: mpsc::Receiver<NodeCommand>, limit: Duration) -> Bridge {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/", listener.local_addr().unwrap());
     let auth = Arc::new(BridgeAuth::from_hex(&hex::encode([41; 32])).unwrap());
     let active = Arc::new(Semaphore::new(1));
-    let (cmd, commands) = mpsc::channel(32);
     let (events, _) = broadcast::channel::<String>(128);
     let source = events.clone();
     let task = tokio::spawn(async move {
@@ -86,7 +91,7 @@ async fn bridge() -> Bridge {
                 source.subscribe(),
             );
             tokio::spawn(async move {
-                let _ = handle_conn(stream, cmd, events, auth, active).await;
+                let _ = handle_conn(stream, cmd, events, auth, active, limit).await;
             });
         }
     });
@@ -254,7 +259,8 @@ async fn unauthenticated_socket_expires_without_receiving_events() {
 
 #[tokio::test]
 async fn stalled_node_reply_has_bounded_lifetime() {
-    let mut bridge = bridge().await;
+    let (cmd, commands) = mpsc::channel(32);
+    let mut bridge = bridge_to(cmd, commands, Duration::from_millis(500)).await;
     let mut ws = connect(&bridge).await;
     authenticate(&mut ws, &[41; 32]).await;
     ws.next().await.unwrap().unwrap();
@@ -264,11 +270,108 @@ async fn stalled_node_reply_has_bounded_lifetime() {
     .await
     .unwrap();
     let unanswered = bridge.commands.recv().await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(6), ws.next())
-        .await
-        .unwrap();
-    assert!(!matches!(result, Some(Ok(Message::Text(_)))));
+    // The page hears which request got no answer, and the bridge goes on.
+    let reply = tokio::time::timeout(Duration::from_secs(6), ws.next()).await.unwrap().unwrap().unwrap();
+    let reply: Value = serde_json::from_str(&reply.into_text().unwrap()).unwrap();
+    assert_eq!((&reply["id"], &reply["ok"]), (&json!(1), &json!(false)));
+    assert!(reply["error"].as_str().unwrap().contains("timed out"));
     drop(unanswered);
+    assert!(ask(&mut ws, "unknown_method", json!({})).await.unwrap_err().contains("unknown method"));
+}
+
+#[tokio::test]
+async fn requests_sent_right_before_closing_still_reach_the_node() {
+    let mut bridge = bridge().await;
+    let mut ws = session(&bridge).await;
+    let peer = crate::Identity::generate().peer_id().to_string();
+    for text in ["one", "two", "three"] {
+        let frame = json!({"id": 1, "method": "send_message", "params": {"recipient": peer, "content": text}});
+        ws.feed(Message::Text(frame.to_string())).await.unwrap();
+    }
+    ws.close(None).await.unwrap();
+    for text in ["one", "two", "three"] {
+        match tokio::time::timeout(Duration::from_secs(5), bridge.commands.recv()).await.unwrap().unwrap() {
+            NodeCommand::SendStored(_, content, _) => assert_eq!(content, text),
+            _ => panic!("wrong command"),
+        }
+    }
+}
+
+/// A real node whose every wait for the disk lasts `delay` longer, in a thread of
+/// its own: the bridge must live on while the node is stuck.
+fn node_with_slow_disk(delay: Duration) -> (tempfile::TempDir, mpsc::Sender<NodeCommand>) {
+    use crate::{core::ProfileLock, crypto::keyring::DekSource, Config, Identity, P2PNode};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (cmd, commands) = mpsc::channel(32);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            crate::storage::disk_meter::start(Duration::ZERO);
+            let mut config = Config::with_profile("bridge-slow-disk").with_data_dir(path.clone()).with_port(0);
+            config.disable_mdns = true;
+            config.use_default_bootstraps = false;
+            config.bootstrap_nodes.clear();
+            config.relay_addrs.clear();
+            let lock = ProfileLock::acquire(&path).unwrap();
+            let mut node = P2PNode::new(config, Identity::generate(), [0; 32], DekSource::Ephemeral, lock).await.unwrap();
+            node.start().await.unwrap();
+            crate::storage::disk_meter::start(delay);
+            let _ = node.run_with_commands(commands).await;
+        });
+    });
+    (dir, cmd)
+}
+
+async fn patient_answer(ws: &mut Client) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(60), ws.next()).await.unwrap()
+        .expect("the bridge closed the connection").unwrap();
+    serde_json::from_str(&frame.into_text().unwrap()).unwrap()
+}
+
+async fn group_names(ws: &mut Client) -> Vec<String> {
+    ws.send(Message::Text(json!({"id": 9, "method": "get_groups"}).to_string())).await.unwrap();
+    let reply = patient_answer(ws).await;
+    assert_eq!(reply["id"], 9);
+    reply["result"].as_array().unwrap().iter().map(|group| group["name"].as_str().unwrap().into()).collect()
+}
+
+/// R9: on a busy disk the old bridge closed after 5 s, the node made the group all
+/// the same, and pressing the button again made another one.
+#[tokio::test]
+async fn a_group_made_on_a_slow_disk_keeps_the_bridge_and_is_made_once() {
+    let (_dir, cmd) = node_with_slow_disk(Duration::from_secs(2));
+    let (_unused, commands) = mpsc::channel(1);
+    let bridge = bridge_to(cmd, commands, REPLY_LIMIT).await;
+    let mut ws = session(&bridge).await;
+    let create = |name: &str, number: u8| Message::Text(json!({"id": 1, "method": "create_group",
+        "params": {"name": name, "members": [], "requestId": hex::encode([number; 16])}}).to_string());
+
+    let began = std::time::Instant::now();
+    ws.send(create("one", 1)).await.unwrap();
+    let reply = patient_answer(&mut ws).await;
+    assert_eq!((&reply["id"], &reply["ok"]), (&json!(1), &json!(true)), "{reply}");
+    assert!(began.elapsed() > Duration::from_secs(5), "the command was not slow: {:?}", began.elapsed());
+    assert_eq!(group_names(&mut ws).await, ["one"]);
+
+    // The answer got lost with the page; the next page repeats the request.
+    ws.send(create("two", 2)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(ws);
+    let mut ws = session(&bridge).await;
+    ws.send(create("two", 2)).await.unwrap();
+    assert_eq!(patient_answer(&mut ws).await["ok"], true);
+    let mut names = group_names(&mut ws).await;
+    names.sort();
+    assert_eq!(names, ["one", "two"]);
+
+    // Another number is another wish, even with the same name.
+    ws.send(create("two", 3)).await.unwrap();
+    assert_eq!(patient_answer(&mut ws).await["ok"], true);
+    assert_eq!(group_names(&mut ws).await.len(), 3);
+    ws.send(Message::Text(json!({"id": 1, "method": "create_group",
+        "params": {"name": "bad", "members": [], "requestId": "zz"}}).to_string())).await.unwrap();
+    assert_eq!(patient_answer(&mut ws).await["ok"], false);
 }
 
 #[tokio::test]
@@ -285,7 +388,8 @@ async fn authenticated_flood_is_closed_before_all_commands_are_processed() {
         .unwrap();
     }
     ws.flush().await.unwrap();
-    let replies = tokio::time::timeout(Duration::from_secs(3), async {
+    // Only against hanging: the count below is the check, not the speed.
+    let replies = tokio::time::timeout(Duration::from_secs(30), async {
         let mut count = 0;
         while let Some(Ok(Message::Text(_))) = ws.next().await {
             count += 1;

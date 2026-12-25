@@ -35,7 +35,7 @@ impl MessageStore {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < 4 {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = super::SchemaStep::begin(&self.conn)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS dm_deliveries (
                     outbox_id INTEGER PRIMARY KEY,

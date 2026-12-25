@@ -93,5 +93,32 @@ const {harness}=require('./ui_transport.cjs');
   assert.equal(older.params.beforeTimestamp,now);assert.equal(older.params.beforeId,11);
   await groups.run("loadThread('g:team')");
   assert.equal(groups.state().histories.get('g:team').rows.length,70);
+  // A repeated "create group" after a lost answer is the same request.
+  const maker=await harness(),made=[];
+  maker.run('openChat=async key=>{opened=key;}');maker.context.opened=null;
+  maker.handlers.get_groups=()=>made.map(g=>({...g}));
+  let answer='lost';
+  maker.handlers.create_group=params=>{
+    if(!made.some(g=>g.request===params.requestId))made.push({request:params.requestId,group_id:'g'+made.length,name:params.name,is_founder:true,member_count:1,epoch:0,last_incoming_id:0});
+    if(answer==='lost')throw new Error('node command reply timed out');
+    return null;
+  };
+  const submit=async(name,member=[])=>{const {form,error}=maker.form({name,member});form.id='group-form';maker.context.form=form;await maker.run('submitForm(form)');return error.textContent;};
+  assert.ok(await submit('Team'));
+  const numbers=()=>maker.calls.filter(c=>c.command==='create_group').map(c=>c.params.requestId);
+  answer='ok';
+  assert.equal(await submit('Team'),'');
+  assert.equal(made.length,1);assert.equal(maker.context.opened,'g:g0');
+  assert.equal(numbers().length,1,'the list already shows the group: nothing to ask for');
+  assert.match(numbers()[0],/^[0-9a-f]{32}$/);
+  // The group is not there yet: the same number goes to the node again.
+  maker.handlers.get_groups=()=>[];answer='lost';await submit('Late');await submit('Late');
+  assert.equal(numbers()[1],numbers()[2]);assert.notEqual(numbers()[1],numbers()[0]);assert.equal(made.length,2);
+  maker.handlers.get_groups=()=>made.map(g=>({...g}));answer='ok';assert.equal(await submit('Late'),'');
+  assert.equal(made.length,2);await maker.run('sync()');
+  assert.equal(await submit('Team'),'','a second group of the same name is allowed once the first one is confirmed');
+  assert.equal(made.length,3);assert.notEqual(numbers()[3],numbers()[0]);
+  answer='lost';await submit('Team');await submit('Other');
+  assert.notEqual(numbers()[5],numbers()[4],'another name is another request');
   console.log('ui_delivery.cjs: PASS actual application statuses, retry deduplication, draft retention and deletion warning; no browser');
 })().catch(error=>{console.error(error);process.exitCode=1;});

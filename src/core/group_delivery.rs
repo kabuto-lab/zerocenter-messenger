@@ -98,6 +98,21 @@ impl P2PNode {
         Ok(())
     }
 
+    /// Kept in memory only. After a restart of the node the page finds the group
+    /// in the list before it asks again.
+    pub(super) fn create_group_once(
+        &mut self, swarm: &mut Swarm<Behaviour>, name: String, members: Vec<PeerId>, request: Option<[u8; 16]>,
+    ) -> Result<()> {
+        const REMEMBERED: usize = 64;
+        if request.is_some_and(|request| self.group_requests.contains(&request)) { return Ok(()); }
+        self.durable_group_create(swarm, name, members)?;
+        if let Some(request) = request {
+            if self.group_requests.len() == REMEMBERED { self.group_requests.pop_front(); }
+            self.group_requests.push_back(request);
+        }
+        Ok(())
+    }
+
     pub(super) fn durable_group_create(
         &mut self, swarm: &mut Swarm<Behaviour>, name: String, mut members: Vec<PeerId>,
     ) -> Result<()> {
