@@ -120,5 +120,55 @@ const {harness}=require('./ui_transport.cjs');
   assert.equal(made.length,3);assert.notEqual(numbers()[3],numbers()[0]);
   answer='lost';await submit('Team');await submit('Other');
   assert.notEqual(numbers()[5],numbers()[4],'another name is another request');
+
+  // L1: the answer was lost, the group was made, seen in the list and left.
+  const quitter=await harness();let groupsNow=[],calls=0,lose=true;const used=new Map();
+  quitter.run('openChat=async()=>{}');
+  quitter.handlers.get_groups=()=>groupsNow.map(g=>({...g}));
+  quitter.handlers.create_group=params=>{
+    calls++;
+    if(!used.has(params.requestId)){used.set(params.requestId,true);groupsNow.push({group_id:'q'+used.size,name:params.name,is_founder:true,member_count:1,epoch:0,last_incoming_id:0});}
+    if(lose)throw new Error('node command reply timed out');
+    return null;
+  };
+  const make=async()=>{const {form,error}=quitter.form({name:'Team',member:[]});form.id='group-form';quitter.context.form=form;await quitter.run('submitForm(form)');return error.textContent;};
+  assert.ok(await make());lose=false;
+  await quitter.run('sync()');groupsNow=[];await quitter.run('sync()');
+  assert.equal(await make(),'','a left group must not block a new one of the same name');
+  assert.equal(calls,2);assert.equal(groupsNow.length,1);
+  // Left before any list showed it: one refusal at most, then a new number.
+  lose=true;groupsNow=[];await quitter.run('sync()');assert.ok(await make());lose=false;groupsNow=[];
+  assert.ok(await make());assert.equal(await make(),'');assert.equal(groupsNow.length,1);
+
+  // M1: a text repeated after a lost answer keeps its number.
+  for(const group of [false,true]){
+    const chat=await harness(),key=group?'g:team':'d:friend',stored=[],numbers=new Set();let mode='late';
+    const command=group?'send_group_message':'send_message';
+    chat.handlers.get_contacts=()=>[{peer_id:'friend',alias:'Friend',last_incoming_id:0}];
+    chat.handlers.get_groups=()=>[{group_id:'team',name:'Team',is_founder:true,member_count:1,epoch:0,last_incoming_id:0}];
+    const page=()=>stored.map(m=>({...m}));
+    chat.handlers.get_message_page=chat.handlers.get_group_message_page=chat.handlers.get_group_messages=page;
+    chat.handlers[command]=params=>{
+      if(mode==='refused')throw new Error('node command reply timed out');
+      if(!numbers.has(params.requestId)){numbers.add(params.requestId);stored.push({id:stored.length+1,is_own:true,content:params.content,timestamp:now,expires_at:now+3600});}
+      if(mode==='late')throw new Error('node command reply timed out');
+      return group?null:stored.length;
+    };
+    chat.run('renderMessages=()=>{}');await chat.run('sync()');
+    chat.state().selected=key;chat.run('renderConversation()');await chat.run(`loadThread('${key}')`);
+    const input=chat.run("$('#message-input')");
+    const send=async text=>{input.value=text;await chat.run('sendMessage()');return chat.state().sendErrors.get(key)||'';};
+    const sent=()=>chat.calls.filter(c=>c.command===command).map(c=>c.params.requestId);
+    assert.match(await send('hi'),/Текст сохранён/);mode='ok';assert.equal(await send('hi'),'');
+    assert.match(sent()[0],/^[0-9a-f]{32}$/);assert.equal(sent()[1],sent()[0]);assert.equal(stored.length,1);
+    assert.equal(await send('hi'),'','the same words later are a new message');assert.equal(stored.length,2);
+    // The history shows the text before the button is pressed again.
+    mode='late';assert.ok(await send('late'));assert.equal(input.value,'late');
+    await chat.run('sync()');assert.equal(input.value,'');assert.equal(chat.state().sendErrors.has(key),false);
+    mode='ok';assert.equal(await send('late'),'');assert.equal(stored.length,4);
+    // Never carried out: nothing is taken for sent.
+    mode='refused';assert.ok(await send('late'));await chat.run('sync()');assert.equal(input.value,'late');
+    mode='ok';assert.equal(await send('late'),'');assert.equal(stored.length,5);
+  }
   console.log('ui_delivery.cjs: PASS actual application statuses, retry deduplication, draft retention and deletion warning; no browser');
 })().catch(error=>{console.error(error);process.exitCode=1;});

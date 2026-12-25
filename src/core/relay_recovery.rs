@@ -117,6 +117,45 @@ impl RelayRecovery {
         })
     }
 
+    /// Relays of the signed list first, compiled-in ones after them. The spares
+    /// always keep their place: a long list must not push them over the limit.
+    pub(super) fn signed_then_spare(signed: Vec<String>, spare: Vec<String>) -> Vec<String> {
+        let peer = |value: &str| {
+            crate::network::bootstrap::seed_address(value).ok()?.iter().last().and_then(
+                |part| match part {
+                    Protocol::P2p(peer) => Some(peer),
+                    _ => None,
+                },
+            )
+        };
+        let spare: Vec<_> = spare.into_iter().filter(|value| peer(value).is_some()).collect();
+        let mut peers: HashSet<_> = spare.iter().filter_map(|value| peer(value)).collect();
+        let mut room = MAX_RELAY_ROUTES.saturating_sub(spare.len());
+        let mut result: Vec<String> = Vec::new();
+        for value in signed {
+            let Some(peer) = peer(&value) else { continue };
+            if result.contains(&value) {
+                continue;
+            }
+            // A server on both lists has its place already, and keeps the signed rank.
+            if !spare.contains(&value) {
+                if room == 0 || (!peers.contains(&peer) && peers.len() >= MAX_RELAY_PEERS) {
+                    warn!("Signed server list names more relays than this client uses");
+                    continue;
+                }
+                room -= 1;
+                peers.insert(peer);
+            }
+            result.push(value);
+        }
+        for value in spare {
+            if !result.contains(&value) {
+                result.push(value);
+            }
+        }
+        result
+    }
+
     /// HttpsOnly: hold reservations on at most [`PACED_RELAYS`] ingresses and
     /// begin one attempt per tick. The others stay in reserve for failover, so a
     /// longer list adds survivability without adding simultaneous connections.
@@ -127,7 +166,6 @@ impl RelayRecovery {
 
     /// Adopt a refreshed route list. Routes that remain keep their listener and
     /// backoff; reservations through dropped routes are closed.
-    #[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
     pub(super) fn replace_routes(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
@@ -143,6 +181,10 @@ impl RelayRecovery {
         for dropped in old {
             if let Some(id) = dropped.listener {
                 swarm.remove_listener(id);
+                // libp2p does not wake a listener closed from outside: it would
+                // keep its place and go on offering the dropped address to others.
+                // Closing the connection ends both, and messages retry elsewhere.
+                let _ = swarm.disconnect_peer_id(dropped.peer);
             }
         }
         self.relays = relays;

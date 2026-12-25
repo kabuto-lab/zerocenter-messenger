@@ -540,8 +540,14 @@ mod cmd {
         state: tauri::State<'_, AppState>,
         recipient: String,
         content: String,
+        request_id: Option<String>,
     ) -> Result<i64, String> {
         let peer = recipient.parse::<PeerId>().map_err(err)?;
+        if let Some(request) = request_id.as_deref().map(crate::voice_ipc::parse_client_id).transpose()? {
+            let chat = crate::core::voice_api::VoiceChat::Direct(peer);
+            return round_trip(&state, |reply| NodeCommand::SendOnce(request, chat, content, reply))
+                .await??.ok_or_else(|| "Message was not stored".to_string());
+        }
         round_trip(&state, |reply| {
             NodeCommand::SendStored(peer, content, reply)
         })
@@ -707,8 +713,13 @@ mod cmd {
         state: tauri::State<'_, AppState>,
         group_id: String,
         content: String,
+        request_id: Option<String>,
     ) -> Result<(), String> {
         let gid = parse_gid(&group_id)?;
+        if let Some(request) = request_id.as_deref().map(crate::voice_ipc::parse_client_id).transpose()? {
+            let chat = crate::core::voice_api::VoiceChat::Group(gid);
+            return round_trip(&state, |reply| NodeCommand::SendOnce(request, chat, content, reply)).await?.map(|_| ());
+        }
         round_trip(&state, |reply| NodeCommand::GroupSendStored(gid, content, reply)).await?
     }
 

@@ -61,14 +61,14 @@ jobs:
           done
 
   test:
-    name: Rust tests (Windows, browser-tls, ${{ matrix.shard }})
+    name: Rust tests (Windows, ${{ matrix.shard }})
     strategy:
       # One failed part must not hide the result of the others.
       fail-fast: false
       matrix:
         # The parts are defined in ops/ci/test-shards.cjs; tests/release_tools.cjs
         # checks that this list names all of them.
-        shard: [lib-core, lib-rest, e2e-chat, e2e-keeper, rest]
+        shard: [lib-core, lib-rest, e2e-chat, e2e-keeper, rest, gui]
     runs-on: windows-2025
     timeout-minutes: 60
     steps:

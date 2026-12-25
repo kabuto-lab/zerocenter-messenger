@@ -410,6 +410,89 @@ use voice::{MAX_UPLOADS, MAX_UPLOAD_TOTAL, PART_BYTES, UPLOAD_TTL};
 type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 /// A new session; the bridge frees the single client slot asynchronously.
+/// The page gives up on a request by its own clock. What waited too long behind
+/// a stuck one must not be carried out after that.
+#[tokio::test]
+async fn a_request_that_expired_in_the_queue_never_reaches_the_node() {
+    let (cmd, commands) = mpsc::channel(32);
+    let mut bridge = bridge_to(cmd, commands, Duration::from_millis(600)).await;
+    let mut ws = session(&bridge).await;
+    let peer = crate::Identity::generate().peer_id().to_string();
+    for frame in [
+        json!({"id":1,"method":"get_groups"}),
+        json!({"id":2,"method":"send_message","params":{"recipient":peer,"content":"late"}}),
+        json!({"id":3,"method":"voice_upload_finish","params":{"client_id":hex::encode([1; 16])}}),
+    ] {
+        ws.send(Message::Text(frame.to_string())).await.unwrap();
+    }
+    let stuck = bridge.commands.recv().await.unwrap();
+    for id in 1..=3 {
+        let reply = patient_answer(&mut ws).await;
+        assert_eq!((&reply["id"], &reply["ok"]), (&json!(id), &json!(false)));
+        assert!(reply["error"].as_str().unwrap().contains("timed out"), "{reply}");
+    }
+    assert!(bridge.commands.try_recv().is_err(), "an expired request was carried out");
+
+    // The page may also leave while the expired ones are still waiting.
+    drop(stuck);
+    ws.send(Message::Text(json!({"id":4,"method":"get_groups"}).to_string())).await.unwrap();
+    let _stuck = bridge.commands.recv().await.unwrap();
+    // One in time goes to the node before the bridge forgets the page.
+    ws.send(Message::Text(json!({"id":5,"method":"send_message",
+        "params":{"recipient":peer,"content":"in time"}}).to_string())).await.unwrap();
+    ws.close(None).await.unwrap();
+    let last = tokio::time::timeout(Duration::from_secs(5), bridge.commands.recv()).await.unwrap().unwrap();
+    assert!(matches!(last, NodeCommand::SendStored(_, text, _) if text == "in time"));
+}
+
+/// The answer comes too late, the text is stored all the same, and the person
+/// presses the button again: the number of the request keeps it one message.
+#[tokio::test]
+async fn a_text_repeated_after_a_lost_answer_is_stored_once() {
+    let (_dir, cmd) = node_with_slow_disk(Duration::from_secs(1));
+    let (_unused, commands) = mpsc::channel(1);
+    let patient = bridge_to(cmd.clone(), commands, REPLY_LIMIT).await;
+    let mut ws = session(&patient).await;
+    ws.send(Message::Text(json!({"id":1,"method":"create_group",
+        "params":{"name":"team","members":[]}}).to_string())).await.unwrap();
+    assert_eq!(patient_answer(&mut ws).await["ok"], true);
+    ws.send(Message::Text(json!({"id":1,"method":"get_groups"}).to_string())).await.unwrap();
+    let group = patient_answer(&mut ws).await["result"][0]["group_id"].as_str().unwrap().to_owned();
+    let peer = crate::Identity::generate().peer_id().to_string();
+
+    let (_unused, commands) = mpsc::channel(1);
+    let hasty = bridge_to(cmd, commands, Duration::from_millis(300)).await;
+    let mut page = session(&hasty).await;
+    for (number, method, history, chat) in [
+        (1u8, "send_message", "get_messages", json!({"recipient":peer,"contact":peer})),
+        (2, "send_group_message", "get_group_messages", json!({"groupId":group})),
+    ] {
+        let send = |text: &str, number: u8| {
+            let mut params = chat.clone();
+            params["content"] = json!(text);
+            params["requestId"] = json!(hex::encode([number; 16]));
+            Message::Text(json!({"id":2,"method":method,"params":params}).to_string())
+        };
+        page.send(send("hello", number)).await.unwrap();
+        let reply = patient_answer(&mut page).await;
+        assert!(reply["error"].as_str().unwrap().contains("timed out"), "the disk was not slow: {reply}");
+        ws.send(send("hello", number)).await.unwrap();
+        assert_eq!(patient_answer(&mut ws).await["ok"], true);
+        let count = |rows: &Value| rows["result"].as_array().unwrap().iter().filter(|m| m["content"] == "hello").count();
+        let ask = Message::Text(json!({"id":3,"method":history,"params":chat}).to_string());
+        ws.send(ask.clone()).await.unwrap();
+        assert_eq!(count(&patient_answer(&mut ws).await), 1, "{method} made a double");
+
+        // The same words again are another message, and a number belongs to one text.
+        ws.send(send("hello", number + 10)).await.unwrap();
+        assert_eq!(patient_answer(&mut ws).await["ok"], true);
+        ws.send(ask).await.unwrap();
+        assert_eq!(count(&patient_answer(&mut ws).await), 2);
+        ws.send(send("other words", number)).await.unwrap();
+        assert_eq!(patient_answer(&mut ws).await["ok"], false);
+    }
+}
+
 async fn session(bridge: &Bridge) -> Client {
     for _ in 0..200 {
         let mut ws = connect(bridge).await;

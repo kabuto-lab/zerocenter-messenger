@@ -150,8 +150,8 @@ try {
   });
 
   test('the CI parts of the Rust tests cover everything once', () => {
-    const {shards, integrationTests, LIBRARY_CUT} = require('../ops/ci/test-shards.cjs');
-    const all = integrationTests(), parts = shards(), targets = Object.values(parts).flatMap(part => part.targets);
+    const {shards, integrationTests, windowTests, LIBRARY_CUT} = require('../ops/ci/test-shards.cjs');
+    const all = integrationTests(), {gui, ...parts} = shards(), targets = Object.values(parts).flatMap(part => part.targets);
     assert.ok(all.length > 20 && all.includes('two_node_e2e'));
     assert.deepEqual(targets.filter((_, index) => targets[index - 1] === '--test').sort(), all);
     assert.equal(targets.filter(target => target === '--bins').length, 1);
@@ -160,8 +160,11 @@ try {
     assert.ok(Object.values(parts).every(part => part.targets.includes('--lib') ? part.targets.length === 1 : part.filter.length === 0));
     assert.ok(shards([...all, 'brand_new']).rest.targets.includes('brand_new'), 'a new file runs without being named');
     assert.throws(() => shards(all.filter(name => name !== 'two_node_e2e')), /does not exist/);
+    // The window has its own features; nothing of it is filtered away.
+    assert.deepEqual(gui, {targets: ['--lib', '--bins'], filter: [], features: 'gui,webbridge'});
+    assert.ok(windowTests().length >= 4);
     const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
-    assert.deepEqual(ci.match(/shard: \[(.+)\]/)[1].split(', '), Object.keys(parts));
+    assert.deepEqual(ci.match(/shard: \[(.+)\]/)[1].split(', '), [...Object.keys(parts), 'gui']);
     assert.ok(ci.includes('node ops/ci/test-shards.cjs ${{ matrix.shard }}'));
   });
 

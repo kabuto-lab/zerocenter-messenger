@@ -104,7 +104,6 @@ impl SeedRecovery {
 
     /// Adopt a refreshed candidate list, keeping what is already known about
     /// peers that stay in it (backoff, health, dials in progress).
-    #[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
     pub(super) fn replace(&mut self, mut fresh: Self) {
         for seed in &mut fresh.seeds {
             if let Some(old) = self.seeds.iter().find(|old| old.peer == seed.peer) {
@@ -117,6 +116,16 @@ impl SeedRecovery {
             }
         }
         *self = fresh;
+    }
+
+    /// Looked up once at start; a refreshed signed list does not make them stale.
+    fn dns_candidates(&self) -> Vec<(SeedTier, String)> {
+        self.seeds
+            .iter()
+            .flat_map(|seed| &seed.addresses)
+            .filter(|(tier, _)| *tier == SeedTier::Dns)
+            .map(|(tier, address)| (*tier, address.to_string()))
+            .collect()
     }
 
     pub(super) fn is_seed(&self, peer: PeerId) -> bool {
@@ -235,19 +244,19 @@ impl SeedRecovery {
     }
 }
 
-/// Where the HttpsOnly routes in use came from. Shown to the user: a stored or
-/// built-in list works, but may miss servers the owner has added since.
+/// Where the servers in use came from. A stored or built-in list works, but may
+/// miss servers the owner has added since.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerListSource {
-    /// No list applies: Legacy mode, default discovery disabled, or nothing found.
+    /// No list applies: default discovery disabled, or nothing found.
     #[default]
     None,
     /// Signed list downloaded by this run.
     Signed,
     /// Signed list from the local copy or a manual import; still in date.
     Stored,
-    /// Compiled-in ingress, because no valid signed list offered any.
+    /// Compiled-in servers, because no valid signed list offered any.
     BuiltIn,
 }
 
@@ -267,15 +276,22 @@ pub(super) struct PreparedStartup {
 
 type Discovered = (bootstrap::BootstrapManifest, bootstrap::ManifestOrigin);
 
+fn has_built_in_raw(source: &bootstrap::ManifestSource) -> bool {
+    !source.built_in_raw(crate::core::config::DEFAULT_RELAYS).is_empty()
+}
+
+/// Revoked entries are dropped from a valid list, possibly all of them.
+fn offers_raw_servers((manifest, _): &Discovered) -> bool {
+    !manifest.bootstraps.is_empty() || !manifest.roles.is_empty()
+}
+
 const DISCOVERY_RETRY: Duration = Duration::from_secs(15 * 60);
 const DISCOVERY_RETRY_OFFLINE: Duration = Duration::from_secs(2 * 60);
 const DISCOVERY_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
-#[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
 const UNUSABLE_GRACE: Duration = Duration::from_secs(120);
-#[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
 const MAX_RENEWAL_MARGIN_SECS: i64 = 3 * 24 * 3600;
 
-/// Keeps a long-running HttpsOnly node supplied with routes: a list signed for
+/// Keeps a long-running node supplied with routes: a list signed for
 /// a limited time runs out, and every server in it may be replaced, while the
 /// node stays up. Healthy nodes do not refetch, so this adds no regular traffic.
 pub(super) struct Discovery {
@@ -313,7 +329,7 @@ impl Discovery {
         discovery
     }
 
-    fn adopt(&mut self, found: Option<&Discovered>, has_signed_routes: bool) {
+    fn adopt(&mut self, found: Option<&Discovered>, has_signed_routes: bool, has_built_in: bool) {
         match found {
             Some((manifest, origin)) if has_signed_routes => {
                 self.list = match origin {
@@ -325,10 +341,10 @@ impl Discovery {
                 self.expires_at = Some(manifest.expires_at);
             }
             _ => {
-                self.list = if self.source.built_in_endpoints().is_empty() {
-                    ServerListSource::None
-                } else {
+                self.list = if has_built_in {
                     ServerListSource::BuiltIn
+                } else {
+                    ServerListSource::None
                 };
                 self.issued_at = 0;
                 self.expires_at = None;
@@ -348,7 +364,6 @@ impl Discovery {
     }
 
     /// Track route health and decide whether to ask the mirrors now.
-    #[cfg_attr(not(feature = "https-transport"), allow(dead_code))]
     fn due(&mut self, now: Instant, unix: i64, usable: bool) -> bool {
         if usable {
             self.unusable_since = None;
@@ -357,7 +372,7 @@ impl Discovery {
             // left over from an earlier one, but do not ask immediately either.
             self.unusable_since = Some(now);
             self.attempts = 0;
-            self.next = self.next.min(now + UNUSABLE_GRACE);
+            self.next = self.next.min(now + self.source.unusable_grace(UNUSABLE_GRACE));
         }
         let expiring = self.expires_at.map_or(true, |expiry| {
             let margin = (expiry.saturating_sub(self.issued_at) / 10).min(MAX_RENEWAL_MARGIN_SECS);
@@ -365,13 +380,20 @@ impl Discovery {
         });
         let stranded = self
             .unusable_since
-            .is_some_and(|since| now.duration_since(since) >= UNUSABLE_GRACE);
+            .is_some_and(|since| now.duration_since(since) >= self.source.unusable_grace(UNUSABLE_GRACE));
         if !expiring && !stranded {
             self.attempts = 0;
             return false;
         }
         self.task.is_none() && now >= self.next
     }
+}
+
+/// Ordinary mode: servers by role, from explicit configuration plus one list.
+struct RawRoutes {
+    candidates: Vec<(SeedTier, String)>,
+    relays: Vec<String>,
+    keepers: Vec<String>,
 }
 
 /// HttpsOnly routes by role, from explicit configuration plus one list.
@@ -456,6 +478,67 @@ impl P2PNode {
         Ok(routes)
     }
 
+    /// Everything the ordinary mode knows without asking the network. Relays and
+    /// keepers come only from the command line or settings, the owner's signed
+    /// list and the compiled-in one; PEX and DNS supply nothing but seeds.
+    fn raw_routes(
+        &self,
+        manifest: Option<&bootstrap::BootstrapManifest>,
+        source: &bootstrap::ManifestSource,
+    ) -> RawRoutes {
+        let config = &self.config;
+        // A server is told its routes explicitly.
+        let automatic = config.use_default_bootstraps && !config.enable_relay_server;
+        let relays = if !config.relay_addrs.is_empty() {
+            config.relay_addrs.clone()
+        } else if automatic {
+            relay_recovery::RelayRecovery::signed_then_spare(
+                manifest.map(|manifest| manifest.raw_relays()).unwrap_or_default(),
+                source.built_in_raw(crate::core::config::DEFAULT_RELAYS),
+            )
+        } else {
+            Vec::new()
+        };
+        let keepers = if !config.mailbox_keepers.is_empty() {
+            config.mailbox_keepers.clone()
+        } else if !automatic {
+            Vec::new()
+        } else {
+            match manifest {
+                Some(manifest) if !manifest.roles.is_empty() =>
+                    manifest.roles.iter().map(|role| role.multiaddr.clone()).collect(),
+                _ => source.built_in_raw(crate::core::config::DEFAULT_RELAYS),
+            }
+        };
+        let mut candidates: Vec<_> = config.bootstrap_nodes.iter()
+            .map(|value| (SeedTier::Cli, value.clone())).collect();
+        if let Some(manifest) = manifest {
+            candidates.extend(manifest.bootstraps.iter()
+                .map(|entry| (SeedTier::Signed, entry.multiaddr.clone())));
+        }
+        if config.use_default_bootstraps {
+            candidates.extend(source.built_in_raw(bootstrap::DEFAULT_BOOTSTRAPS).into_iter()
+                .map(|value| (SeedTier::Hardcoded, value)));
+        }
+        if let Some(store) = &self.message_store {
+            match store.peer_cache_recent_good(50) {
+                Ok(rows) => {
+                    for (pid, address) in rows {
+                        match (PeerId::from_bytes(&pid), address.parse()) {
+                            (Ok(peer), Ok(address)) => candidates.push((
+                                SeedTier::Pex,
+                                bootstrap::with_peer_suffix(address, peer).to_string(),
+                            )),
+                            _ => warn!("Skipping malformed cached bootstrap address"),
+                        }
+                    }
+                }
+                Err(e) => warn!("Cannot read bootstrap PEX cache: {}", e),
+            }
+        }
+        RawRoutes { candidates, relays, keepers }
+    }
+
     fn check_manifest_version(&self, manifest: &bootstrap::BootstrapManifest) -> Result<()> {
         if bootstrap::check_minimum_version(
             env!("CARGO_PKG_VERSION"),
@@ -498,7 +581,8 @@ impl P2PNode {
             let routes = self.strict_routes(found.as_ref().map(|(manifest, _)| manifest), source)?;
             let discovery = self.config.use_default_bootstraps.then(|| {
                 let mut discovery = Discovery::new(source.clone());
-                discovery.adopt(found.as_ref(), !routes.signed.is_empty());
+                discovery.adopt(
+                    found.as_ref(), !routes.signed.is_empty(), !source.built_in_endpoints().is_empty());
                 discovery
             });
             return Ok(PreparedStartup {
@@ -512,65 +596,33 @@ impl P2PNode {
             });
         }
 
-        let relays = self.config.effective_relays();
-        let mut keepers = self.config.effective_mailbox_keepers();
-        let mut candidates: Vec<_> = self
-            .config
-            .bootstrap_nodes
-            .iter()
-            .map(|s| (SeedTier::Cli, s.clone()))
-            .collect();
-        if let Some((manifest, _)) = found {
-            if self.config.mailbox_keepers.is_empty()
-                && !self.config.enable_relay_server
-                && !manifest.roles.is_empty() {
-                keepers = manifest.roles.into_iter().map(|role| role.multiaddr).collect();
-            }
-            candidates.extend(manifest.bootstraps.into_iter()
-                .map(|entry| (SeedTier::Signed, entry.multiaddr)));
-        }
-        if self.config.use_default_bootstraps {
-            candidates.extend(
-                bootstrap::DEFAULT_BOOTSTRAPS
-                    .iter()
-                    .map(|s| (SeedTier::Hardcoded, (*s).to_owned())),
-            );
-        }
-        if let Some(store) = &self.message_store {
-            match store.peer_cache_recent_good(50) {
-                Ok(rows) => {
-                    for (pid, address) in rows {
-                        match (PeerId::from_bytes(&pid), address.parse()) {
-                            (Ok(peer), Ok(address)) => candidates.push((
-                                SeedTier::Pex,
-                                bootstrap::with_peer_suffix(address, peer).to_string(),
-                            )),
-                            _ => warn!("Skipping malformed cached bootstrap address"),
-                        }
-                    }
-                }
-                Err(e) => warn!("Cannot read bootstrap PEX cache: {}", e),
-            }
-        }
-        if self.config.use_default_bootstraps {
+        let mut routes = self.raw_routes(found.as_ref().map(|(manifest, _)| manifest), source);
+        if let Some(domain) = source.dnsaddr_domain().filter(|_| self.config.use_default_bootstraps) {
             // Resolve now with a 3s bound, but admit DNS only after higher-tier
             // peers actually fail. A nonempty dead seed list is not success.
-            candidates.extend(
-                bootstrap::dnsaddr_lookup(bootstrap::DEFAULT_DNSADDR_DOMAIN)
+            routes.candidates.extend(
+                bootstrap::dnsaddr_lookup(domain)
                     .await
                     .into_iter()
                     .map(|address| (SeedTier::Dns, address.to_string())),
             );
         }
+        // A server holds no reservations, so it would look stranded forever.
+        let refresh = self.config.use_default_bootstraps && !self.config.enable_relay_server;
+        let discovery = refresh.then(|| {
+            let mut discovery = Discovery::new(source.clone());
+            discovery.adopt(
+                found.as_ref(), found.as_ref().is_some_and(offers_raw_servers), has_built_in_raw(source));
+            discovery
+        });
         Ok(PreparedStartup {
-            seeds: SeedRecovery::new(candidates), relays, keepers,
+            seeds: SeedRecovery::new(routes.candidates), relays: routes.relays, keepers: routes.keepers,
             explicit: Vec::new(), signed: Vec::new(), signed_expires_at: None,
-            discovery: None,
+            discovery,
         })
     }
 
     /// Runs on the regular retry tick; never blocks the event loop on the network.
-    #[cfg(feature = "https-transport")]
     pub(super) fn maintain_discovery(&mut self, swarm: &mut Swarm<Behaviour>) {
         use futures::FutureExt;
         let Some(mut discovery) = self.discovery.take() else {
@@ -582,7 +634,11 @@ impl P2PNode {
                 Some(Ok(Ok(found))) => {
                     let same = discovery.expires_at == Some(found.0.expires_at)
                         && discovery.issued_at == found.0.issued_at;
-                    if !same {
+                    // Without a stored copy a mirror could replay an older list.
+                    let older = discovery.expires_at.is_some() && found.0.issued_at < discovery.issued_at;
+                    if older {
+                        warn!("Mirror served an older server list; keeping the current one");
+                    } else if !same {
                         self.adopt_discovery(swarm, &mut discovery, Some(found));
                     }
                 }
@@ -607,7 +663,6 @@ impl P2PNode {
         self.discovery = Some(discovery);
     }
 
-    #[cfg(feature = "https-transport")]
     fn adopt_discovery(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
@@ -618,11 +673,24 @@ impl P2PNode {
             if let Some((manifest, _)) = &found {
                 self.check_manifest_version(manifest)?;
             }
-            let routes = self.strict_routes(found.as_ref().map(|(m, _)| m), &discovery.source)?;
-            let expiry = routes.signed_expires_at.unwrap_or(bootstrap::unix_now() + 60);
-            self.https_authority.replace_signed(&routes.signed, expiry)?;
-            for address in &routes.explicit {
-                self.https_authority.authorize_explicit(address)?;
+            let manifest = found.as_ref().map(|(manifest, _)| manifest);
+            if !self.config.transport_policy.rejects_raw_p2p() {
+                let mut routes = self.raw_routes(manifest, &discovery.source);
+                routes.candidates.extend(self.seed_recovery.dns_candidates());
+                self.relay_recovery.replace_routes(swarm, routes.relays)?;
+                self.seed_recovery.replace(SeedRecovery::new(routes.candidates));
+                self.mailbox_routes = routes.keepers;
+                self.register_mailbox_routes(swarm)?;
+                return Ok(found.as_ref().is_some_and(offers_raw_servers));
+            }
+            let routes = self.strict_routes(manifest, &discovery.source)?;
+            #[cfg(feature = "https-transport")]
+            {
+                let expiry = routes.signed_expires_at.unwrap_or(bootstrap::unix_now() + 60);
+                self.https_authority.replace_signed(&routes.signed, expiry)?;
+                for address in &routes.explicit {
+                    self.https_authority.authorize_explicit(address)?;
+                }
             }
             self.relay_recovery.replace_routes(swarm, routes.relays)?;
             self.seed_recovery.replace(SeedRecovery::new(routes.candidates).paced());
@@ -632,7 +700,12 @@ impl P2PNode {
         })();
         match result {
             Ok(signed) => {
-                discovery.adopt(found.as_ref(), signed);
+                let has_built_in = if self.config.transport_policy.rejects_raw_p2p() {
+                    !discovery.source.built_in_endpoints().is_empty()
+                } else {
+                    has_built_in_raw(&discovery.source)
+                };
+                discovery.adopt(found.as_ref(), signed, has_built_in);
                 info!("Server list updated while running: {:?}", discovery.list);
                 self.bump_ui_revision();
             }
@@ -646,6 +719,10 @@ impl P2PNode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "relay_list_tests.rs"]
+mod relay_list_tests;
 
 #[cfg(test)]
 mod tests {

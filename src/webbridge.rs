@@ -154,12 +154,13 @@ async fn handle_conn(
     let mut pace = Pace { window: tokio::time::Instant::now(), requests: 0 };
     let mut uploads = Uploads::default();
     // Requests that came while the node was busy with an earlier one.
-    let mut waiting = VecDeque::<String>::new();
+    let mut waiting = VecDeque::<Request>::new();
 
     loop {
-        if let Some(txt) = waiting.pop_front() {
-            let resp = {
-                let mut work = Box::pin(tokio::time::timeout(reply_limit, dispatch(&cmd_tx, &mut uploads, &txt)));
+        if let Some(request) = waiting.pop_front() {
+            let resp = if request.expired(reply_limit) { None } else {
+                let work = dispatch(&cmd_tx, &mut uploads, &request.text);
+                let mut work = Box::pin(tokio::time::timeout_at(request.arrived + reply_limit, work));
                 loop {
                     tokio::select! {
                         // Reading first: a flood is counted as it arrives, however
@@ -174,21 +175,23 @@ async fn handle_conn(
                                     // goes to the node, only the answers do not matter.
                                     use futures::FutureExt;
                                     let _ = work.now_or_never();
-                                    for txt in waiting { let _ = dispatch(&cmd_tx, &mut uploads, &txt).now_or_never(); }
+                                    for request in waiting.iter().filter(|request| !request.expired(reply_limit)) {
+                                        let _ = dispatch(&cmd_tx, &mut uploads, &request.text).now_or_never();
+                                    }
                                     return Ok(());
                                 }
-                                Some(Ok(Message::Text(txt))) => { pace.count()?; waiting.push_back(txt); }
+                                Some(Ok(Message::Text(txt))) => { pace.count()?; waiting.push_back(Request::new(txt)); }
                                 Some(other) => { other?; }
                             }
                         }
-                        resp = &mut work => break resp,
+                        resp = &mut work => break resp.ok(),
                     }
                 }
             };
-            // The node may still finish the command, so the page must not take
-            // this for a refusal; see `request` of `GroupCreateStored`.
-            let resp = resp.unwrap_or_else(|_| {
-                let id = serde_json::from_str::<Value>(&txt).ok().and_then(|req| req.get("id").cloned());
+            // The node may still finish a command it was given, so the page must not
+            // take this for a refusal and repeats it under the same number.
+            let resp = resp.unwrap_or_else(|| {
+                let id = serde_json::from_str::<Value>(&request.text).ok().and_then(|req| req.get("id").cloned());
                 json!({ "id": id, "ok": false, "error": "node command reply timed out" }).to_string()
             });
             anyhow::ensure!(resp.len() <= MAX_RESPONSE_BYTES, "bridge response limit exceeded");
@@ -200,7 +203,7 @@ async fn handle_conn(
             incoming = read.next() => {
                 let Some(msg) = incoming else { break };
                 match msg? {
-                    Message::Text(txt) => { pace.count()?; waiting.push_back(txt); }
+                    Message::Text(txt) => { pace.count()?; waiting.push_back(Request::new(txt)); }
                     Message::Ping(p) => write.send(Message::Pong(p)).await?,
                     Message::Close(_) => {
                         // Echo the close so the client sees a clean handshake.
@@ -225,6 +228,25 @@ async fn handle_conn(
         }
     }
     Ok(())
+}
+
+/// One request of the page and when it came: the page counts its own time from
+/// sending, so the wait behind other requests is part of the limit.
+struct Request {
+    text: String,
+    arrived: tokio::time::Instant,
+}
+
+impl Request {
+    fn new(text: String) -> Self {
+        Self { text, arrived: tokio::time::Instant::now() }
+    }
+
+    /// Nothing is begun in the last sixth of the time either: the page would
+    /// hardly get the answer, and could not tell what became of the command.
+    fn expired(&self, limit: Duration) -> bool {
+        self.arrived.elapsed() >= limit - limit / 6
+    }
 }
 
 /// Requests are counted when they arrive, not when their turn comes.
@@ -318,6 +340,12 @@ where
 }
 
 /// Like [`query`] for commands whose reply can itself be an error.
+/// The number the page gives to a command that must not be carried out twice.
+fn request_number(params: &Value) -> Result<Option<[u8; 16]>, String> {
+    params.get("requestId").or_else(|| params.get("request_id")).filter(|v| !v.is_null())
+        .map(|v| voice_ipc::parse_client_id(v.as_str().unwrap_or_default())).transpose()
+}
+
 async fn query_result<T, F>(cmd_tx: &mpsc::Sender<NodeCommand>, build: F) -> Result<Value, String>
 where
     T: serde::Serialize,
@@ -390,6 +418,9 @@ async fn handle_method(
         "send_message" => {
             let peer = parse_peer(params, &["recipient", "peerId", "peer_id"])?;
             let content = pstr(params, &["content"])?.to_string();
+            if let Some(request) = request_number(params)? {
+                return query_result(cmd_tx, |reply| NodeCommand::SendOnce(request, crate::core::voice_api::VoiceChat::Direct(peer), content, reply)).await;
+            }
             let (tx, rx) = oneshot::channel();
             cmd_tx.send(NodeCommand::SendStored(peer, content, tx)).await.map_err(|e| e.to_string())?;
             let id = rx.await.map_err(|e| e.to_string())??;
@@ -398,6 +429,9 @@ async fn handle_method(
         "send_group_message" => {
             let gid = parse_gid(params, &["groupId", "group_id"])?;
             let content = pstr(params, &["content"])?.to_string();
+            if let Some(request) = request_number(params)? {
+                return query_result(cmd_tx, |reply| NodeCommand::SendOnce(request, crate::core::voice_api::VoiceChat::Group(gid), content, reply)).await;
+            }
             let (reply, response) = oneshot::channel();
             cmd_tx.send(NodeCommand::GroupSendStored(gid, content, reply)).await.map_err(|e| e.to_string())?;
             response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
@@ -471,8 +505,7 @@ async fn handle_method(
                         .and_then(|s| s.parse::<PeerId>().map_err(|e| format!("invalid member peer id: {e}")))
                 })
                 .collect::<Result<Vec<PeerId>, String>>()?;
-            let request = params.get("requestId").or_else(|| params.get("request_id")).filter(|v| !v.is_null())
-                .map(|v| voice_ipc::parse_client_id(v.as_str().unwrap_or_default())).transpose()?;
+            let request = request_number(params)?;
             let (reply, response) = oneshot::channel();
             cmd_tx.send(NodeCommand::GroupCreateStored(name, members, request, reply)).await.map_err(|e| e.to_string())?;
             response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)

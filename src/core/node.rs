@@ -185,6 +185,8 @@ pub struct P2PNode {
     ui_revision: AtomicU64,
     /// Numbers of the latest group requests that did create a group.
     group_requests: std::collections::VecDeque<[u8; 16]>,
+    /// The same for texts, see [`Self::send_text_once`].
+    text_requests: std::collections::VecDeque<group_delivery::TextRequest>,
     /// Declared last so storage, sessions and network handles drop first.
     _profile_lock: ProfileLock,
 }
@@ -303,6 +305,10 @@ pub enum NodeCommand {
     /// Return all stored contacts.
     QueryContacts(tokio::sync::oneshot::Sender<Vec<ContactDto>>),
     /// Return conversation history with a specific peer (newest last).
+    /// A text to a person or a group under a number chosen by the interface, 16
+    /// random bytes. Repeating it after a lost answer never stores a second
+    /// message. The reply is the history row, `None` for a group.
+    SendOnce([u8; 16], super::voice_api::VoiceChat, String, tokio::sync::oneshot::Sender<Result<Option<i64>, String>>),
     QueryMessages(PeerId, tokio::sync::oneshot::Sender<Vec<MessageDto>>),
     QueryMessagePage(
         PeerId,
@@ -523,6 +529,7 @@ impl P2PNode {
             gui_tx: None,
             ui_revision: AtomicU64::new(0),
             group_requests: Default::default(),
+            text_requests: Default::default(),
             _profile_lock: profile_lock,
         })
     }
@@ -1226,6 +1233,11 @@ impl P2PNode {
                             }
                             let _ = reply.send(result);
                         }
+                        Some(NodeCommand::SendOnce(request, chat, content, reply)) => {
+                            let result = self.send_text_once(&mut swarm, request, chat, content).map_err(|e| e.to_string());
+                            if result.is_ok() { self.bump_ui_revision(); }
+                            let _ = reply.send(result);
+                        }
                         Some(NodeCommand::QueryDeliveryStatus(history_id, reply)) => {
                             let result = self.message_store.as_ref()
                                 .ok_or_else(|| "Message store unavailable".to_string())
@@ -1620,7 +1632,6 @@ impl P2PNode {
                     self.maintain_session_repairs(&mut swarm);
                     self.retry_pending_connections(&mut swarm);
                     self.seed_recovery.maintain(&mut swarm, std::time::Instant::now());
-                    #[cfg(feature = "https-transport")]
                     self.maintain_discovery(&mut swarm);
                     let peers: Vec<_> = swarm.connected_peers().copied().collect();
                     for peer in peers {

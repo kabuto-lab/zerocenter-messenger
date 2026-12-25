@@ -151,6 +151,32 @@ pub struct BootstrapManifest {
     pub https_endpoints: Vec<HttpsEndpointEntry>,
 }
 
+impl BootstrapManifest {
+    /// Relays for the ordinary mode, `plans/RELEASE_100/reports/W2_RELAY_ADR.md`:
+    /// every raw TCP address of `bootstraps`, because those servers have always
+    /// been both. Where `https_endpoints` describes the same identity, the owner
+    /// has named its roles, and without `relay` among them it is not one.
+    pub(crate) fn raw_relays(&self) -> Vec<String> {
+        use crate::network::admission::{classify, AddrClass};
+        self.bootstraps
+            .iter()
+            .filter(|entry| {
+                let Ok(address) = seed_address(&entry.multiaddr) else { return false };
+                let AddrClass::RawTcp { peer: Some(peer), .. } = classify(&address) else {
+                    return false;
+                };
+                let mut described = self
+                    .https_endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.peer_id.parse().is_ok_and(|known: libp2p::PeerId| known == peer))
+                    .peekable();
+                described.peek().is_none() || described.any(|endpoint| endpoint.has_role("relay"))
+            })
+            .map(|entry| entry.multiaddr.clone())
+            .collect()
+    }
+}
+
 #[derive(Debug,Clone,Deserialize,PartialEq,Eq)]
 pub struct MailboxRole {
     pub multiaddr:String,
@@ -239,6 +265,11 @@ pub(crate) struct LabManifestSource {
     /// Stands in for [`DEFAULT_HTTPS_ENDPOINTS`]; empty in most fixtures so
     /// that a failed discovery is visible as zero routes.
     pub built_in: Vec<HttpsEndpointEntry>,
+    /// Stands in for [`DEFAULT_BOOTSTRAPS`] and the default relays and keepers,
+    /// so that no test with default discovery touches a real server.
+    pub built_in_raw: Vec<String>,
+    /// How long a node without a route waits before it asks for a newer list.
+    pub unusable_grace: Option<std::time::Duration>,
 }
 
 pub(crate) struct ManifestTrust<'a> {
@@ -269,6 +300,32 @@ impl ManifestSource {
             Self::Production => DEFAULT_MANIFEST_URLS.iter().map(|url| (*url).to_owned()).collect(),
             #[cfg(test)]
             Self::Lab(lab) => std::iter::once(&lab.url).chain(&lab.mirrors).cloned().collect(),
+        }
+    }
+
+    /// Compiled-in servers of the ordinary mode. `list` is one of the compiled-in
+    /// lists; a lab source replaces them all.
+    pub(crate) fn built_in_raw(&self, list: &[&str]) -> Vec<String> {
+        match self {
+            Self::Production => list.iter().map(|value| (*value).to_owned()).collect(),
+            #[cfg(test)]
+            Self::Lab(lab) => lab.built_in_raw.clone(),
+        }
+    }
+
+    pub(crate) fn unusable_grace(&self, normal: std::time::Duration) -> std::time::Duration {
+        match self {
+            Self::Production => normal,
+            #[cfg(test)]
+            Self::Lab(lab) => lab.unusable_grace.unwrap_or(normal),
+        }
+    }
+
+    pub(crate) fn dnsaddr_domain(&self) -> Option<&'static str> {
+        match self {
+            Self::Production => Some(DEFAULT_DNSADDR_DOMAIN),
+            #[cfg(test)]
+            Self::Lab(_) => None,
         }
     }
 
