@@ -1620,7 +1620,6 @@ impl P2PNode {
                     self.maintain_session_repairs(&mut swarm);
                     self.retry_pending_connections(&mut swarm);
                     self.seed_recovery.maintain(&mut swarm, std::time::Instant::now());
-                    #[cfg(feature = "https-transport")]
                     self.maintain_discovery(&mut swarm);
                     let peers: Vec<_> = swarm.connected_peers().copied().collect();
                     for peer in peers {

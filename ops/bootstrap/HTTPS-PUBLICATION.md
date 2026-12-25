@@ -5,6 +5,10 @@ Commands for the owner: [../RELEASE_INFRA.md](../RELEASE_INFRA.md), part 4.
 revoked server, kept only as test data. Never publish it again.
 
 Retain JSON version 1, existing raw `bootstraps` and compatible mailbox `roles`.
+Since 1.0.0 every raw TCP address in `bootstraps` is also a **relay** of the ordinary
+mode, unless the same PeerId is described in `https_endpoints` without the role `relay`.
+So list there only servers that run `--relay-server` and accept ordinary connections;
+a server closed to them belongs in `https_endpoints` alone.
 Add `https_endpoints` only for public origins whose TLS certificate, exact WS path,
 Noise PeerId, reservation, application ACK and backend restart have been verified.
 Use DNS A-labels (punycode for IDNs), port 443, and the canonical path

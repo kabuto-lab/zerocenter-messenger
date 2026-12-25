@@ -264,6 +264,8 @@ impl TlsFixture {
             trust_ders: vec![tls.ca],
             allow_lab_ports: true,
             built_in: Vec::new(),
+            built_in_raw: Vec::new(),
+            unusable_grace: None,
         };
         let paths = Arc::new(Mutex::new(Vec::new()));
         let observed = paths.clone();
