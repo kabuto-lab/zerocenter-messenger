@@ -41,6 +41,7 @@ async fn actual_node_acks_group_commits_reports_failures_and_pages_old_history()
     assert!(request(&commands, |r| NodeCommand::GroupCreateStored(
         "team".into(),
         vec![],
+        None,
         r
     ))
     .await
@@ -52,7 +53,7 @@ async fn actual_node_acks_group_commits_reports_failures_and_pages_old_history()
     );
     db.execute_batch("DROP TRIGGER reject_create").unwrap();
     request(&commands, |r| {
-        NodeCommand::GroupCreateStored("team".into(), vec![], r)
+        NodeCommand::GroupCreateStored("team".into(), vec![], None, r)
     })
     .await
     .unwrap();
