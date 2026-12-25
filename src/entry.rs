@@ -170,6 +170,16 @@ pub async fn run() -> Result<()> {
         // the coordinator acquires the profile for its first worker. Identity
         // and keys are opened by the worker: when that fails, the window is
         // there to say why and to restore a backup.
+        #[cfg(windows)]
+        {
+            crate::gui::windows_notify::name_process();
+            // A server node is never sealed, see `may_seal` below.
+            if !(cli.relay_server || cli.mailbox_keeper)
+                && !crate::gui::old_profile::allow_upgrade(&profile_lock)
+            {
+                return Ok(());
+            }
+        }
         drop(profile_lock);
         let locked_reason = transport_cli_lock_reason(&cli);
         return run_owned_gui(base_config, explicit_transport, cli.allow_ephemeral_dek, locked_reason).await;

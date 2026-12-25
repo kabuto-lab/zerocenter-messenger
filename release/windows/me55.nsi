@@ -5,10 +5,17 @@ Unicode true
 !ifndef ID
   !define ID "ME55"
 !endif
+; Name under which Windows shows notifications and groups windows. The same as
+; `APP` in src/gui/windows_notify.rs.
+!ifndef AUMID
+  !define AUMID "network.me55.app"
+!endif
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
 !include "LogicLib.nsh"
+!include "Win\COM.nsh"
+!include "Win\Propkey.nsh"
 Name "ME55"
 OutFile "${OUT}"
 InstallDir "$LOCALAPPDATA\Programs\${ID}"
@@ -66,6 +73,33 @@ FunctionEnd
 !insertmacro WaitForExit ""
 !insertmacro WaitForExit "un."
 
+; NSIS cannot put this name on a shortcut by itself. Without it the shortcut still
+; opens the program, so a failure does not stop the installation.
+Function NameShortcut
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}", .r1)'
+    ${If} $1 P<> 0
+      ${IPersistFile::Load} $1 '("$SMPROGRAMS\${ID}.lnk", ${STGM_READWRITE})'
+      ${IUnknown::QueryInterface} $0 '("${IID_IPropertyStore}", .r2)'
+      ${If} $2 P<> 0
+        System::Call 'oleaut32::SysAllocString(w "${AUMID}")p.r3'
+        System::Call '*${SYSSTRUCT_PROPERTYKEY}(${PKEY_AppUserModel_ID})p.r4'
+        System::Call '*${SYSSTRUCT_PROPVARIANT}(${VT_BSTR},,&i4 $3)p.r5'
+        ${IPropertyStore::SetValue} $2 '($4,$5)'
+        ${IPropertyStore::Commit} $2 ""
+        ${IPersistFile::Save} $1 '("$SMPROGRAMS\${ID}.lnk", 1)'
+        System::Call 'oleaut32::SysFreeString(p r3)'
+        System::Free $4
+        System::Free $5
+        ${IUnknown::Release} $2 ""
+      ${EndIf}
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
@@ -82,7 +116,7 @@ Function .onInit
     Abort
   ${EndIf}
   ${If} ${FileExists} "$LOCALAPPDATA\ME55\*.*"
-    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "На этом компьютере уже есть профиль ME55. Установка его не меняет.$\r$\n$\r$\nНо после первого запуска новой версии старая может его больше не открыть. Если нужен путь назад, закройте ME55 и сначала сделайте копию папки:$\r$\n$LOCALAPPDATA\ME55$\r$\n$\r$\nПродолжить установку?" /SD IDOK IDOK go
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "На этом компьютере уже есть профиль ME55. Установка его не меняет, переписка останется.$\r$\n$\r$\nЕсли профиль сделан версией старше 1.0.0, новая при первом запуске предложит сохранить его копию: старая после этого его больше не откроет.$\r$\n$\r$\nПродолжить установку?" /SD IDOK IDOK go
     Abort
     go:
   ${EndIf}
@@ -119,6 +153,7 @@ Section "ME55"
 !endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${ID}.lnk" "$INSTDIR\ME55AGUI.exe"
+  Call NameShortcut
   WriteRegStr HKCU "${UNKEY}" "DisplayName" "${ID}"
   WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "${VERSION}"
   WriteRegDWORD HKCU "${UNKEY}" "VersionCode" ${CODE}
@@ -140,4 +175,6 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${ID}.lnk"
   DeleteRegKey HKCU "${UNKEY}"
+  ; The program writes its name here to show notifications.
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${AUMID}"
 SectionEnd
