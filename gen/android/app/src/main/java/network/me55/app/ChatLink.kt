@@ -1,10 +1,12 @@
 package network.me55.app
 
+import java.security.MessageDigest
+
 /**
  * Key of a chat as the page knows it: `d:<PeerId>` or `g:<group id>`.
  *
  * MainActivity is exported, so a key in an Intent may come from any
- * application. It is only ever compared with the chats the page already has.
+ * application. `accept` follows only those of our own notifications.
  */
 internal object ChatLink {
     private val DIRECT = Regex("d:[1-9A-HJ-NP-Za-km-z]{32,80}")
@@ -13,6 +15,13 @@ internal object ChatLink {
     fun isGroup(key: String) = GROUP.matches(key)
 
     fun parse(key: String?): String? = key?.takeIf { DIRECT.matches(it) || GROUP.matches(it) }
+
+    /** The key, if the Intent brought the pass of our own notifications. */
+    fun accept(key: String?, pass: String?, own: String): String? =
+        parse(key)?.takeIf {
+            own.isNotEmpty() && pass != null &&
+                MessageDigest.isEqual(pass.toByteArray(), own.toByteArray())
+        }
 
     /**
      * Opens the chat once the page has loaded its list, for half a minute at

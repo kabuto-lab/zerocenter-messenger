@@ -128,7 +128,11 @@ class MainActivity : TauriActivity() {
 
   private fun takeChat(intent: Intent?) {
     if (intent?.action != MessageNotifications.ACTION_OPEN_CHAT) return
-    pendingChat = ChatLink.parse(intent.getStringExtra(MessageNotifications.EXTRA_CHAT)) ?: return
+    pendingChat = ChatLink.accept(
+      intent.getStringExtra(MessageNotifications.EXTRA_CHAT),
+      intent.getStringExtra(MessageNotifications.EXTRA_PASS),
+      MessageNotifications.pass(this)
+    ) ?: return
     openPendingChat()
   }
 

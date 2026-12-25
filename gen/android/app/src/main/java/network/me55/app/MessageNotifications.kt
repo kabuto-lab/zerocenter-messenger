@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import java.security.SecureRandom
 
 /**
  * "New message" in the shade: one entry per chat, always without the text and
@@ -16,6 +17,7 @@ object MessageNotifications {
     const val CHANNEL_ID = "me55_messages"
     const val ACTION_OPEN_CHAT = "network.me55.app.OPEN_CHAT"
     const val EXTRA_CHAT = "network.me55.app.CHAT"
+    const val EXTRA_PASS = "network.me55.app.PASS"
     private const val NOTIFICATION_ID = 1000
 
     fun ensureChannel(context: Context) {
@@ -41,6 +43,7 @@ object MessageNotifications {
         val open = Intent(context, MainActivity::class.java)
             .setAction(ACTION_OPEN_CHAT)
             .putExtra(EXTRA_CHAT, key)
+            .putExtra(EXTRA_PASS, pass(context))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pending = PendingIntent.getActivity(
             context, number, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -66,6 +69,21 @@ object MessageNotifications {
                 .setPublicVersion(builder().build())
                 .build()
         )
+    }
+
+    /**
+     * MainActivity is exported, so anybody can send it an Intent. This random
+     * value is known only to our own notifications and outlives the process,
+     * because they do.
+     */
+    @Synchronized
+    fun pass(context: Context): String {
+        val saved = context.getSharedPreferences("me55_notifications", Context.MODE_PRIVATE)
+        saved.getString("pass", null)?.let { return it }
+        val made = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+        saved.edit().putString("pass", made).apply()
+        return made
     }
 
     /** The chat list on screen shows the same and more. */
