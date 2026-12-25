@@ -15,7 +15,7 @@ pub fn message_text(sender: Option<&str>, group: bool) -> (String, &'static str)
 pub const SUPPORTED: bool = cfg!(windows);
 
 #[cfg(windows)]
-pub use toast::post;
+pub use toast::{name_process, post};
 
 #[cfg(not(windows))]
 pub fn post(_title: &str, _body: &str, _open: impl Fn() + Send + 'static) -> Result<(), String> {
@@ -29,12 +29,22 @@ mod toast {
     use windows::Win32::System::Registry::{
         RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD,
     };
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows::UI::Notifications::{
         ToastNotification, ToastNotificationManager, ToastTemplateType,
     };
 
     /// Same as `identifier` in tauri.conf.json.
     const APP: &str = "network.me55.app";
+
+    /// Before the first window. The installer puts the same name on the shortcut,
+    /// so the window, a pinned icon and the notifications are one program to
+    /// Windows, also when the EXE is started past the shortcut.
+    pub fn name_process() {
+        if let Err(error) = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP)) } {
+            tracing::warn!("The process has no application name: {error}");
+        }
+    }
 
     /// Windows shows toasts only for an application it knows by name. An
     /// installer registers it with a shortcut; this covers a bare EXE.
@@ -105,6 +115,18 @@ mod toast {
     mod tests {
         use super::*;
         use windows::Win32::System::Registry::RegDeleteTreeW;
+        use windows::Win32::UI::Shell::GetCurrentProcessExplicitAppUserModelID;
+
+        #[test]
+        fn program_and_shortcut_have_one_name() {
+            name_process();
+            let name = unsafe { GetCurrentProcessExplicitAppUserModelID() }.unwrap();
+            assert_eq!(unsafe { name.to_string() }.unwrap(), APP);
+            let config: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+            assert_eq!(config["identifier"], APP);
+            let installer = include_str!("../../release/windows/me55.nsi");
+            assert!(installer.contains(&format!("!define AUMID \"{APP}\"")));
+        }
 
         /// Touches the real notification centre of this account, silently and
         /// under its own name, and removes everything it made. Run by hand.
