@@ -24,7 +24,7 @@ internal object WebViewAge {
 
     fun warn(activity: MainActivity, webView: WebView): AlertDialog? {
         val version = tooOld(webView.settings.userAgentString) ?: return null
-        // Android 7 to 9 may use Chrome itself for this.
+        // Android 8 and 9 may use Chrome itself for this.
         val name = WebViewCompat.getCurrentWebViewPackage(activity)?.packageName ?: "com.google.android.webview"
         return AlertDialog.Builder(activity)
             .setTitle(R.string.webview_old_title)

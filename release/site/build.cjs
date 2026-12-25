@@ -9,7 +9,7 @@ const path = require('node:path');
 
 const platforms = {
   'windows-x86_64': 'Windows 10 и 11, 64 бита',
-  android: 'Android 7 и новее',
+  android: 'Android 8 и новее',
   'macos-universal': 'macOS',
   'linux-x86_64': 'Сервер для Linux, 64 бита',
 };
