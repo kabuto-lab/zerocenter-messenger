@@ -102,7 +102,7 @@ impl MessageStore {
         if version >= 8 {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::SchemaStep::begin(&self.conn)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS prekey_bundle_cache(peer_id BLOB PRIMARY KEY,body BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS prekey_generation_floor(peer_id BLOB PRIMARY KEY,gen INTEGER NOT NULL,locator BLOB NOT NULL);
             DELETE FROM session_repair_pending WHERE commit_sent=0;")?;

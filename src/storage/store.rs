@@ -67,6 +67,43 @@ pub struct StoredMessage {
     pub ttl: i64,
 }
 
+/// One step of a schema change: a transaction of its own, or a part of the one
+/// that [`MessageStore::open`] holds. Dropped without `commit`, it is undone.
+struct SchemaStep<'a> {
+    conn: &'a Connection,
+    done: bool,
+}
+
+impl<'a> SchemaStep<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("SAVEPOINT schema_step")?;
+        Ok(Self { conn, done: false })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("RELEASE schema_step")?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for SchemaStep<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self
+                .conn
+                .execute_batch("ROLLBACK TO schema_step; RELEASE schema_step");
+        }
+    }
+}
+
+impl std::ops::Deref for SchemaStep<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
 /// A single contact row: (peer_id, public_key, alias).
 pub type ContactRow = (Vec<u8>, Vec<u8>, Option<String>);
 
@@ -116,6 +153,12 @@ impl MessageStore {
         let Self { conn, dek } = existing;
         // A delivery receipt must mean the transaction reached durable storage.
         conn.pragma_update(None, "synchronous", "FULL")?;
+
+        // The whole schema is one commit. Forty separate ones made the first
+        // start wait for the disk 120 times, which is a minute on a slow one,
+        // and could leave a half-made database behind. An error below closes
+        // the connection, and SQLite rolls the transaction back.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
 
         // Create tables
         conn.execute(
@@ -316,7 +359,7 @@ impl MessageStore {
             // crash mid-loop leaves some rows re-tagged while user_version stays
             // 0, and the re-run would double-tag the already-tagged rows
             // (HMAC(HMAC(peer)) != HMAC(peer) → broken by-peer lookup).
-            let tx = conn.unchecked_transaction()?;
+            let tx = SchemaStep::begin(&conn)?;
             for (id, raw_peer) in legacy_rows {
                 tx.execute(
                     "UPDATE outbox SET peer_id = ?1 WHERE id = ?2",
@@ -559,7 +602,7 @@ impl MessageStore {
         // with the backfill for atomicity (the F18 lesson).
         let wm_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if wm_version < 2 {
-            let tx = conn.unchecked_transaction()?;
+            let tx = SchemaStep::begin(&conn)?;
             tx.execute(
                 "INSERT OR IGNORE INTO their_sender_watermarks
                      (group_id, peer_id, epoch, gen, verify_pub, updated_at)
@@ -602,7 +645,7 @@ impl MessageStore {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < 3 {
-            let tx = store.conn.unchecked_transaction()?;
+            let tx = SchemaStep::begin(&store.conn)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS dm_receipts (
                     receipt_tag BLOB PRIMARY KEY NOT NULL,
@@ -622,6 +665,7 @@ impl MessageStore {
         store.migrate_mailbox_v2()?;
         store.migrate_voice()?;
         store.migrate_local_profile()?;
+        store.conn.execute_batch("COMMIT")?;
         Ok(store)
     }
 
@@ -1187,6 +1231,17 @@ impl MessageStore {
             params![enc_priv, &pub_bytes[..], &signature[..], chrono_time()],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Insert many fresh one-time prekeys, all of them or none. One commit: the
+    /// first start makes a hundred, and a commit each took minutes on a slow disk.
+    pub fn add_my_otpks(&self, keys: &[([u8; 32], [u8; 32], [u8; 64])]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (private, public, signature) in keys {
+            self.add_my_otpk(private, public, signature)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Count OTPKs still available to hand out — never served to any

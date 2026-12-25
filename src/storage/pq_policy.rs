@@ -21,7 +21,7 @@ impl MessageStore {
         if version >= 9 {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::SchemaStep::begin(&self.conn)?;
         let has_column:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbox') WHERE name='establishment_suite')",[],|r|r.get(0))?;
         if !has_column {
             tx.execute_batch("ALTER TABLE outbox ADD COLUMN establishment_suite BLOB;")?;

@@ -68,7 +68,7 @@ impl MessageStore {
         if version >= 5 {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::SchemaStep::begin(&self.conn)?;
         if let Err(e) = tx.execute("ALTER TABLE outbox ADD COLUMN kind INTEGER NOT NULL DEFAULT 0 CHECK(kind BETWEEN 0 AND 2)", []) {
             if !e.to_string().contains("duplicate column") { return Err(e.into()); }
         }

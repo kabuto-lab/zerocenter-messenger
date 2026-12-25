@@ -38,6 +38,7 @@ use libp2p::PeerId;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -58,6 +59,10 @@ use voice::Uploads;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// How long one command may take, as in the Tauri windows. A busy disk alone can
+/// hold it for many seconds; then the page gets an error and stays connected.
+const REPLY_LIMIT: Duration = Duration::from_secs(30);
+const MAX_REQUESTS_PER_SECOND: u32 = 64;
 
 /// Run the bridge until the listener errors. Binds `127.0.0.1:<port>`,
 /// fans node-side [`GuiEvent`]s to every connected client, and dispatches
@@ -110,7 +115,7 @@ pub async fn serve(
         let active_client = active_client.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if handle_conn(stream, cmd_tx, evt_rx, auth, active_client).await.is_err() {
+            if handle_conn(stream, cmd_tx, evt_rx, auth, active_client, REPLY_LIMIT).await.is_err() {
                 // Protocol errors may contain frames. Never log a token or a
                 // plaintext command/history through an error's Display value.
                 warn!("webbridge connection closed or rejected");
@@ -127,6 +132,7 @@ async fn handle_conn(
     mut evt_rx: broadcast::Receiver<String>,
     auth: Arc<BridgeAuth>,
     active_client: Arc<Semaphore>,
+    reply_limit: Duration,
 ) -> Result<()> {
     let config = WebSocketConfig {
         max_message_size: Some(MAX_REQUEST_BYTES), max_frame_size: Some(MAX_REQUEST_BYTES),
@@ -145,26 +151,56 @@ async fn handle_conn(
     let _active = active_client.try_acquire_owned().map_err(|_| anyhow::anyhow!("bridge already has a client"))?;
     ws.send(Message::Text("{\"authenticated\":true}".into())).await?;
     let (mut write, mut read) = ws.split();
-    let mut window = tokio::time::Instant::now();
-    let mut requests = 0_u32;
+    let mut pace = Pace { window: tokio::time::Instant::now(), requests: 0 };
     let mut uploads = Uploads::default();
+    // Requests that came while the node was busy with an earlier one.
+    let mut waiting = VecDeque::<String>::new();
 
     loop {
+        if let Some(txt) = waiting.pop_front() {
+            let resp = {
+                let mut work = Box::pin(tokio::time::timeout(reply_limit, dispatch(&cmd_tx, &mut uploads, &txt)));
+                loop {
+                    tokio::select! {
+                        // Reading first: a flood is counted as it arrives, however
+                        // slowly this machine answers it.
+                        biased;
+                        // Also notices that the page is gone, so that the next
+                        // one does not find the only place taken.
+                        incoming = read.next(), if waiting.len() < MAX_REQUESTS_PER_SECOND as usize => {
+                            match incoming {
+                                None | Some(Ok(Message::Close(_))) => {
+                                    // What the page asked for before it closed still
+                                    // goes to the node, only the answers do not matter.
+                                    use futures::FutureExt;
+                                    let _ = work.now_or_never();
+                                    for txt in waiting { let _ = dispatch(&cmd_tx, &mut uploads, &txt).now_or_never(); }
+                                    return Ok(());
+                                }
+                                Some(Ok(Message::Text(txt))) => { pace.count()?; waiting.push_back(txt); }
+                                Some(other) => { other?; }
+                            }
+                        }
+                        resp = &mut work => break resp,
+                    }
+                }
+            };
+            // The node may still finish the command, so the page must not take
+            // this for a refusal; see `request` of `GroupCreateStored`.
+            let resp = resp.unwrap_or_else(|_| {
+                let id = serde_json::from_str::<Value>(&txt).ok().and_then(|req| req.get("id").cloned());
+                json!({ "id": id, "ok": false, "error": "node command reply timed out" }).to_string()
+            });
+            anyhow::ensure!(resp.len() <= MAX_RESPONSE_BYTES, "bridge response limit exceeded");
+            write.send(Message::Text(resp)).await?;
+            continue;
+        }
         let upload_deadline = uploads.next_deadline();
         tokio::select! {
             incoming = read.next() => {
                 let Some(msg) = incoming else { break };
                 match msg? {
-                    Message::Text(txt) => {
-                        if window.elapsed() >= Duration::from_secs(1) {
-                            window = tokio::time::Instant::now(); requests = 0;
-                        }
-                        requests += 1;
-                        anyhow::ensure!(requests <= 64, "bridge request rate exceeded");
-                        let resp = tokio::time::timeout(Duration::from_secs(5), dispatch(&cmd_tx, &mut uploads, &txt)).await?;
-                        anyhow::ensure!(resp.len() <= MAX_RESPONSE_BYTES, "bridge response limit exceeded");
-                        write.send(Message::Text(resp)).await?;
-                    }
+                    Message::Text(txt) => { pace.count()?; waiting.push_back(txt); }
                     Message::Ping(p) => write.send(Message::Pong(p)).await?,
                     Message::Close(_) => {
                         // Echo the close so the client sees a clean handshake.
@@ -175,7 +211,7 @@ async fn handle_conn(
                 }
             }
             // An abandoned upload must not wait for the next request to be freed.
-            _ = tokio::time::sleep_until(upload_deadline.unwrap_or(window)), if upload_deadline.is_some() => {
+            _ = tokio::time::sleep_until(upload_deadline.unwrap_or(pace.window)), if upload_deadline.is_some() => {
                 uploads.expire(tokio::time::Instant::now());
             }
             evt = evt_rx.recv() => {
@@ -189,6 +225,24 @@ async fn handle_conn(
         }
     }
     Ok(())
+}
+
+/// Requests are counted when they arrive, not when their turn comes.
+struct Pace {
+    window: tokio::time::Instant,
+    requests: u32,
+}
+
+impl Pace {
+    fn count(&mut self) -> Result<()> {
+        if self.window.elapsed() >= Duration::from_secs(1) {
+            self.window = tokio::time::Instant::now();
+            self.requests = 0;
+        }
+        self.requests += 1;
+        anyhow::ensure!(self.requests <= MAX_REQUESTS_PER_SECOND, "bridge request rate exceeded");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -417,8 +471,10 @@ async fn handle_method(
                         .and_then(|s| s.parse::<PeerId>().map_err(|e| format!("invalid member peer id: {e}")))
                 })
                 .collect::<Result<Vec<PeerId>, String>>()?;
+            let request = params.get("requestId").or_else(|| params.get("request_id")).filter(|v| !v.is_null())
+                .map(|v| voice_ipc::parse_client_id(v.as_str().unwrap_or_default())).transpose()?;
             let (reply, response) = oneshot::channel();
-            cmd_tx.send(NodeCommand::GroupCreateStored(name, members, reply)).await.map_err(|e| e.to_string())?;
+            cmd_tx.send(NodeCommand::GroupCreateStored(name, members, request, reply)).await.map_err(|e| e.to_string())?;
             response.await.map_err(|e| e.to_string())?.map(|_| Value::Null)
         }
         "add_group_member" | "remove_group_member" => {

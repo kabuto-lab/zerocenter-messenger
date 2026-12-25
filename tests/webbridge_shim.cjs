@@ -68,7 +68,7 @@ function shell(authenticatedBootstrap = true) {
 
   const timed = shell();
   const timeoutResult = timed.invoke('send_message').catch(error => error);
-  [...timed.timers.values()].find(timer => timer.ms === 15000).callback();
+  [...timed.timers.values()].find(timer => timer.ms === 35000).callback();
   assert.match((await timeoutResult).message, /timed out/);
   timed.sockets[0].onopen();
   timed.sockets[0].receive({authenticated: true});

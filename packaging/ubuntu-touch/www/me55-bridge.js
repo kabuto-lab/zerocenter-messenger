@@ -10,6 +10,8 @@
   "use strict";
 
   var PORT = 8787; // must match the --webbridge port the launcher passes
+  // Longer than the 30 s after which the node side answers with an error itself.
+  var REPLY_MS = 35000;
   var URL = "ws://127.0.0.1:" + PORT + "/";
   var token = window.__ME55_BRIDGE_TOKEN__;
   delete window.__ME55_BRIDGE_TOKEN__;
@@ -80,7 +82,7 @@
         pending.delete(id);
         outbox = outbox.filter(function (frame) { try { return JSON.parse(frame).id !== id; } catch (e) { return false; } });
         reject(new Error("bridge request timed out; refresh before retrying"));
-      }, 15000);
+      }, REPLY_MS);
       pending.set(id, { resolve: resolve, reject: reject, timer: timer });
       var frame = JSON.stringify({ id: id, method: method, params: params || {} });
       outbox.push(frame);

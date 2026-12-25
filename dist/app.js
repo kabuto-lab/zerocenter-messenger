@@ -737,6 +737,7 @@ async function sendMessage(){
   finally{state.pending.delete(key);if(state.selected===key){updateSendButton();renderMessages(true);}}
 }
 function updateSendButton(){const b=$('.send-button');if(b)b.disabled=!$('#message-input')?.value.trim()||state.pending.has(state.selected);}
+function requestNumber(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');}
 async function submitForm(form,submitter){
   const data=new FormData(form),error=$('.form-error',form),submit=submitter||$('[type=submit]',form);
   if(form.dataset.pending)return;form.dataset.pending='true';if(submit)submit.disabled=true;if(error)error.textContent='';
@@ -747,10 +748,18 @@ async function submitForm(form,submitter){
       const peer=String(data.get('peer')).trim();if(peer===state.peer)throw new Error('Это ваш ID. Укажите ID собеседника.');
       await saveContact(form,peer,String(data.get('alias')||'').trim());closeSheet();state.section='contacts';await openChat(keyFor(false,peer));
     }else if(form.id==='group-form'){
-      const name=String(data.get('name')).trim();if(!name)throw new Error('Дайте группе название.');const previous=new Set(state.groups.map(g=>g.id));
-      await invoke('create_group',{name,members:data.getAll('member')});await sync();
-      const created=state.groups.find(g=>!previous.has(g.id)&&g.name===name&&g.is_founder);if(!created)throw new Error('Создание группы не подтверждено. Проверьте список групп.');
-      closeSheet();state.section='groups';await openChat(created.key);
+      const name=String(data.get('name')).trim();if(!name)throw new Error('Дайте группе название.');const members=data.getAll('member'),wanted=JSON.stringify([name,members]);
+      // A request without an answer may still create the group. The same request
+      // repeated keeps its number, and the node makes the group only once.
+      const repeated=state.groupRequest?.wanted===wanted;
+      if(!repeated)state.groupRequest={wanted,id:requestNumber(),previous:new Set(state.groups.map(g=>g.id))};
+      const {id:requestId,previous}=state.groupRequest;
+      const find=()=>state.groups.find(g=>!previous.has(g.id)&&g.name===name&&g.is_founder);
+      // The node forgets the numbers when it restarts, the list of groups does not.
+      if(repeated)await sync();
+      if(!repeated||!find()){await invoke('create_group',{name,members,requestId});await sync();}
+      const created=find();if(!created)throw new Error('Создание группы не подтверждено. Проверьте список групп.');
+      state.groupRequest=null;closeSheet();state.section='groups';await openChat(created.key);
     }else if(form.id==='member-form'){
       const c=currentChat(),operation=submitter?.value||'add',count=c.member_count;
       await invoke(operation==='add'?'add_group_member':'remove_group_member',{groupId:c.id,peerId:String(data.get('peer')).trim()});await sync();

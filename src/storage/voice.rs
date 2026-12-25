@@ -175,7 +175,7 @@ impl MessageStore {
         if version >= 11 {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::SchemaStep::begin(&self.conn)?;
         let outbox: String = tx.query_row(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='outbox'",
             [],
