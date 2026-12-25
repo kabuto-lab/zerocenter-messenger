@@ -121,6 +121,25 @@ const {harness}=require('./ui_transport.cjs');
   answer='lost';await submit('Team');await submit('Other');
   assert.notEqual(numbers()[5],numbers()[4],'another name is another request');
 
+  // L1: the answer was lost, the group was made, seen in the list and left.
+  const quitter=await harness();let groupsNow=[],calls=0,lose=true;const used=new Map();
+  quitter.run('openChat=async()=>{}');
+  quitter.handlers.get_groups=()=>groupsNow.map(g=>({...g}));
+  quitter.handlers.create_group=params=>{
+    calls++;
+    if(!used.has(params.requestId)){used.set(params.requestId,true);groupsNow.push({group_id:'q'+used.size,name:params.name,is_founder:true,member_count:1,epoch:0,last_incoming_id:0});}
+    if(lose)throw new Error('node command reply timed out');
+    return null;
+  };
+  const make=async()=>{const {form,error}=quitter.form({name:'Team',member:[]});form.id='group-form';quitter.context.form=form;await quitter.run('submitForm(form)');return error.textContent;};
+  assert.ok(await make());lose=false;
+  await quitter.run('sync()');groupsNow=[];await quitter.run('sync()');
+  assert.equal(await make(),'','a left group must not block a new one of the same name');
+  assert.equal(calls,2);assert.equal(groupsNow.length,1);
+  // Left before any list showed it: one refusal at most, then a new number.
+  lose=true;groupsNow=[];await quitter.run('sync()');assert.ok(await make());lose=false;groupsNow=[];
+  assert.ok(await make());assert.equal(await make(),'');assert.equal(groupsNow.length,1);
+
   // M1: a text repeated after a lost answer keeps its number.
   for(const group of [false,true]){
     const chat=await harness(),key=group?'g:team':'d:friend',stored=[],numbers=new Set();let mode='late';

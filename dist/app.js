@@ -525,6 +525,7 @@ async function snapshotOnce(){
   if(state.peer!==peer){state.peer=peer;state.displayName=null;try{const value=JSON.parse(preferences.get('read.'+peer,'{}'));state.reads=value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch{state.reads={};}}
   state.contacts=contacts.map((c,i)=>({...c,key:keyFor(false,c.peer_id),id:c.peer_id,name:c.alias||shortId(c.peer_id),color:['a','b','c','d','e'][i%5],latest:c.latest_message,lastIncoming:c.last_incoming_id||0}));
   state.groups=groups.map(g=>({...g,key:keyFor(true,g.group_id),id:g.group_id,group:true,latest:g.latest_message,lastIncoming:g.last_incoming_id||0}));
+  settleGroup();
   const nextRev=Number(status?.ui_revision)||0;
   // Gap >1 means pushes were dropped (bounded event queue) or we missed a
   // poll - drop cached threads so loadThread reloads from durable history.
@@ -695,6 +696,7 @@ function contactSheet(){
   showSheet('Новый контакт',`<p>Попросите человека открыть в ME55 раздел "Профиль" и прислать вам его контактный код. Код начинается с 12D3KooW.</p><form id="contact-form"><label class="field">Имя<input name="alias" maxlength="60" placeholder="Как зовут человека" autofocus autocomplete="off"></label><label class="field">Контактный ID<input name="peer" maxlength="180" required spellcheck="false" autocomplete="off" placeholder="12D3KooW…"></label><p class="form-error" role="alert"></p><button class="primary wide" type="submit">Добавить контакт</button></form>`);
 }
 function groupSheet(){
+  if(state.groupRequest?.seen)state.groupRequest=null;
   showSheet('Новая группа',`<p>Название и участники - всё, что нужно для начала.</p><form id="group-form"><label class="field">Название группы<input name="name" maxlength="80" required autofocus placeholder="Например, наши выходные"></label>${state.contacts.map(c=>`<label class="member-choice">${avatar(c)}<span>${esc(c.name)}</span><input type="checkbox" name="member" value="${esc(c.id)}" aria-label="Добавить ${esc(c.name)}"></label>`).join('')}<p class="form-error" role="alert"></p><button class="primary wide" type="submit">Создать группу</button></form>`);
 }
 // The same name with another key: say so before saving, let the user insist.
@@ -756,6 +758,12 @@ function settleText(key,rows){
   state.ownUpTo.set(key,Math.max(state.ownUpTo.get(key)||0,row.id));state.sendErrors.delete(key);
   textSent(key,request);updateSendButton();return true;
 }
+function groupOf(request){return state.groups.find(g=>!request.previous.has(g.id)&&g.name===request.name&&g.is_founder);}
+/** Once the group was in the list, its request is over as soon as it leaves the list. */
+function settleGroup(){
+  const request=state.groupRequest;if(!request)return;
+  if(groupOf(request))request.seen=true;else if(request.seen)state.groupRequest=null;
+}
 function updateSendButton(){const b=$('.send-button');if(b)b.disabled=!$('#message-input')?.value.trim()||state.pending.has(state.selected);}
 function requestNumber(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');}
 async function submitForm(form,submitter){
@@ -771,14 +779,14 @@ async function submitForm(form,submitter){
       const name=String(data.get('name')).trim();if(!name)throw new Error('Дайте группе название.');const members=data.getAll('member'),wanted=JSON.stringify([name,members]);
       // A request without an answer may still create the group. The same request
       // repeated keeps its number, and the node makes the group only once.
-      const repeated=state.groupRequest?.wanted===wanted;
-      if(!repeated)state.groupRequest={wanted,id:requestNumber(),previous:new Set(state.groups.map(g=>g.id))};
-      const {id:requestId,previous}=state.groupRequest;
-      const find=()=>state.groups.find(g=>!previous.has(g.id)&&g.name===name&&g.is_founder);
       // The node forgets the numbers when it restarts, the list of groups does not.
-      if(repeated)await sync();
-      if(!repeated||!find()){await invoke('create_group',{name,members,requestId});await sync();}
-      const created=find();if(!created)throw new Error('Создание группы не подтверждено. Проверьте список групп.');
+      if(state.groupRequest?.wanted===wanted)await sync();
+      if(state.groupRequest?.wanted!==wanted)state.groupRequest={wanted,name,id:requestNumber(),previous:new Set(state.groups.map(g=>g.id))};
+      const request=state.groupRequest;
+      if(!groupOf(request)){await invoke('create_group',{name,members,requestId:request.id});await sync();}
+      const created=groupOf(request);
+      // Made and already left: a number that did its work must not block the next group.
+      if(!created){state.groupRequest=null;throw new Error('Создание группы не подтверждено. Проверьте список групп.');}
       state.groupRequest=null;closeSheet();state.section='groups';await openChat(created.key);
     }else if(form.id==='member-form'){
       const c=currentChat(),operation=submitter?.value||'add',count=c.member_count;
