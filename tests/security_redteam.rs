@@ -603,6 +603,49 @@ async fn one_address_cannot_take_every_circuit_of_the_relay() {
     );
 }
 
+/// Calls to people who are not at the relay leave no trace in the share of an
+/// address: four users behind it, ten such calls each, then a real one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_to_absent_people_do_not_use_up_the_circuits_of_an_address() {
+    let relay = Node::start(|c| c.enable_relay_server = true).await;
+    let mut address = relay.address().await;
+    address.push(Protocol::P2p(relay.peer));
+    let (present, _task) = reserve(&address).await.expect("reservation");
+    let mut users = Vec::new();
+    for _ in 0..4 {
+        let (_, mut user) = relay_user();
+        user.dial(address.clone()).unwrap();
+        while !user.is_connected(&relay.peer) {
+            user.select_next_some().await;
+        }
+        for _ in 0..10 {
+            let absent = PeerId::random();
+            let call = address
+                .clone()
+                .with(Protocol::P2pCircuit)
+                .with(Protocol::P2p(absent));
+            user.dial(call).unwrap();
+            let refused = timeout(Duration::from_secs(15), async {
+                loop {
+                    if let SwarmEvent::OutgoingConnectionError {
+                        peer_id: Some(p), ..
+                    } = user.select_next_some().await
+                    {
+                        if p == absent {
+                            return;
+                        }
+                    }
+                }
+            });
+            refused.await.expect("the relay must answer");
+        }
+        // Still connected: a closed connection would give everything back.
+        assert!(user.is_connected(&relay.peer));
+        users.push(user);
+    }
+    assert!(circuit(&address, present).await.is_some());
+}
+
 // --------------------------------------------- F05: keeper capacity
 
 /// A maximum size drop from a fresh identity to `recipient`.

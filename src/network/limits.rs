@@ -23,6 +23,9 @@ use std::{
 /// Incoming connections of one address, the same number as in our nginx.
 /// Behind one address there may be a whole mobile operator.
 const PER_ADDRESS: usize = 64;
+/// Incoming connections of one IPv6 /48. One customer often gets a /56 or a /48,
+/// so without this a few of them would be enough for the whole server.
+const PER_SITE: usize = 256;
 /// Incoming connections of one identity: both sides dial, a circuit, a direct
 /// upgrade, and what is left of a network that has just changed.
 const PER_PEER: usize = 16;
@@ -49,6 +52,14 @@ fn source(remote: &Multiaddr, ingress: Option<&LoopbackIngress>) -> Option<IpAdd
             None => std::net::Ipv6Addr::from(u128::from(ip) >> 64 << 64).into(),
         }),
         _ => None,
+    }
+}
+
+/// The /48 of an address that `source` returned.
+fn site(from: IpAddr) -> Option<u128> {
+    match from {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(ip) => Some(u128::from(ip) >> 80),
     }
 }
 
@@ -104,9 +115,14 @@ impl NetworkBehaviour for ConnectionLimits {
     ) -> Result<(), ConnectionDenied> {
         let from = source(remote, self.ingress.as_ref());
         self.check(self.open.len() < self.total, "in total")?;
-        if from.is_some() {
+        if let Some(ip) = from {
             let same = self.open.values().filter(|c| c.from == from).count();
             self.check(same < PER_ADDRESS, "from one address")?;
+            if let Some(net) = site(ip) {
+                let near = |c: &&Incoming| c.from.and_then(site) == Some(net);
+                let near = self.open.values().filter(near).count();
+                self.check(near < PER_SITE, "from one network")?;
+            }
         }
         self.open.insert(id, Incoming { from, peer: None });
         Ok(())
@@ -172,20 +188,31 @@ struct Circuit {
     since: Instant,
 }
 
+#[derive(Default)]
+struct Shares {
+    circuits: Vec<Circuit>,
+    /// Refusals still to be reported that do not end a circuit counted here:
+    /// ours, and those that follow another report about the same attempt.
+    expected: HashMap<PeerId, usize>,
+    /// Where a peer asked from last.
+    seen: HashMap<PeerId, IpAddr>,
+}
+
 /// Circuits by the address of the side that opened them. The relay of libp2p
 /// limits only their rate and the total.
 #[derive(Clone, Default)]
-struct Circuits(Arc<Mutex<Vec<Circuit>>>);
+struct Circuits(Arc<Mutex<Shares>>);
 
 impl Circuits {
-    fn with<T>(&self, change: impl FnOnce(&mut Vec<Circuit>) -> T) -> T {
+    fn with<T>(&self, change: impl FnOnce(&mut Shares) -> T) -> T {
         change(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// The last of the rate limiters: a yes here is a circuit being opened.
+    /// The last of the rate limiters. After a yes the relay may still refuse,
+    /// because nobody has reserved the place that is asked for.
     fn ask(&self, source: PeerId, from: IpAddr, now: Instant) -> bool {
         self.with(|all| {
-            all.retain(|c| {
+            all.circuits.retain(|c| {
                 let lifetime = if c.accepted {
                     super::behaviour::MAX_CIRCUIT_DURATION + CIRCUIT_ANSWER
                 } else {
@@ -193,10 +220,13 @@ impl Circuits {
                 };
                 now.saturating_duration_since(c.since) < lifetime
             });
-            if all.iter().filter(|c| c.from == from).count() >= CIRCUITS_PER_ADDRESS {
+            all.seen.insert(source, from);
+            let same = all.circuits.iter().filter(|c| c.from == from).count();
+            if same >= CIRCUITS_PER_ADDRESS {
+                *all.expected.entry(source).or_default() += 1;
                 return false;
             }
-            all.push(Circuit {
+            all.circuits.push(Circuit {
                 source,
                 from,
                 accepted: false,
@@ -208,25 +238,58 @@ impl Circuits {
 
     fn accepted(&self, source: PeerId) {
         self.with(|all| {
-            let asked = all.iter_mut().find(|c| c.source == source && !c.accepted);
-            if let Some(circuit) = asked {
+            let asked = |c: &&mut Circuit| c.source == source && !c.accepted;
+            if let Some(circuit) = all.circuits.iter_mut().find(asked) {
                 circuit.accepted = true;
                 circuit.since = Instant::now();
+            } else if let Some(from) = all.seen.get(&source) {
+                // Given back too early: an open circuit always counts.
+                all.circuits.push(Circuit {
+                    source,
+                    from: *from,
+                    accepted: true,
+                    since: Instant::now(),
+                });
             }
         });
     }
 
     fn ended(&self, source: PeerId, accepted: bool) {
+        self.with(|all| all.end(source, accepted));
+    }
+
+    /// The other side did not answer. The relay reports the refusal as well.
+    fn unanswered(&self, source: PeerId) {
         self.with(|all| {
-            let same = |c: &Circuit| c.source == source && c.accepted == accepted;
-            if let Some(at) = all.iter().position(same) {
-                all.swap_remove(at);
+            all.end(source, false);
+            if all.seen.contains_key(&source) {
+                *all.expected.entry(source).or_default() += 1;
             }
         });
     }
 
+    fn refused(&self, source: PeerId) {
+        self.with(|all| match all.expected.get_mut(&source) {
+            Some(left) if *left > 0 => *left -= 1,
+            _ => all.end(source, false),
+        });
+    }
+
     fn gone(&self, source: PeerId) {
-        self.with(|all| all.retain(|c| c.source != source));
+        self.with(|all| {
+            all.circuits.retain(|c| c.source != source);
+            all.expected.remove(&source);
+            all.seen.remove(&source);
+        });
+    }
+}
+
+impl Shares {
+    fn end(&mut self, source: PeerId, accepted: bool) {
+        let same = |c: &Circuit| c.source == source && c.accepted == accepted;
+        if let Some(at) = self.circuits.iter().position(same) {
+            self.circuits.swap_remove(at);
+        }
     }
 }
 
@@ -261,12 +324,15 @@ impl RelayServer {
         match event {
             E::CircuitReqAccepted { src_peer_id, .. } => self.circuits.accepted(*src_peer_id),
             E::CircuitClosed { src_peer_id, .. } => self.circuits.ended(*src_peer_id, true),
-            // One attempt can report both that the other side did not answer
-            // and that we said so. The first of them ends it.
-            E::CircuitReqOutboundConnectFailed { src_peer_id, .. }
-            | E::CircuitReqAcceptFailed { src_peer_id, .. } => {
+            E::CircuitReqAcceptFailed { src_peer_id, .. } => {
                 self.circuits.ended(*src_peer_id, false)
             }
+            E::CircuitReqOutboundConnectFailed { src_peer_id, .. } => {
+                self.circuits.unanswered(*src_peer_id)
+            }
+            // Mostly: the person called is not at this relay.
+            E::CircuitReqDenied { src_peer_id, .. }
+            | E::CircuitReqDenyFailed { src_peer_id, .. } => self.circuits.refused(*src_peer_id),
             _ => {}
         }
     }
@@ -368,6 +434,18 @@ mod tests {
             .count();
         assert_eq!(taken, PER_ADDRESS);
         assert!(offer(&mut limits, 3000, "/ip6/2001:db8:0:1::1/tcp/5"));
+        // Many networks of one customer together do not get the whole server.
+        let taken = (0..400)
+            .filter(|n| {
+                offer(
+                    &mut limits,
+                    10_000 + n,
+                    &format!("/ip6/2001:db8:7:{n:x}::1/tcp/5"),
+                )
+            })
+            .count();
+        assert_eq!(taken, PER_SITE);
+        assert!(offer(&mut limits, 20_000, "/ip6/2001:db8:8::1/tcp/5"));
         // The other side of a circuit has no address of its own.
         let circuit = format!("/p2p/{}", PeerId::random());
         assert!((0..100).all(|n| offer(&mut limits, 4000 + n, &circuit)));
@@ -426,5 +504,43 @@ mod tests {
         assert_eq!(again.count(), 3);
         // Without an answer the place does not stay taken.
         assert!(circuits.ask(PeerId::random(), one, now + CIRCUIT_ANSWER));
+    }
+
+    #[test]
+    fn a_refused_circuit_gives_its_place_back_but_not_that_of_another() {
+        let circuits = Circuits::default();
+        let now = Instant::now();
+        let from: IpAddr = "192.0.2.1".parse().unwrap();
+        let held = || circuits.with(|all| all.circuits.len());
+        let me = PeerId::random();
+        // Nobody is at home, a hundred times in one minute.
+        for _ in 0..100 {
+            assert!(circuits.ask(me, from, now));
+            circuits.refused(me);
+        }
+        assert_eq!(held(), 0);
+        // Our own refusal does not end what is still being opened.
+        for _ in 0..CIRCUITS_PER_ADDRESS {
+            assert!(circuits.ask(me, from, now));
+        }
+        assert!(!circuits.ask(me, from, now));
+        circuits.refused(me);
+        assert_eq!(held(), CIRCUITS_PER_ADDRESS);
+        // "No answer" and "refused" are two reports about one attempt.
+        circuits.unanswered(me);
+        circuits.refused(me);
+        assert_eq!(held(), CIRCUITS_PER_ADDRESS - 1);
+        // A limit of libp2p refuses without asking us. Whatever gets opened
+        // after that is counted all the same.
+        for _ in 0..CIRCUITS_PER_ADDRESS {
+            circuits.refused(me);
+        }
+        assert_eq!(held(), 0);
+        circuits.accepted(me);
+        assert_eq!(held(), 1);
+        circuits.gone(me);
+        circuits.with(|all| {
+            assert!(all.circuits.is_empty() && all.expected.is_empty() && all.seen.is_empty())
+        });
     }
 }
