@@ -56,6 +56,8 @@ if ($Android) {
         # alone leaves unresolved symbols in the cdylib and it fails at dlopen.
         # Tauri bundles this NDK runtime beside the application library per ABI.
         Set-Item "env:BORING_BSSL_RUST_CPPLIB_$name" 'c++_shared'
-        Set-Item "env:BINDGEN_EXTRA_CLANG_ARGS_$name" "-isystem $headers"
+        # A libclang from a full LLVM brings its own stdint.h. Next to the NDK's one the
+        # shared include guard hides Android's types, so only the NDK headers are used.
+        Set-Item "env:BINDGEN_EXTRA_CLANG_ARGS_$name" "-nobuiltininc -isystem $headers"
     }
 }

@@ -2,3 +2,6 @@
 # depend on the autocrlf setting of the machine: otherwise two builds of one commit
 # differ. Files already stored with CRLF keep it.
 /dist/** text=auto eol=lf
+
+# Signed by the owner byte for byte: any change of line ends breaks the signature.
+/src/network/bootstrap/testdata/** -text
