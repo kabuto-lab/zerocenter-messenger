@@ -5,6 +5,10 @@ param(
     [Parameter(Mandatory=$true)][string]$Apk,
     [string]$Ndk = $env:ANDROID_NDK_HOME,
     [int]$MinApi = 24,
+    # The Java part needs more than the native one: jackson-databind in Tauri uses
+    # classes of Android 8, and on Android 7 the application crashes at start.
+    [int]$MinSdk = 26,
+    [string]$Aapt2,
     [string]$ReportJson
 )
 $ErrorActionPreference = 'Stop'
@@ -38,6 +42,16 @@ function Read-Elf([string]$Path) {
     return $result
 }
 $apkFile = (Resolve-Path -LiteralPath $Apk).Path
+if (-not $Aapt2) {
+    if (-not $env:ANDROID_HOME) { throw 'Pass -Aapt2 or set ANDROID_HOME.' }
+    $Aapt2 = Get-ChildItem (Join-Path $env:ANDROID_HOME 'build-tools') -Directory | Sort-Object { [version]($_.Name -replace '-.*') } -Descending |
+        Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName 'aapt2.exe' }
+}
+$badging = & $Aapt2 dump badging $apkFile
+if ($LASTEXITCODE -ne 0) { throw 'aapt2 cannot read the APK.' }
+$declared = if ("$badging" -match "minSdkVersion:'(\d+)'") { [int]$Matches[1] } else { 1 }
+if ($declared -lt $MinSdk) { throw "The APK installs on API $declared, where it cannot start; it must declare $MinSdk." }
+Write-Host "PASS minSdk $declared"
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('me55-apk-runtime-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($scratch)
 Add-Type -AssemblyName System.IO.Compression.FileSystem

@@ -19,4 +19,7 @@
     <string name="notifications_off_text">ME55 будет получать сообщения как раньше, но не сможет о них сообщить. Вы увидите их, когда откроете приложение.</string>
     <string name="notifications_open_settings">Открыть настройки</string>
     <string name="notifications_understood">Понятно</string>
+    <string name="webview_old_title">Обновите Android System WebView</string>
+    <string name="webview_old_text">Окно ME55 рисует системная часть телефона, WebView. Здесь она старая: версия %1$d, а нужна %2$d или новее. Окно может быть пустым. Переписка цела, не удаляйте ME55: обновите WebView (на Android 8 и 9 это может быть Chrome) и откройте ME55 снова.</string>
+    <string name="webview_old_update">Обновить</string>
 </resources>

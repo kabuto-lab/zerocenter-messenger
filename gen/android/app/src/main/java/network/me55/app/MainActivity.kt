@@ -1,5 +1,6 @@
 package network.me55.app
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
@@ -29,6 +30,7 @@ class MainActivity : TauriActivity() {
   private lateinit var wryChromeClient: RustWebChromeClient
   private var webView: WebView? = null
   private var pendingChat: String? = null
+  private var oldWebView: AlertDialog? = null
 
   override fun onWebViewCreate(webView: WebView) {
     this.webView = webView
@@ -42,6 +44,7 @@ class MainActivity : TauriActivity() {
     // main-loop message, and starts loading the page in later ones.
     main.post {
       if (!isDestroyed) webView.webChromeClient = VoiceChromeClient(wryChromeClient, voice)
+      if (!isDestroyed && !isFinishing) oldWebView = WebViewAge.warn(this, webView)
     }
     openPendingChat()
   }
@@ -111,6 +114,7 @@ class MainActivity : TauriActivity() {
   override fun onDestroy() {
     voice.onDestroy()
     notifications.onDestroy()
+    oldWebView?.dismiss()
     main.removeCallbacksAndMessages(null)
     webView = null
     // For a new configuration tao and wry keep the window under the same id.

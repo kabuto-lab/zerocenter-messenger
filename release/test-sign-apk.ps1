@@ -39,8 +39,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'rotate failed' }
     $two = @{ Apk = $Apk; Out = "$work\two.apk"; KeyStore = $new.store; Alias = 'new'; PassEnv = 'ME55_TEST_PASS'; OldKeyStore = $old.store; OldAlias = 'old'; OldPassEnv = 'ME55_TEST_PASS'; Lineage = $lineage; ExpectSigner = $new.hash }
     $report = & $sign @two 6>&1 | Out-String
-    if ($report -notmatch "9 and later: $($new.hash)" -or $report -notmatch "7 to 8.1:    $($old.hash)") { throw "rotation: $report" }
-    Write-Host 'PASS  rotated key: new on Android 9+, old on Android 7-8.1'
+    if ($report -notmatch "9 and later: $($new.hash)" -or $report -notmatch "8.0 to 8.1:  $($old.hash)") { throw "rotation: $report" }
+    Write-Host 'PASS  rotated key: new on Android 9+, old on Android 8.0-8.1'
     & node (Join-Path $PSScriptRoot 'compare.cjs') "$work\one.apk" "$work\two.apk"
     if ($LASTEXITCODE -ne 0) { throw 'two signatures changed the contents' }
     Write-Host 'PASS  the contents do not depend on the key'
