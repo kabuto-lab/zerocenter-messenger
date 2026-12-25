@@ -17,8 +17,6 @@ pub use node::{
 pub use identity::Identity;
 pub use profile::ProfileLock;
 pub(crate) use profile::name_of as profile_name;
-#[cfg(all(windows, feature = "gui"))]
-pub(crate) use profile::protect_identity_file;
 pub use runtime_owner::{
     EventObserver, NodeCoordinator, RuntimePhase, RuntimeStatus, SERVICE_OWNER_TOKEN, WorkerFactory,
 };

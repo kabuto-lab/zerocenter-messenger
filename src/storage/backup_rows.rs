@@ -355,11 +355,32 @@ impl MessageStore {
         now: i64,
         next: &mut dyn FnMut() -> Outcome<Option<(u8, Vec<Value>)>>,
     ) -> Outcome<()> {
+        self.backup_import_from(now, |put| {
+            while let Some((kind, row)) = next()? {
+                put(kind, row)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The same with the rows of `old`, another database of this device.
+    pub(in crate::storage) fn backup_import_store(&self, now: i64, old: &Self) -> Outcome<u64> {
+        let mut skipped = 0;
+        self.backup_import_from(now, |put| {
+            skipped = old.backup_export(true, now, &mut |kind, row| put(kind, row.to_vec()))?;
+            Ok(())
+        })?;
+        Ok(skipped)
+    }
+
+    fn backup_import_from(
+        &self,
+        now: i64,
+        rows: impl FnOnce(&mut dyn FnMut(u8, Vec<Value>) -> Outcome<()>) -> Outcome<()>,
+    ) -> Outcome<()> {
         let tx = self.conn.unchecked_transaction()?;
         let mut deliveries = 0i64;
-        while let Some((kind, row)) = next()? {
-            self.backup_import_row(&tx, kind, row, &mut deliveries)?;
-        }
+        rows(&mut |kind, row| self.backup_import_row(&tx, kind, row, &mut deliveries))?;
         // The next own chain of every group gets a number above this one.
         tx.execute(
             "INSERT INTO group_own_generation(group_id,gen) SELECT group_id,?1 FROM groups WHERE 1

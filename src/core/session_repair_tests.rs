@@ -710,6 +710,118 @@ impl IdentityKeyStore for NoKey {
     }
 }
 
+/// The start of the program with the files in `home`.
+async fn open_profile(home: std::path::PathBuf, like: &Config) -> P2PNode {
+    let lock = ProfileLock::acquire(&home).unwrap();
+    let identity = Identity::load_or_create(&lock).unwrap();
+    let mut config = like.clone();
+    config.data_dir = home;
+    let source = crate::crypto::keyring::DekSource::Ephemeral;
+    let mut node = P2PNode::new(config, identity, [0; 32], source, lock)
+        .await
+        .unwrap();
+    node.start().await.unwrap();
+    node
+}
+
+/// Which side leads depends on the random identities.
+fn finish_repair(from: &mut P2PNode, to: &mut P2PNode, first: F) {
+    let (fp, tp) = (from.peer_id(), to.peer_id());
+    let mut frame = Some(first);
+    for step in 0..8 {
+        let Some(sent) = frame.take() else { break };
+        frame = if step % 2 == 0 {
+            to.process_session_repair(fp, &sent).unwrap()
+        } else {
+            from.process_session_repair(tp, &sent).unwrap()
+        };
+    }
+    assert!(frame.is_none() && from.sessions.contains_key(&tp));
+}
+
+/// Files put back as they were a while ago encrypt with keys that are already
+/// used: same key, zero nonce. The copy for an older version must not.
+#[tokio::test]
+async fn files_put_back_repeat_keys_and_the_copy_for_an_older_version_does_not() {
+    use crate::protocol::group::GroupMessageEnvelope;
+    const GROUP: [u8; 32] = [0x5A; 32];
+    fn say(node: &mut P2PNode, peer: PeerId, text: &str) -> EncryptedPayload {
+        let wire = node.try_encrypt_offline(peer, text).unwrap();
+        crate::protocol::voice::open_wire(&wire).unwrap().1
+    }
+    fn say_to_group(node: &P2PNode, peer: PeerId, text: &str) -> GroupMessageEnvelope {
+        let (store, until) = (node.message_store.as_ref().unwrap(), unix_seconds_now() + 600);
+        let (me, key) = (node.peer_id().to_bytes(), node.identity.keypair());
+        store.queue_group_message(&GROUP, &me, text.as_bytes(), key, until).unwrap();
+        let waiting = store.outbox_get_for(&peer.to_bytes()).unwrap();
+        let mut sent = waiting.iter().filter_map(|(_, body, _)| GroupMessageEnvelope::from_bytes(body).ok());
+        sent.next_back().unwrap()
+    }
+    /// Texts that differ in the first letter, under one key and one nonce.
+    fn one_keystream(a: &[u8], b: &[u8]) -> bool {
+        let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+        a.len() == b.len() && differ(&a[..a.len() - 16], &b[..b.len() - 16]) == 1
+    }
+
+    let (ad, mut a, _bd, mut b) = established_pair().await;
+    let (ap, bp) = (a.peer_id(), b.peer_id());
+    a.identity.save(&a._profile_lock).unwrap();
+    let members = [ap.to_bytes(), bp.to_bytes()];
+    let store = a.message_store.as_ref().unwrap();
+    store.group_create_atomic(&GROUP, "group", &members[0], &members, 1).unwrap();
+    say_to_group(&a, bp, "the chain exists");
+
+    let place = tempfile::tempdir().unwrap();
+    let (files, copy) = (place.path().join("files"), place.path().join("copy"));
+    std::fs::create_dir(&files).unwrap();
+    for file in ["identity.json", "messages.db"] {
+        std::fs::copy(ad.path().join(file), files.join(file)).unwrap();
+    }
+    let service = crate::storage::backup::Service::for_test(&FixedKeys);
+    service.copy_for_older(ad.path(), &copy).unwrap();
+
+    // The new version goes on.
+    let wire = a.try_encrypt_offline(bp, "A message").unwrap();
+    let sent = crate::protocol::voice::open_wire(&wire).unwrap().1;
+    let mut swarm = b.swarm.take().unwrap();
+    assert!(b.process_incoming_dm(&mut swarm, ap, &wire).is_applied());
+    let sent_to_group = say_to_group(&a, bp, "A message");
+
+    // The danger is real: this is what a plain copy of the folder does.
+    let mut back = open_profile(files, &a.config).await;
+    let again = say(&mut back, bp, "B message");
+    assert_eq!((again.dh, again.n), (sent.dh, sent.n));
+    assert!(one_keystream(&again.ct, &sent.ct));
+    let again = say_to_group(&back, bp, "B message");
+    assert_eq!(again.verify_pub, sent_to_group.verify_pub);
+    assert_eq!(again.msg.index, sent_to_group.msg.index);
+    assert!(one_keystream(&again.msg.ciphertext, &sent_to_group.msg.ciphertext));
+    drop(back);
+
+    let mut back = open_profile(copy, &a.config).await;
+    assert_eq!(back.peer_id(), ap);
+    let store = back.message_store.as_ref().unwrap();
+    let history = store.get_conversation(&ap.to_bytes(), &bp.to_bytes(), 50);
+    assert_eq!(history.unwrap().len(), 1, "what came before the copy");
+    // Nothing can leave before both sides have agreed on a new session.
+    assert!(back.try_encrypt_offline(bp, "B message").is_none());
+    back.start_session_repair(bp).unwrap();
+    let store = back.message_store.as_ref().unwrap();
+    let first = store.pending_repair(&bp.to_bytes()).unwrap().unwrap();
+    finish_repair(&mut back, &mut b, first.outgoing.clone());
+    let wire = back.try_encrypt_offline(bp, "B message").unwrap();
+    let new = crate::protocol::voice::open_wire(&wire).unwrap().1;
+    assert_ne!(new.dh, sent.dh);
+    assert!(b.process_incoming_dm(&mut swarm, ap, &wire).is_applied());
+    let reply = b.try_encrypt_offline(ap, "reply").unwrap();
+    let mut own_swarm = back.swarm.take().unwrap();
+    assert!(back.process_incoming_dm(&mut own_swarm, bp, &reply).is_applied());
+
+    let new = say_to_group(&back, bp, "B message");
+    assert_ne!(new.verify_pub, sent_to_group.verify_pub);
+    assert!(new.generation > sent_to_group.generation);
+}
+
 /// The copy has no receipts of messages. The first message of a conversation can
 /// be opened without a session, with the signed prekey that the copy does keep, so
 /// a keeper that offers it again must not make a second message of it.
@@ -735,17 +847,8 @@ async fn the_same_first_message_after_a_restore_is_not_received_twice() {
     drop((swarm, b));
     let home = place.path().join("restored");
     service.restore(&home, &file, password, false).unwrap();
-    let lock = ProfileLock::acquire(&home).unwrap();
-    crate::storage::backup::finish_restore(&lock).unwrap();
-    let identity = Identity::load_or_create(&lock).unwrap();
-    assert_eq!(identity.peer_id(), bp);
-    let mut config = a.config.clone();
-    config.data_dir = home;
-    let source = crate::crypto::keyring::DekSource::Ephemeral;
-    let mut b = P2PNode::new(config, identity, [0; 32], source, lock)
-        .await
-        .unwrap();
-    b.start().await.unwrap();
+    let mut b = open_profile(home, &a.config).await;
+    assert_eq!(b.peer_id(), bp);
     let mut swarm = b.swarm.take().unwrap();
     let texts = |node: &P2PNode| {
         let store = node.message_store.as_ref().unwrap();
@@ -759,17 +862,7 @@ async fn the_same_first_message_after_a_restore_is_not_received_twice() {
     // Nor after the conversation has been repaired and goes on.
     let store = b.message_store.as_ref().unwrap();
     let waiting = store.pending_repair(&ap.to_bytes()).unwrap().unwrap();
-    let mut frame = Some(waiting.outgoing.clone());
-    // Which side leads depends on the random identities.
-    for step in 0..8 {
-        let Some(sent) = frame.take() else { break };
-        frame = if step % 2 == 0 {
-            a.process_session_repair(bp, &sent).unwrap()
-        } else {
-            b.process_session_repair(ap, &sent).unwrap()
-        };
-    }
-    assert!(frame.is_none() && b.sessions.contains_key(&ap));
+    finish_repair(&mut b, &mut a, waiting.outgoing.clone());
     assert!(!b.process_incoming_dm(&mut swarm, ap, &hello).is_applied());
     assert_eq!(texts(&b), 1);
     let next = a.try_encrypt_offline(bp, "goes on").unwrap();

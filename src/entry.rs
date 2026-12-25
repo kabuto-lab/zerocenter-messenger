@@ -186,6 +186,14 @@ pub async fn run() -> Result<()> {
 
     // Load or create identity
     let may_seal = !(cli.relay_server || cli.mailbox_keeper);
+    // Without a window nobody can be asked, so the consent is an option.
+    if may_seal && !cli.seal_old_profile && crate::core::identity::would_be_sealed(profile_lock.directory()) {
+        anyhow::bail!(
+            "this profile was made by a version before 1.0.0 and has not been changed. This version \
+             encrypts its identity with a key of this system, after that the old version cannot open it. \
+             To agree, start once with --seal-old-profile. On Windows a start with the window offers to keep a copy first."
+        );
+    }
     let identity = Identity::open_profile(&profile_lock, may_seal)?;
     let peer_id = identity.peer_id();
 

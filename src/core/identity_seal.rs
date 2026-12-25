@@ -131,6 +131,12 @@ pub(crate) fn sealed_on_disk(directory: &std::path::Path) -> bool {
         .is_ok_and(|data| !matches!(SealedIdentity::parse(&Zeroizing::new(data)), Ok(None)))
 }
 
+/// Whether the application would seal the identity of an older version, which that
+/// version cannot read afterwards. No file or a damaged one: nothing to lose.
+pub(crate) fn would_be_sealed(directory: &std::path::Path) -> bool {
+    SEALING_ENABLED && peer_id_on_disk(directory).is_some() && !sealed_on_disk(directory)
+}
+
 /// Lets a loaded identity be read again without asking the key store.
 pub(super) struct HeldKey(pub Option<SecretKey>);
 impl IdentityKeyStore for HeldKey {
