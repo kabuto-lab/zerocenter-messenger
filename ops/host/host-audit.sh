@@ -16,7 +16,8 @@
 # Exit code: 0 nothing found, 1 something to look at, 2 traces of a break-in,
 # 3 the check itself could not run.
 # A clean result is NOT proof: a kernel-level rootkit can hide from any program
-# that runs on the same system. An ALARM means: reinstall, do not clean.
+# that runs on the same system. An ALARM means: the server can no longer be trusted.
+# Do not clean it. If it hosts other sites, move them first, do not wipe them.
 set -u
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # bash keeps very long here-strings in a file for a moment: in memory, not on the disk.
@@ -52,7 +53,54 @@ packaged() { # is this path owned by a package?
     return 1
 }
 # Words that have no business in cron, units, shells and process lists here.
-local bad='xmrig|minerd|kinsing|kdevtmpfsi|supportxmr|nanopool|moneroocean|stratum\+|cryptonight|randomx|/dev/tcp/|/dev/udp/|base64 +(-d|--decode)|\bnc(at)? .*-e|mkfifo .*(nc|sh)|curl[^|;]*\| *(ba)?sh|wget[^|;]*\| *(ba)?sh|/tmp/\.|/dev/shm/|/var/tmp/\.|178\.104\.167\.80|python[0-9.]* -c .*socket|socat .*exec'
+local bad='xmrig|minerd|kinsing|kdevtmpfsi|supportxmr|nanopool|moneroocean|stratum\+|cryptonight|randomx|/dev/tcp/|/dev/udp/|base64 +(-d|--decode)|\bnc(at)? .*-e|mkfifo .*(nc|sh)|curl[^|;]*\| *(ba)?sh|wget[^|;]*\| *(ba)?sh|178\.104\.167\.80|python[0-9.]* -c .*socket|socat .*exec'
+
+# Does this command START something from a temporary folder? Writing a log there, a lock or
+# a cleanup is ordinary; only the program, the script of an interpreter or a preload counts.
+from_temp() { # COMMAND LINE
+    [[ $1 =~ /(tmp|var/tmp|dev/shm)(/|[[:space:]\;\&\"\']) ]] || return 1
+    local text word prog='' want=1 skip=0 in_temp=0
+    local temp='^/+(tmp|var/tmp|dev/shm)/' shells='^(ba|da|z|k|a)?sh$' runners='^(python|perl|ruby|node|php|lua|java|ld-linux|run-parts|source$|\.$)'
+    local wrappers='^(sudo|doas|env|nohup|nice|ionice|setsid|timeout|exec|command|time|flock|chronic|stdbuf|runuser|su|busybox|xargs|eval|chrt|taskset|systemd-run|start-stop-daemon)$'
+    # Quotes go away, output redirections with their targets too. What is left is split into commands.
+    text=$(tr -d '"\\'"'" <<<"$1" | sed -E 's/[0-9&]*>>?[|&]?[[:space:]]*[^[:space:];|&)]+/ /g; s/<+/ /g; s/(&&|\|\||[;|&(){}`])/ ; /g')
+    set -f; set -- $text; set +f
+    for word; do
+        case $word in
+        ';' | if | then | else | elif | while | until | do | '!') want=1 prog='' skip=0; continue ;;
+        -exec | -execdir | -ok) want=1 prog=''; continue ;;
+        esac
+        if ((skip)); then skip=0; continue; fi
+        if [[ $prog == cd ]]; then [[ $word/ =~ $temp ]] && in_temp=1 || in_temp=0; prog=done; continue; fi
+        ((want)) || { [[ $prog == shell && $word =~ ^-[a-z]*c$ ]] && want=1; continue; }
+        case $word in
+        LD_PRELOAD=* | LD_LIBRARY_PATH=* | PATH=* | SHELL=* | BASH_ENV=* | ENV=*) [[ :${word#*=} =~ :/+(tmp|var/tmp|dev/shm)(/|:|$) ]] && return 0; continue ;;
+        *=*) [[ $word == /* || $word == ./* ]] || continue ;;
+        --startas | --exec | --pid*) continue ;;
+        -*)
+            case $prog:$word in
+            sudo:-[ugUCgpT] | runuser:-[ugG] | su:-[ugGs] | env:-[uC] | nice:-n | ionice:-[cnp] | timeout:-[ks] | flock:-[wE] | xargs:-[nPILsda] | exec:-a) skip=1 ;;
+            shell:-[oO]) skip=1 ;;
+            esac
+            continue ;;
+        esac
+        if [[ $prog == flock ]]; then prog=locked; continue; fi # the lock file
+        [[ $word =~ $temp ]] && return 0
+        ((in_temp)) && [[ $word == ./* || ( $prog == @(shell|runner) && $word != /* ) ]] && return 0
+        case $prog in
+        shell | runner) want=0; continue ;;              # its script, not from a temporary folder
+        timeout | nice | ionice | chrt | taskset) [[ ! $word =~ ^[0-9.,x]+[smhd]?$ ]] || continue ;;
+        su) prog=shell want=0; continue ;;               # the user, then -c COMMAND
+        esac
+        word=${word##*/}
+        if [[ $word == cd ]]; then prog=cd want=0
+        elif [[ $word =~ $shells ]]; then prog=shell
+        elif [[ $word =~ $runners ]]; then prog=runner
+        elif [[ $word =~ $wrappers ]]; then prog=$word
+        else want=0 prog=done; fi
+    done
+    return 1
+}
 
 step 'system'
 . /etc/os-release 2>/dev/null
@@ -91,7 +139,7 @@ for dir in /proc/[0-9]*; do
         *) check "process $pid ($comm, $user) runs a deleted file: $exe" ;;
         esac ;;
     esac
-    if grep -qiE "$bad" <<<"$args"; then alarm "process $pid ($user): $(mask <<<"$args")"; seen_bad=1; fi
+    if grep -qiE "$bad" <<<"$args" || from_temp "$args"; then alarm "process $pid ($user): $(mask <<<"$args")"; seen_bad=1; fi
     if [[ $user == me55* && $comm != ME55* && $comm != '(sd-pam)' ]]; then
         alarm "user $user must run only ME55, but runs $pid: $exe $(mask <<<"$args")"; seen_bad=1
     fi
@@ -107,28 +155,42 @@ if ((by_proc > by_ps + 8)); then check "ps shows $by_ps processes, /proc has $by
 
 step 'automatic start'
 local file line found=0
-# Nothing honest starts by itself from a temporary folder, and the relay user has no cron.
-autostart() { # WHAT COMMAND
-    if [[ $2 =~ (^|[[:space:]=\"\'])/(tmp|var/tmp|dev/shm)/ || $1 == 'cron of me55'* ]]; then alarm "$1: $2"; else check "$1: $2"; fi
+# The commands of a file: a unit or cron line without its key, schedule and user name.
+commands() { # FILE
+    local time='([-0-9*,/]|[A-Za-z]{3})+[[:space:]]+' user=''
+    case $1 in
+    */systemd/*) sed -E ':a; /\\$/{N; s/\\\n/ /; ba}' "$1" | sed -nE 's/^[[:space:]]*Exec[A-Za-z]*=[-@:+!|]*//p; s/^[[:space:]]*Environment=//p'; return ;;
+    /etc/crontab | /etc/cron.d/*) user='[^[:space:]]+[[:space:]]+' ;;
+    /var/spool/cron/*) ;;
+    *) grep -vE '^[[:space:]]*#' "$1"; return ;;
+    esac
+    grep -vE '^[[:space:]]*#' "$1" | sed -E "/^[[:space:]]*[A-Za-z_]+[[:space:]]*=/{s/[[:space:]]*=[[:space:]]*/=/;b}; s/^[[:space:]]*(@[a-z]+[[:space:]]+|($time){5})$user//"
 }
 while IFS= read -r file; do
     [[ -f $file ]] || continue
     while IFS= read -r line; do alarm "$file: $(mask <<<"$line")"; found=1; done < <(grep -E "$bad" "$file" 2>/dev/null | head -5)
+    grep -qE '/tmp|/dev/shm' "$file" 2>/dev/null || continue
+    while IFS= read -r line; do
+        if from_temp "$line"; then alarm "$file starts a program from a temporary folder: $(mask <<<"$line")"; found=1; fi
+    done < <(commands "$file" 2>/dev/null | grep -E '/tmp|/dev/shm' | head -200)
 done < <(find /etc/cron* /var/spool/cron /etc/systemd/system /run/systemd/system /usr/local/lib/systemd /lib/systemd/system /etc/init.d /etc/rc.local /etc/profile /etc/profile.d /etc/bash.bashrc /etc/update-motd.d /etc/udev/rules.d /etc/environment /var/spool/at /root/.bashrc /root/.profile /root/.bash_profile /root/.config/systemd /home/*/.bashrc /home/*/.profile /home/*/.bash_profile /home/*/.config/systemd /var/lib/me55*/.bashrc /var/lib/me55*/.profile /var/lib/me55*/.config -type f 2>/dev/null)
 ((found)) || ok 'no known malicious commands in cron, services, shells'
 for file in /var/spool/cron/crontabs/* /var/spool/cron/root; do
     [[ -f $file ]] || continue
-    while IFS= read -r line; do autostart "cron of ${file##*/}" "$(mask <<<"$line")"; done < <(grep -vE '^\s*(#|$)' "$file" | head -20)
+    while IFS= read -r line; do
+        # The user of the relay has no cron at all.
+        if [[ ${file##*/} == me55* ]]; then alarm "cron of ${file##*/}: $(mask <<<"$line")"; else check "cron of ${file##*/}: $(mask <<<"$line")"; fi
+    done < <(grep -vE '^\s*(#|$)' "$file" | head -20)
 done
 while IFS= read -r file; do
-    packaged "$file" || autostart "cron file outside packages: $file" "$(grep -vE '^\s*(#|$|[A-Z]+=)' "$file" 2>/dev/null | head -1 | mask)"
+    packaged "$file" || check "cron file outside packages: $file: $(grep -vE '^\s*(#|$|[A-Z]+=)' "$file" 2>/dev/null | head -1 | mask)"
 done < <(find /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly -type f ! -name .placeholder 2>/dev/null)
 while IFS= read -r file; do
     packaged "$file" && continue
     line=$(grep -m1 -E '^ExecStart=.' "$file" 2>/dev/null | mask)
     case $file in
     */me55-* | */snap[.-]* | */snapd*) info "service $file: ${line:-no command}" ;;
-    *) autostart "service outside packages: $file" "${line:-no command}" ;;
+    *) check "service outside packages: $file: ${line:-no command}" ;;
     esac
 done < <(find /etc/systemd/system /usr/local/lib/systemd /run/systemd/system -type f \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf' \) 2>/dev/null)
 while IFS= read -r file; do check "personal service of a user: $file"; done < <(find /root/.config/systemd /home/*/.config/systemd /var/lib/*/.config/systemd -type f 2>/dev/null)
@@ -259,7 +321,7 @@ printf 'ALARM %s, CHECK %s\n' "$alarms" "$checks"
 case $worst in
 0) echo 'Nothing found. This is not proof: a rootkit can hide from a check on the same system.' ;;
 1) echo 'Every CHECK line needs an explanation by the person who runs this server.' ;;
-2) echo 'Traces of a break-in. Do not clean: copy the logs, reinstall, issue a new identity (ops/RELEASE_INFRA.md, part 3).' ;;
+2) echo 'Traces of a break-in. Do not clean and do not reinstall yet: other sites on this server would be lost. See ops/RELEASE_INFRA.md, part 1.' ;;
 esac
 return "$worst"
 }

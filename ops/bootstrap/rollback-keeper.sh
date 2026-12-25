@@ -35,8 +35,11 @@ systemctl stop "$service"
 if ((now > before)); then
     aside=$profile/messages.db.schema$now.$(date -u +%Y%m%dT%H%M%SZ)
     mv -- "$profile/messages.db" "$aside"
+    # An unfinished write of the newer program belongs to its file, never to the restored one.
+    [[ ! -f $profile/messages.db-journal ]] || mv -- "$profile/messages.db-journal" "$aside-journal"
     rm -f -- "$profile/messages.db-wal" "$profile/messages.db-shm"
     tar -C "$(dirname "$profile")" -xpf "$backup/profile.tar" "$(basename "$profile")/messages.db"
+    tar -C "$(dirname "$profile")" -xpf "$backup/profile.tar" "$(basename "$profile")/messages.db-journal" 2>/dev/null || true
     [[ $(schema "$profile/messages.db") == "$before" ]] || die "unexpected schema in the backup; the newer file is $aside"
 fi
 cp -a -- "$backup/unit" "$unit"

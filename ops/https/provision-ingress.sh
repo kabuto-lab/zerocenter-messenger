@@ -5,7 +5,8 @@
 # Without --apply nothing is changed: the script only prints what it would do.
 # Running it again is safe: finished steps are reported as "ok" and left alone.
 # It never prints keys and never talks to another server. Refuses to run where an
-# older ME55 is installed. Reinstalled 46: --primary, see ops/RELEASE_INFRA.md.
+# older ME55 is installed. A server that must also
+# serve the ordinary entry: --primary, see ops/RELEASE_INFRA.md, part 5.
 set -euo pipefail
 umask 022
 
@@ -69,7 +70,7 @@ readonly snippet=/etc/nginx/snippets/me55-transport.conf
 readonly vhost=/etc/nginx/sites-available/me55-edge.conf vhost_link=/etc/nginx/sites-enabled/me55-edge.conf
 readonly hook=/etc/letsencrypt/renewal-hooks/deploy/me55-nginx-reload.sh
 readonly manifest_snippet=/etc/nginx/snippets/me55-bootstrap.conf old_path=/me55/transport/v1
-# 45: the key was exposed, never again. 46: only its own reinstall may bring it back.
+# 45: the key was exposed, never again. 46: only its own saved profile may bring it back.
 readonly revoked_peer=12D3KooWQ643AEmTK2CHDmhLAgXQ1oCZ12pNZHVvGgrrUTEVcPD9
 readonly peer_46=12D3KooWAqzmvjDu9UC9y5UEkou42yP5PqWeN21dzdrjUfJGRGW1
 
@@ -103,7 +104,7 @@ fi
 [[ -d /run/systemd/system ]] || die 'systemd is required'
 command -v apt-get >/dev/null || die 'Debian or Ubuntu is required'
 for old in /var/lib/me55 /var/lib/me55-standby /etc/systemd/system/me55-bootstrap.service /etc/systemd/system/me55-relay@.service; do
-    [[ ! -e $old ]] || die "$old exists: this server already runs ME55. Use RELEASE_INFRA.md, part 3, 7 or 8"
+    [[ ! -e $old ]] || die "$old exists: this server already runs ME55. See ops/RELEASE_INFRA.md: a new node goes to a separate clean server"
 done
 if [[ $apply == 1 ]]; then [[ $EUID == 0 ]] || die 'run --apply as root'; fi
 if [[ ! -e $vhost && -d /etc/nginx/sites-enabled ]]; then
@@ -243,8 +244,8 @@ else
         install -d -m 0700 -o "$user" -g "$user" "$state"
         if [[ -n $restore && ! -f $profile_dir/identity.json ]]; then
             install -d -m 0700 -o "$user" -g "$user" "$state/ME55" "$profile_dir"
-            # -wal and -shm belong to a database that was copied while in use.
-            for file in messages.db messages.db-wal messages.db-shm keeper.db keeper.db-wal keeper.db-shm dek.key identity.json; do
+            # -journal, -wal and -shm belong to a database whose program was cut off.
+            for file in messages.db messages.db-journal messages.db-wal messages.db-shm keeper.db keeper.db-wal keeper.db-shm dek.key identity.json; do
                 [[ ! -f $restore/$file ]] || install -m 0600 -o "$user" -g "$user" -- "$restore/$file" "$profile_dir/$file"
             done
         fi
@@ -472,7 +473,8 @@ rm -rf -- "$tmp"
 direct='' https="{ \"host\": \"$host\", \"path\": \"$path\" }"
 if [[ $primary == 1 ]]; then
     direct=$'\n'"      \"raw\": \"/ip4/PUBLIC_IP_OF_THIS_SERVER/tcp/4001\","
-    https="{ \"host\": \"$host\", \"path\": \"$old_path\" }"
+    # Released programs know the old path only for the address of 46.
+    [[ $host != xn--h1aaqp8c.xn--p1ai ]] || https="{ \"host\": \"$host\", \"path\": \"$old_path\" }"
 fi
 cat <<RESULT
 

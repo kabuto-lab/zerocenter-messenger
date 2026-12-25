@@ -148,10 +148,21 @@ bash "$https/provision-ingress.sh" "${acme[@]}" --apply >acme.log 2>&1 || { tail
 bash "$https/provision-ingress.sh" "${acme[@]}" --apply >acme2.log 2>&1 || { tail -n 30 acme2.log; fail 'certificate branch, second run'; }
 ! grep '  do  ' acme2.log | grep -v 'allow only TCP' || fail 'second run with a certificate was not a no-op'
 pass 'certificate branch (stand-in certbot), change of name and path, identity kept'
-# Reinstalled 46: saved profile, direct port, old and neutral addresses together.
+# A server for the ordinary entry with a saved profile: direct port, old and neutral addresses together.
 saved=$work/saved; mkdir -m 0700 "$saved"
 systemctl disable --now --quiet me55-edge
 cp /var/lib/me55-edge/ME55/edge/{identity.json,dek.key,messages.db,keeper.db} "$saved/"
+# The relay was cut off in the middle of a write: without its journal this copy is damaged.
+python3 - "$saved/messages.db" <<'PY'
+import os,shutil,sqlite3,sys
+path=sys.argv[1]; db=sqlite3.connect(path,isolation_level=None)
+db.execute('PRAGMA cache_size=2'); db.execute('BEGIN'); db.execute('CREATE TABLE junk(x)')
+db.executemany('INSERT INTO junk VALUES(?)',[('y'*3000,)]*500); db.execute('UPDATE sqlite_sequence SET seq=seq') if db.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone() else None
+os.path.getsize(path+'-journal'); shutil.copy(path,'/root/alone.db')
+try: bad=sqlite3.connect('/root/alone.db').execute('PRAGMA integrity_check').fetchall()!=[('ok',)]
+except sqlite3.DatabaseError: bad=True
+print('without the journal the copy is damaged:',bad); sys.stdout.flush(); os._exit(0 if bad else 1)
+PY
 rm -rf /var/lib/me55-edge /etc/me55-edge /opt/me55 /etc/systemd/system/me55-edge.service /etc/nginx/sites-*/me55-edge.conf \
     /etc/nginx/snippets/me55-* /etc/nginx/conf.d/me55-* /srv/me55-bootstrap/current
 systemctl daemon-reload; userdel me55-edge
@@ -162,6 +173,11 @@ bash "$https/provision-ingress.sh" "${primary[@]}" >plan2.log 2>&1 || { cat plan
 bash "$https/provision-ingress.sh" "${primary[@]}" --apply >primary.log 2>&1 || { tail -n 40 primary.log; fail 'primary'; }
 [[ $(</etc/me55-edge/peer-id) == "$peer" ]] || fail 'the saved identity was not used'
 [[ $(stat -c '%U:%a' /var/lib/me55-edge/ME55/edge/dek.key) == me55-edge:600 ]] || fail 'restored key file mode'
+python3 - /var/lib/me55-edge/ME55/edge/messages.db <<'PY' || fail 'the interrupted write was not undone'
+import sqlite3,sys
+db=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+sys.exit(db.execute('PRAGMA integrity_check').fetchall()!=[('ok',)] or db.execute("SELECT count(*) FROM sqlite_master WHERE name='junk'").fetchone()[0])
+PY
 [[ -n $(ss -H -ltn 'sport = :4001') ]] || fail 'direct port is closed'
 ufw status | grep '^4001/tcp' >/dev/null || fail 'direct port is blocked by the firewall'
 for carrier in /me55/transport/v1 /live/updates; do

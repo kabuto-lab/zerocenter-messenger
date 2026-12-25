@@ -10,7 +10,7 @@ cd "$profile"
 [[ -s identity.json && -s dek.key ]] || { echo 'STOP: no identity here' >&2; exit 1; }
 systemctl stop "$service"
 files=()
-for file in identity.json dek.key messages.db messages.db-wal messages.db-shm keeper.db keeper.db-wal keeper.db-shm; do
+for file in identity.json dek.key messages.db messages.db-journal messages.db-wal messages.db-shm keeper.db keeper.db-wal keeper.db-shm; do
     [[ ! -f $file ]] || files+=("$file")
 done
 tar -czf "$out" "${files[@]}"

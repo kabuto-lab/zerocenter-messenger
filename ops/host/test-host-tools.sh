@@ -31,6 +31,47 @@ audit --me55-sha256 "$(printf '0%.0s' {1..64})"
 [[ $(<code) == 2 ]] && seen 'ALARM .*NOT a published build'
 pass 'a foreign ME55 binary is an alarm'
 
+# Ordinary cron of other sites: temporary folders hold logs, locks and leftovers.
+mkdir -p /var/spool/cron/crontabs
+cat >/var/spool/cron/crontabs/root <<'CRON'
+SHELL=/bin/bash
+*/5 * * * * php /var/www/crm/cron.php > /tmp/crm.log
+0 3 * * * find /tmp/sess -mtime +7 -delete
+1 * * * * cd /var/www/crm && /usr/bin/php artisan run >>/tmp/a.log 2>&1
+2 * * * * flock -n /tmp/crm.lock /usr/bin/php /var/www/crm/cron.php &> /dev/shm/crm.log
+@daily mysqldump crm | gzip > /var/tmp/.crm.sql.gz; rm -f "/tmp/.old"
+CRON
+echo '3 4 * * 1-5 www-data nice -n 10 python3 /srv/job.py --cache /tmp/cache 2> /tmp/job.err' >/etc/cron.d/site
+printf '[Service]\nExecStart=/usr/bin/redis-server --unixsocket /tmp/redis.sock\nExecStartPre=/bin/sh -c "mkdir -p /tmp/redis"\n' >/etc/systemd/system/site.service
+audit --me55-sha256 "$sha"
+! grep '^ALARM  ' report || fail 'false alarm on the cron of an ordinary site'
+[[ $(<code) == 1 ]] || fail 'exit code with an ordinary cron'
+seen 'CHECK .*cron of root: .*crm.log'; seen 'CHECK .*cron of root: .*/tmp/sess -mtime'
+seen 'CHECK .*/etc/cron.d/site'; seen 'CHECK .*site.service'
+rm -f /var/spool/cron/crontabs/root /etc/cron.d/site /etc/systemd/system/site.service
+pass 'logs, locks and cleanup in temporary folders are no alarm'
+# Started FROM there: every line is one alarm.
+cat >/var/spool/cron/crontabs/root <<'CRON'
+SHELL=/tmp/sh1
+* * * * * /tmp/run2 >/dev/null 2>&1
+@reboot sh /var/tmp/run3
+* * * * * cd /tmp/x && ./run4
+* * * * * test -x /x && bash -c "/dev/shm/run5 -q"
+* * * * * flock -n /tmp/l timeout 60 /tmp/run6
+* * * * * LD_PRELOAD=/tmp/run7.so /usr/bin/true
+CRON
+echo '* * * * * www-data nice -n 10 python3 /tmp/run8.py > /tmp/log' >/etc/cron.d/site
+printf '#!/bin/sh\nsudo -u nobody /tmp/run9\n' >/etc/cron.daily/site
+printf '[Service]\nExecStart=/tmp/run10\n' >/etc/systemd/system/me55-update.service
+printf '[Service]\nExecStart=/usr/bin/true\nExecStartPost=-/bin/sh \\\n  /var/tmp/run11\n' >/etc/systemd/system/other.service
+audit --me55-sha256 "$sha"
+[[ $(<code) == 2 ]] || fail 'exit code with programs started from temporary folders'
+for n in sh1 run2 run3 run4 run5 run6 run7 run8 run9 run10 run11; do seen "ALARM .*temporary folder: .*$n( |\\.|$)"; done
+seen 'ALARM .*me55-update.service'
+[[ $(grep -c '^ALARM  ' report) == 11 ]] || { grep '^ALARM' report; fail 'number of alarms'; }
+rm -f /var/spool/cron/crontabs/root /etc/cron.d/site /etc/cron.daily/site /etc/systemd/system/{me55-update,other}.service
+pass 'programs started from temporary folders are an alarm, a service named me55-* too: 11 of 11'
+
 # Harmless stand-ins for what was found on 45, plus other usual places.
 cat /usr/bin/sleep >/tmp/.sys; chmod +x /tmp/.sys
 mkdir -p /tmp/.x && cat /usr/bin/sleep >/tmp/.x/run && chmod +x /tmp/.x/run
@@ -60,7 +101,7 @@ seen 'CHECK .*root: key SHA256:'
 seen 'ALARM .*file of a package was replaced: .*/who'
 seen 'ALARM .*/tmp/.sys'
 seen 'ALARM .*dek.key can be read by others'
-seen 'ALARM .*cron of root: .*/tmp/stop/run2.sh'
+seen 'ALARM .*crontabs/root starts .*/tmp/stop/run2.sh'
 seen 'ALARM .*program in the data folder of the relay: .*/.helper'
 pass '13 of 13 planted traces are reported'
 ! grep -q HUNTER2 report || { grep HUNTER2 report; fail 'a secret was printed'; }
