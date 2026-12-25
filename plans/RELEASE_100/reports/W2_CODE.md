@@ -38,7 +38,7 @@ STATUS: PARTIAL
 
 - Набор Windows разбит на 5 параллельных заданий: `ops/ci/test-shards.cjs`. Сверка списков `--list`: в целом наборе 835 тестов, в частях 191 + 487 + 33 + 23 + 101 = 835, пропавших и лишних нет. Тест на Node следит, чтобы новый файл тестов не выпал.
 - `macos.yml` запускается только вручную.
-- Во всех заданиях Windows и Android в `ci.yml` и `release.yml` одна libclang 18.1.1 с закреплённым хешем (`release/libclang.txt`, `release/get-libclang.ps1`). Шаг сам проверяет, что DLL есть и её хеш верный. `-nobuiltininc` на месте. Локально теми же шагами (колесо с хешем, `env.ps1 -LibClang`) для ARM64 и x86_64 Android `cargo check` с `browser-tls` проходит, привязки BoringSSL собираются. Саму ошибку с LLVM 22 здесь не повторял.
+- Во всех заданиях Windows и Android в `ci.yml` и `release.yml` одна libclang 18.1.1 с закреплённым хешем (`release/libclang.txt`, `release/get-libclang.ps1`). Шаг сам проверяет, что DLL есть и её хеш верный. `-nobuiltininc` на месте. Локально теми же шагами (колесо с хешем, `env.ps1 -LibClang`) для ARM64 и x86_64 Android `cargo check` с `browser-tls` проходит, привязки BoringSSL собираются. Причиной падения Android была не libclang, см. раздел 13.
 - Найдено по дороге: Tauri не слушает `NDK_HOME`, а берёт самый новый NDK из папки SDK. На GitHub это был 30.0.16248370 вместо закреплённого 27.2.12479018, оттуда же бралась `libc++_shared.so`. Теперь CI удаляет на своей машине остальные NDK, а `build-product.ps1` останавливается, если Tauri взял бы другой. На GitHub не проверено.
 
 ## 3. Мост и долгая команда
@@ -159,3 +159,30 @@ STATUS: PARTIAL
 Не запускал: полную матрицу (`voice_e2e`, `security_redteam` и остальные `tests/*.rs`), `ui_security` (нужен браузер), сборку Android, CI на GitHub, настоящие серверы.
 
 Для слияния: новая команда узла `NodeCommand::SendOnce`; `send_message` и `send_group_message` принимают необязательный `requestId`, прежние вызовы работают как раньше.
+
+## 13. Падение Android на GitHub: нет rustfmt
+
+**Причина доказана.** Прежнее объяснение "новая libclang иначе называет безымянные типы" неверно.
+
+1. `dtolnay/rust-toolchain` ставит Rust с профилем minimal, в нём нет rustfmt. В логе GitHub: `components:` пусто, скачано 5 частей.
+2. bindgen без rustfmt не падает, а пишет привязки одной строкой. Файл не пустой, а из 6 строк на 800 КБ.
+3. boring-sys ищет в нём текст `ERR_LIB_SSL:`. В строке без форматирования там `ERR_LIB_SSL :`, с пробелом. Поиск не удаётся, и пакет подставляет имя `_bindgen_ty_1`.
+4. Для ARM64 это имя верное случайно. Для x86_64 Android нужное имя `_bindgen_ty_2`, и сборка падает.
+
+Повторено здесь: отдельный Rust 1.96.0 с профилем minimal, `boring-sys` 5.6.1, NDK 27.2, libclang 18.1.1, сборка из консоли без Gradle.
+
+| Rust | ARM64 | x86_64 |
+|---|---|---|
+| без rustfmt | собрался, 6 строк | та же ошибка, та же строка `bindings.rs:5:9` |
+| тот же после `rustup component add rustfmt` | собрался, 19128 строк | собрался, 19149 строк, имя `_bindgen_ty_2` |
+
+Значит, Gradle, демон, `CARGO_TARGET_DIR` и LLVM раннера для этой ошибки не нужны. Обходить Gradle незачем. Локально всё собиралось, потому что здесь rustfmt установлен.
+
+Исправлено:
+
+- `components: rustfmt` во всех заданиях `ci.yml` и `release.yml`, где ставится Rust. Windows на GitHub собирался и без rustfmt, видимо, по той же случайности, что ARM64 (его привязки не смотрел);
+- `env.ps1` запускает rustfmt и без него сразу останавливается с понятным текстом и командой установки. Через него идут все сборки с BoringSSL, в том числе `build-product.ps1`;
+- `tests/release_tools.cjs` следит, чтобы rustfmt не пропал из workflow;
+- libclang остаётся закреплённой ради одинаковых привязок, неверная причина в `release/libclang.txt` убрана.
+
+Не проверено: сам прогон на GitHub и полная сборка APK после этой правки. Код программы не менялся.
