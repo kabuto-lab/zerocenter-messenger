@@ -40,6 +40,10 @@ impl Default for AliasRpc {
 type AliasSwarm = Swarm<crate::network::mailbox_codec::MailboxBehaviour>;
 
 impl P2PNode {
+    /// Whether an old format of a contact shows servers more than a new one would.
+    pub(super) fn hides_sizes_or_authors(&self) -> bool {
+        self.config.metadata.padding || self.config.metadata.sealed_mailbox
+    }
     pub(super) fn accepts_metadata(&self) -> bool {
         self.config.metadata.accept
     }

@@ -259,9 +259,9 @@ async fn an_authentic_but_malformed_frame_is_refused_and_not_stored() {
 #[test]
 fn options_are_the_decided_ones_by_default_and_a_sender_must_accept() {
     let parse = |s: &str| s.parse::<MetadataPrivacy>();
-    let decided = parse("accept,padding,jitter").unwrap();
+    let decided = parse("accept,jitter").unwrap();
     assert_eq!(MetadataPrivacy::default(), decided);
-    assert!(!decided.sealed_mailbox);
+    assert!(!decided.sealed_mailbox && !decided.padding);
     assert_eq!(parse("off").unwrap(), MetadataPrivacy::OFF);
     assert_eq!(parse("all").unwrap(), ALL);
     assert_eq!(parse("accept").unwrap(), ACCEPT);

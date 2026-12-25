@@ -108,7 +108,7 @@ pub struct Cli {
     pub deniable_dm: bool,
 
     /// Metadata protection (R4), for tests. Exactly the listed ones instead of
-    /// the default accept,padding,jitter; also sealed-mailbox, all, off.
+    /// the default accept,jitter; also padding, sealed-mailbox, all, off.
     #[arg(long = "metadata-privacy", hide = true)]
     pub metadata_privacy: Option<crate::core::MetadataPrivacy>,
 

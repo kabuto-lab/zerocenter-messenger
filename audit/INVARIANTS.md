@@ -1091,8 +1091,10 @@ connections, relay dialling and trusted keeper routes, all behind §37 admission
 
 ## §44. Metadata protection cannot be switched off from outside
 
-1. The default `Config::metadata` accepts the new formats, pads texts and jitters
-   timers. `sealed_mailbox` stays off until there is a second keeper operator. With
+1. The default `Config::metadata` reads the new formats and jitters timers. It does
+   not send them: padding waits for an outside review of kind 5 or the owner's
+   decision (`SEND_PADDED_BY_DEFAULT` in `src/core/config.rs`), `sealed_mailbox` for
+   a second keeper operator. With
    `MetadataPrivacy::OFF` the wire, the announced protocols, the timers and the
    answers to kind 5 and to alias records are those of the release before it.
 2. A new format is sent only to a peer whose support is proven by its own
@@ -1126,16 +1128,23 @@ Tests: `forged_sealed_sender_does_not_reveal_who_has_a_session` in
 
 1. Limits apply before allocation: a stream takes a reader place only after its
    length prefix was read and accepted, and the wait for it is bounded.
-2. Connections are limited per IP (IPv6 per /64), per peer and in total. Circuits
+2. Connections are limited per IP (IPv6 per /64 and per /48), per peer and in
+   total. A circuit that is refused gives its place back at once. Circuits
    and the exact loopback ingress of our own web server have no per-IP limit,
    because all their users share one address.
-3. A keeper gives strangers at most 3/4 of its space and of one inbox, and small
-   equal shares when it is crowded. A pair is known after the recipient's own
-   signed action, never because of anything the publisher does.
+3. At a keeper nobody has space without a limit: bytes and number of letters are
+   bounded for every author, and the bounds shrink as the store fills. Strangers
+   get at most 3/4 of the space and of one inbox. The last eighth is only for
+   mutual acquaintances (each wrote to the other and took a letter) of at least a
+   day. Taking a stranger's letter, which a client does by itself, gives the
+   stranger no such place and never pushes out somebody the recipient wrote to.
 4. A request about an unknown group, or from an outsider, writes nothing.
 
-These are limits for one attacker or a few. Many addresses together with many keys
-can still use up the strangers' part, see `THREAT_MODEL.md` section P.
+These are limits for one attacker or a few, not a proof against many. Identities
+are free, and two of them can make up an acquaintance and let it age. By the
+numbers of `Usage::fits` about 180 fresh identities close a keeper for everybody
+but old acquaintances, and some 60 prepared a day ahead close it for all, until
+their letters expire (7 days at most). See `THREAT_MODEL.md` section P.
 
 Code: `src/network/limits.rs`, `src/network/peer_share.rs`,
 `src/network/mailbox_codec.rs`, `src/storage/keeper.rs`.

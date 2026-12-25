@@ -1359,7 +1359,7 @@ impl P2PNode {
                                                 last_incoming_id: s.last_incoming_message_id(&me, &pid_bytes).unwrap_or(0),
                                                 // Unreadable is "not verified", never "verified".
                                                 verification: self.safety(&pid).map(|s| s.verification).unwrap_or_default(),
-                                                format_withdrawn: matches!(s.metadata_support(&pid_bytes), Ok(Some(false))) }
+                                                format_withdrawn: self.hides_sizes_or_authors() && matches!(s.metadata_support(&pid_bytes), Ok(Some(false))) }
                                         })
                                     })
                                     .collect(),
@@ -5282,7 +5282,7 @@ mod pending_delivery_tests {
     pub(super) async fn node() -> (tempfile::TempDir, P2PNode) {
         node_with(Default::default()).await
     }
-    async fn node_with(metadata: crate::core::MetadataPrivacy) -> (tempfile::TempDir, P2PNode) {
+    pub(super) async fn node_with(metadata: crate::core::MetadataPrivacy) -> (tempfile::TempDir, P2PNode) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_profile("pending-test")
             .with_data_dir(dir.path().into())
@@ -5368,7 +5368,11 @@ mod pending_delivery_tests {
 
     /// The formats of the previous release and of this one.
     pub(super) fn both_formats() -> [crate::core::MetadataPrivacy; 2] {
-        [crate::core::MetadataPrivacy::OFF, Default::default()]
+        let padded = crate::core::MetadataPrivacy {
+            padding: true,
+            ..Default::default()
+        };
+        [crate::core::MetadataPrivacy::OFF, padded]
     }
     /// Sign a changed payload again as its real author would, in its own format.
     pub(super) fn rewrap(

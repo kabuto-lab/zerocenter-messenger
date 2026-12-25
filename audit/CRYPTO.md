@@ -1141,7 +1141,7 @@ length, the duration label and `voice_id` are inside the ratchet ciphertext.
 Identify message authenticated by Noise, or a valid recording from that peer. A
 peer without it gets an ordinary text (kind 0); voice is not encrypted for it.
 
-## 12I. Metadata formats (kind 5, publisher aliases; off by default)
+## 12I. Metadata formats (kind 5, publisher aliases; read by default, not sent)
 
 `Config::metadata`, decisions and limits in `plans/RELEASE_100/reports/R4_ADR.md`. No new primitive, signature domain or AD layout.
 

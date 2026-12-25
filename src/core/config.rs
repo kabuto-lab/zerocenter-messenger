@@ -26,13 +26,19 @@ pub struct MetadataPrivacy {
     pub jitter: bool,
 }
 
+/// Whether texts leave in fixed sizes by default. Every client of this release
+/// reads them already, so this one word is all there is to change. It waits for
+/// an outside review of the new message kind (5), which R4 asked for, or for the
+/// owner's decision to go without.
+const SEND_PADDED_BY_DEFAULT: bool = false;
+
 /// The owner's decision for 1.0.0. Aliases at keepers wait for a second server;
 /// until then this release only understands them.
 impl Default for MetadataPrivacy {
     fn default() -> Self {
         Self {
             accept: true,
-            padding: true,
+            padding: SEND_PADDED_BY_DEFAULT,
             jitter: true,
             ..Self::OFF
         }

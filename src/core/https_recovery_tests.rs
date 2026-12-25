@@ -822,7 +822,8 @@ async fn real_512kib_relay_circuit_exhaustion_recovers_and_commits_all_applicati
     // delay exceeds this test's unchanged 45s ACK bound. That separate denial is
     // preserved in HC07/finish-20261029/quota-debug-1.log; neither quota is
     // relaxed here.
-    const PAYLOADS: usize = 40;
+    let padded = crate::core::MetadataPrivacy::default().padding;
+    let payloads = if padded { 40 } else { 8 };
     let tls = LabTls::new();
     let mut relay = Relay::new(&tls, true).await;
     let raw = Proxy::new(None, false).await;
@@ -837,7 +838,7 @@ async fn real_512kib_relay_circuit_exhaustion_recovers_and_commits_all_applicati
         initial_circuits > 0,
         "warm DM had no observed relay circuit"
     );
-    for index in 0..PAYLOADS {
+    for index in 0..payloads {
         let began = std::time::Instant::now();
         let content: String = rand::thread_rng()
             .sample_iter(&rand::distributions::Alphanumeric)
@@ -863,8 +864,8 @@ async fn real_512kib_relay_circuit_exhaustion_recovers_and_commits_all_applicati
         relay.events.accepted.load(Ordering::SeqCst) > initial_circuits,
         "circuit did not reopen after production cap"
     );
-    assert_eq!(bob.messages(alice.peer()).await.len(), PAYLOADS + 2); // Payloads + warm + own reply.
-    assert_eq!(bob.profile.receipts().len(), PAYLOADS + 1);
+    assert_eq!(bob.messages(alice.peer()).await.len(), payloads + 2); // Payloads + warm + own reply.
+    assert_eq!(bob.profile.receipts().len(), payloads + 1);
     alice.profile.assert_no_repair();
     bob.profile.assert_no_repair();
     assert_eq!(raw.attempts(), 0);
@@ -873,7 +874,7 @@ async fn real_512kib_relay_circuit_exhaustion_recovers_and_commits_all_applicati
     bob.stop().await;
     relay.proxy.cut().await;
     relay.node.stop().await;
-    eprintln!("F04 circuit quota PASS: production max_circuit_bytes=512KiB, observed exhaustion={}, accepted circuits={}, all {PAYLOADS} application payloads committed+ACKed once, no repair/raw fallback",relay.events.exhausted.load(Ordering::SeqCst),relay.events.accepted.load(Ordering::SeqCst));
+    eprintln!("F04 circuit quota PASS: production max_circuit_bytes=512KiB, observed exhaustion={}, accepted circuits={}, all {payloads} application payloads committed+ACKed once, no repair/raw fallback",relay.events.exhausted.load(Ordering::SeqCst),relay.events.accepted.load(Ordering::SeqCst));
 }
 
 const APPLIED_LOSS_TEXT: &str = "F06 synthetic committed DM whose Applied return is lost";

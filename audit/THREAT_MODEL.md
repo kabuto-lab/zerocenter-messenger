@@ -286,10 +286,14 @@ application-commit ACK are P12/P13 work; physical 48h delivery remains P24.
   the old device still runs gives two devices one identity; the program can only
   ask about it.
 - **Exhaustion by many.** Per-address and per-peer limits stop one attacker. A
-  botnet with many keys can still fill the strangers' part of a keeper: first
-  contact through that keeper then fails with a quota error, while known pairs
-  keep at least a quarter. The keeper stores who acknowledged whom for 30 days,
-  which it could see before as well.
+  person with many keys can still fill a keeper, because keys cost nothing: about
+  180 fresh ones shut out first contacts and new acquaintances, and about 60 that
+  wrote to each other a day earlier shut out everybody, for up to 7 days. Letters
+  then stay with their senders, who get a quota error, and go directly or later.
+  The rate limits (one letter a second per key, 64 connections per address at our
+  nginx) stretch this to minutes, not more. Only a price for a key would end it:
+  an invitation, a pass, or a limit that the keeper sees per real address. The keeper stores who wrote to whom and who acknowledged whom for 30
+  days, which it could see before as well.
 - **Always connected (Android).** When the user turns it on, servers see the phone
   around the clock and every change of its network.
 
