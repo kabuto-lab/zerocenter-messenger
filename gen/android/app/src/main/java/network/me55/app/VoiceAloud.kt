@@ -160,7 +160,7 @@ internal object VoiceAloud {
             return try {
                 next.setAudioAttributes(attributes)
                 next.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK)
-                next.setDataSource(Recording(bytes))
+                next.setDataSource(Recording(withWebmSizes(bytes)))
                 next.setOnPreparedListener { it.start() }
                 next.setOnCompletionListener { finished(it) }
                 next.setOnErrorListener { failed, what, extra ->
@@ -234,6 +234,67 @@ internal object VoiceAloud {
         override fun close() = Unit
     }
 }
+
+/**
+ * The recorder writes WebM as a stream: the segment and its clusters, one a
+ * second, have no size, and Android plays only the first of them. The size
+ * fields are there, so the real sizes go in without moving anything. Anything
+ * unexpected is returned as it came.
+ */
+internal fun withWebmSizes(bytes: ByteArray): ByteArray {
+    // Value and width; the length marker stays in an id and is cut from a size.
+    fun number(at: Int, id: Boolean): Pair<Long, Int>? {
+        val first = bytes.getOrNull(at)?.toInt()?.and(0xFF) ?: return null
+        val width = Integer.numberOfLeadingZeros(first) - 23
+        if (width > 8 || at + width > bytes.size) return null
+        var value = if (id) first.toLong() else (first and (0xFF shr width)).toLong()
+        for (i in 1 until width) value = (value shl 8) or (bytes[at + i].toLong() and 0xFF)
+        return value to width
+    }
+
+    val out = bytes.copyOf()
+    // Position of an open size field to its width.
+    var segment: Pair<Int, Int>? = null
+    var cluster: Pair<Int, Int>? = null
+    fun close(open: Pair<Int, Int>?, end: Int): Boolean {
+        val (at, width) = open ?: return true
+        val size = (end - at - width).toLong()
+        if (size >= (1L shl (7 * width)) - 1) return false
+        for (i in 0 until width) out[at + i] = (size shr (8 * (width - 1 - i))).toByte()
+        out[at] = (out[at].toInt() or (0x80 shr (width - 1))).toByte()
+        return true
+    }
+
+    var at = 0
+    while (at < bytes.size) {
+        val (id, idWidth) = number(at, true) ?: return bytes
+        val (size, width) = number(at + idWidth, false) ?: return bytes
+        val body = at + idWidth + width
+        val unknown = size == (1L shl (7 * width)) - 1
+        if (id == WEBM_CLUSTER) {
+            if (!close(cluster, at)) return bytes
+            cluster = null
+        }
+        if (unknown) {
+            val open = at + idWidth to width
+            when (id) {
+                WEBM_SEGMENT -> segment = open
+                WEBM_CLUSTER -> cluster = open
+                else -> return bytes
+            }
+            at = body
+        } else if (id == WEBM_SEGMENT) {
+            at = body
+        } else {
+            if (size > bytes.size - body) return bytes
+            at = body + size.toInt()
+        }
+    }
+    return if (close(cluster, at) && close(segment, at)) out else bytes
+}
+
+private const val WEBM_SEGMENT = 0x18538067L
+private const val WEBM_CLUSTER = 0x1F43B675L
 
 /** "Stop" in the notification, or the notification was swiped away. */
 class VoiceAloudStop : BroadcastReceiver() {
