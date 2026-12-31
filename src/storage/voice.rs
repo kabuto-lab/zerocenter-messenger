@@ -1842,6 +1842,20 @@ impl MessageStore {
         }))
     }
 
+    /// The newest complete direct recording of `sender`. By its history row:
+    /// `id` follows the first part to arrive, not the last.
+    pub fn voice_last_received(&self, sender: &[u8]) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM voice_files WHERE incoming=1 AND state='ready' AND sender_tag=?1
+                 AND history_id IS NOT NULL ORDER BY history_id DESC LIMIT 1",
+                [self.voice_sender_tag(sender)],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// A complete recording, checked against its hash.
     pub fn voice_blob(&self, id: i64) -> Result<VoiceBlob> {
         let ready: Option<bool> = self

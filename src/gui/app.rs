@@ -206,6 +206,8 @@ pub(crate) fn emit_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: Gu
                 "total_parts": total_parts,
             }),
         ),
+        // The page learns of it from `dm-received`.
+        GuiEvent::VoiceReceived { .. } => Ok(()),
     };
 }
 

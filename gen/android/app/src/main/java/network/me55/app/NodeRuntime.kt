@@ -70,6 +70,9 @@ object NodeRuntime {
     internal fun networkStatus(): NetworkStatus? =
         if (loaded) NetworkStatus.parse(nativeNetworkStatus()) else null
 
+    /** A received recording, null when there is none. Blocks, not on main. */
+    internal fun voice(id: Long): ByteArray? = if (loaded) nativeVoice(id) else null
+
     // Which Activity the Tauri window belongs to, see `src/android_ui_host.rs`.
     // Ids are WryActivity.id.
     fun activityCreated(id: Int) {
@@ -90,6 +93,7 @@ object NodeRuntime {
     private external fun nativeAcquireAndWait(token: Long, timeoutMs: Long): Boolean
     private external fun nativeStatusJson(): String
     private external fun nativeNetworkStatus(): String
+    private external fun nativeVoice(id: Long): ByteArray?
     private external fun nativeActivityCreated(id: Int)
     private external fun nativeActivityLeaving(id: Int)
     private external fun nativeActivityGone(id: Int)

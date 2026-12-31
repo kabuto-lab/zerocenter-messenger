@@ -1618,6 +1618,19 @@ impl P2PNode {
                             sender: peer.to_base58(),
                         },
                     });
+                    if group.is_none() {
+                        let last = self
+                            .voice_store()
+                            .and_then(|store| store.voice_last_received(&peer.to_bytes()));
+                        match last {
+                            Ok(Some(voice_id)) => self.emit_gui(GuiEvent::VoiceReceived {
+                                peer: peer.to_base58(),
+                                voice_id,
+                            }),
+                            Ok(None) => {}
+                            Err(e) => warn!("Received voice not found: {e}"),
+                        }
+                    }
                 }
                 DirectMessageResponse::Applied
             }

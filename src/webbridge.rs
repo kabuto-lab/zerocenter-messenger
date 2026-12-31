@@ -95,6 +95,8 @@ pub async fn serve(
                         "payload": { "client_id": client_id, "voice_id": voice_id,
                             "sent_parts": sent_parts, "total_parts": total_parts }
                     }),
+                    // The page learns of it from `dm-received`.
+                    GuiEvent::VoiceReceived { .. } => continue,
                 };
                 // Err just means no clients are connected yet; drop it.
                 let _ = evt_tx.send(msg.to_string());

@@ -319,6 +319,23 @@ function androidNotifications(phone,background){
   const delay=on?background.batteryUnrestricted?'ME55 на связи постоянно, сообщения обычно приходят сразу.':'Android пока экономит батарею на ME55: когда телефон спит, сообщения будут опаздывать.':'При закрытом приложении сообщения приходят с задержкой: от 15 минут до нескольких часов.';
   return`<section class="card ${phone.allowed?'':'warn'}"><h3>Уведомления Android</h3>${row('Сейчас',phone.allowed?'Включены':'Выключены')}<p class="hint">В уведомлении нет ни имени, ни текста сообщения.${phone.allowed?'':' Сообщения приходят и без уведомлений, но узнаете вы о них, только когда откроете ME55.'}</p><div class="button-row"><button type="button" class="secondary" data-action="android-notifications">Открыть настройки Android</button></div></section>${background?`<section class="card"><h3>Когда ME55 закрыт</h3>${toggle('toggle-always-on',on,'Всегда на связи','Больше расход батареи')}<p class="hint" role="status">${delay}</p>${phone.backgroundRestricted?'<p class="form-error">В настройках Android для ME55 запрещена работа в фоне. Разрешите её, иначе сообщения придут только при открытом приложении.</p>':''}${on&&!background.batteryUnrestricted?'<div class="button-row"><button type="button" class="secondary" data-action="android-battery">Не экономить батарею на ME55</button></div>':''}</section>`:''}`;
 }
+// Voice messages of one contact that Android plays by itself. Null where it cannot.
+function voiceAloud(peer){return typeof window.ME55Background?.voiceAloud==='function'?window.ME55Background.voiceAloud(peer):null;}
+function voiceAloudToggle(contact){
+  const on=voiceAloud(contact.id);if(on===null)return'';
+  const late=on&&!android('ME55Background')?.alwaysOn;
+  return toggle('toggle-voice-aloud',on,'Включать голосовые вслух',late?'"Всегда на связи" выключено, поэтому голосовые сыграют с опозданием':'Играют сразу, даже на заблокированном телефоне');
+}
+function voiceAloudSheet(contact){
+  const alwaysOn=android('ME55Background')?.alwaysOn,muted=android('ME55Notifications')?.allowed===false;
+  showSheet('Включать голосовые вслух?',`<p>Голосовые от "${esc(contact.name)}" будут играть сами, даже на заблокированном телефоне. Их услышат все, кто рядом.</p><p>Не играют, если телефон на беззвучном, в режиме "Не беспокоить", идёт звонок или ME55 открыт на экране. Остановить можно кнопкой в уведомлении.</p>${muted?'<p class="form-error">Сейчас уведомления ME55 выключены. Включите их в разделе "Уведомления", без них голосовые не заиграют.</p>':''}${alwaysOn?'':'<p>Вместе с этим включится "Всегда на связи": батарея сядет быстрее, а сервер будет видеть, что телефон в сети круглые сутки.</p>'}<div class="form-footer"><button type="button" class="secondary" data-action="close-sheet">Отмена</button><button type="button" class="primary" data-action="confirm-voice-aloud">Включить</button></div>`);
+}
+function setVoiceAloud(on){
+  const contact=currentChat();if(!contact||contact.group)return;
+  const background=window.ME55Background;
+  const saved=background.setVoiceAloud(contact.id,on)&&(!on||android('ME55Background')?.alwaysOn||background.setAlwaysOn(true));
+  chatInfo();toast(!saved?'Настройка не сохранилась. Повторите.':on?'Голосовые будут играть вслух':'Голосовые больше не играют сами');
+}
 function setAlwaysOn(on){
   const saved=window.ME55Background.setAlwaysOn(on);
   closeSheet();toast(!saved?'Настройка не сохранилась. Повторите.':on?'ME55 будет всегда на связи':'Постоянная связь выключена');refreshSettings();
@@ -377,6 +394,8 @@ const settingsActions={
     showSheet('Всегда на связи?','<p>ME55 будет на связи постоянно. Батарея сядет быстрее, в шторке останется уведомление, а сервер будет видеть, что телефон в сети круглые сутки.</p><p>Затем Android спросит, можно ли ME55 работать без экономии батареи. Без этого разрешения сообщения будут опаздывать, пока телефон спит.</p><div class="form-footer"><button type="button" class="secondary" data-action="close-sheet">Отмена</button><button type="button" class="primary" data-action="confirm-always-on">Включить</button></div>');
   },
   'confirm-always-on':()=>setAlwaysOn(true),
+  'toggle-voice-aloud':()=>{const contact=currentChat();if(voiceAloud(contact.id))setVoiceAloud(false);else voiceAloudSheet(contact);},
+  'confirm-voice-aloud':()=>setVoiceAloud(true),
   'test-notify':()=>invoke('notify_message',{sender:null,group:false}),
 };
 document.addEventListener('change',event=>{

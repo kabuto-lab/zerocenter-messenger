@@ -279,6 +279,9 @@ fn ensure_coordinator() -> anyhow::Result<&'static NodeCoordinator> {
             }
             // Progress of our own recording is not a notification.
             GuiEvent::VoiceProgress { .. } => {}
+            GuiEvent::VoiceReceived { peer, voice_id } => {
+                crate::gui::android_notify::play_voice_aloud(peer, *voice_id);
+            }
         }
     });
 
@@ -587,6 +590,24 @@ pub extern "system" fn Java_network_me55_app_NodeRuntime_nativeNetworkStatus<'lo
     });
     let text = status.map(|s| format!("{} {}", s.connected_peers, s.ui_revision));
     new_jstring(&env, &text.unwrap_or_default())
+}
+
+/// A received recording for `VoiceAloud.kt`, null when there is none. Blocks,
+/// so never on the Android main thread.
+#[no_mangle]
+pub extern "system" fn Java_network_me55_app_NodeRuntime_nativeVoice<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    id: jni::sys::jlong,
+) -> jni::objects::JByteArray<'local> {
+    let blob = COORDINATOR.get().and_then(|c| {
+        process_runtime().handle().block_on(async {
+            let (tx, rx) = oneshot::channel();
+            c.send_command(NodeCommand::QueryVoiceBlob(id, tx)).await.ok()?;
+            tokio::time::timeout(Duration::from_secs(10), rx).await.ok()?.ok()?.ok()
+        })
+    });
+    blob.and_then(|blob| env.byte_array_from_slice(&blob.bytes).ok()).unwrap_or_default()
 }
 
 #[no_mangle]

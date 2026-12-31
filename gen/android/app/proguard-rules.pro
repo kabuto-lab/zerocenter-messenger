@@ -9,6 +9,9 @@
 -keep class network.me55.app.MessageNotifications {
     public static void post(android.content.Context, java.lang.String);
 }
+-keep class network.me55.app.VoiceAloud {
+    public static void receive(android.content.Context, java.lang.String, long);
+}
 -keepclassmembers class network.me55.app.NotificationBridge {
     @android.webkit.JavascriptInterface <methods>;
 }

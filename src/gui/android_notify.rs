@@ -11,8 +11,17 @@
 /// Best effort: a failed notification must never take down the node.
 #[cfg(all(target_os = "android", feature = "gui"))]
 pub fn post_message_notification(chat: &str) {
-    if let Err(e) = post(chat) {
+    if let Err(e) = call("MessageNotifications", "post", chat, None) {
         tracing::warn!("failed to post Android message notification: {e:#}");
+    }
+}
+
+/// A voice message came while the page is not on screen. `VoiceAloud.kt` decides
+/// whether to play it: only for contacts the user has turned it on for.
+#[cfg(all(target_os = "android", feature = "gui"))]
+pub fn play_voice_aloud(peer: &str, voice_id: i64) {
+    if let Err(e) = call("VoiceAloud", "receive", peer, Some(voice_id)) {
+        tracing::warn!("failed to hand a voice message to Android: {e:#}");
     }
 }
 
@@ -22,7 +31,7 @@ pub fn post_message_notification(chat: &str) {
 pub fn post_message_notification(_chat: &str) {}
 
 #[cfg(all(target_os = "android", feature = "gui"))]
-fn post(chat: &str) -> anyhow::Result<()> {
+fn call(class: &str, method: &str, text: &str, id: Option<i64>) -> anyhow::Result<()> {
     use jni::objects::{JClass, JObject, JValue};
 
     crate::android_ctx::with_application(|env, context| {
@@ -31,7 +40,7 @@ fn post(chat: &str) -> anyhow::Result<()> {
             let loader = env
                 .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
                 .l()?;
-            let name = env.new_string("network.me55.app.MessageNotifications")?;
+            let name = env.new_string(format!("network.me55.app.{class}"))?;
             let class: JClass = env
                 .call_method(
                     &loader,
@@ -41,13 +50,15 @@ fn post(chat: &str) -> anyhow::Result<()> {
                 )?
                 .l()?
                 .into();
-            let chat: JObject = env.new_string(chat)?.into();
-            env.call_static_method(
-                class,
-                "post",
-                "(Landroid/content/Context;Ljava/lang/String;)V",
-                &[JValue::Object(context), JValue::Object(&chat)],
-            )?;
+            let text: JObject = env.new_string(text)?.into();
+            let mut args = vec![JValue::Object(context), JValue::Object(&text)];
+            let signature = if let Some(id) = id {
+                args.push(JValue::Long(id));
+                "(Landroid/content/Context;Ljava/lang/String;J)V"
+            } else {
+                "(Landroid/content/Context;Ljava/lang/String;)V"
+            };
+            env.call_static_method(class, method, signature, &args)?;
             Ok(())
         })();
         if env.exception_check().unwrap_or(false) {

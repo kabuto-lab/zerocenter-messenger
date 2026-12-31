@@ -71,6 +71,11 @@
             </intent-filter>
         </receiver>
 
+        <!-- "Stop" in the notification of a voice message played aloud. -->
+        <receiver
+            android:name=".VoiceAloudStop"
+            android:exported="false" />
+
         <provider
           android:name="androidx.core.content.FileProvider"
           android:authorities="${applicationId}.fileprovider"

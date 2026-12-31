@@ -91,6 +91,13 @@ class BackgroundBridge(private val activity: MainActivity) {
         return true
     }
 
+    /** Voice messages of this contact play by themselves, see [VoiceAloud]. */
+    @JavascriptInterface
+    fun voiceAloud(peer: String?): Boolean = peer != null && VoiceAloud.enabled(activity, peer)
+
+    @JavascriptInterface
+    fun setVoiceAloud(peer: String?, on: Boolean): Boolean = peer != null && VoiceAloud.set(activity, peer, on)
+
     @JavascriptInterface
     fun askBattery() = activity.runOnUiThread { AlwaysOn.askBattery(activity) }
 }

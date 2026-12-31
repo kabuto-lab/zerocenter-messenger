@@ -124,6 +124,12 @@ async fn parts_travel_through_the_ratchet_and_only_the_whole_recording_is_announ
     assert!(heard.try_recv().is_err());
     assert!(receive(&mut b, ap, &first).is_applied());
     assert!(matches!(heard.try_recv(), Ok(GuiEvent::DmReceived { .. })));
+    // Android plays this one aloud, so it has to be the recording just completed.
+    let Ok(GuiEvent::VoiceReceived { peer, voice_id }) = heard.try_recv() else {
+        panic!("no voice event");
+    };
+    assert_eq!(peer, ap.to_base58());
+    assert!(b.query_voice_blob(voice_id).unwrap().bytes == file);
     assert!(receive(&mut b, ap, &first).is_applied());
     assert!(heard.try_recv().is_err(), "announced twice");
     let row = store(&b)

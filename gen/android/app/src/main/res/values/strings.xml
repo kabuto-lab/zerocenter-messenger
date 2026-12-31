@@ -8,6 +8,10 @@
     <string name="new_group_message">Новое сообщение в группе</string>
     <string name="channel_messages">Сообщения</string>
     <string name="channel_messages_description">Новые сообщения, без текста и имени</string>
+    <string name="channel_aloud">Голосовые вслух</string>
+    <string name="channel_aloud_description">Видно, пока играет голосовое от контакта, которому вы это разрешили</string>
+    <string name="aloud_playing">Играет голосовое сообщение</string>
+    <string name="aloud_stop">Остановить</string>
     <string name="channel_running">Работа в фоне</string>
     <string name="channel_running_description">Видно, пока ME55 на связи: при открытом приложении и до 10 минут после, а в режиме "Всегда на связи" постоянно</string>
     <string name="service_starting">Запускается</string>

@@ -178,6 +178,18 @@ const tests = {
     await ui.click('[data-action=confirm-always-on]'); assert.deepEqual(asked, ['settings', true]); assert.match(ui.pane(), /экономит батарею/); await ui.click('[data-action=android-battery]');
     background.batteryUnrestricted = true; ui.run('refreshSettings()'); assert.match(ui.pane(), /обычно приходят сразу/); await ui.click('[data-action=toggle-always-on]'); assert.deepEqual(asked, ['settings', true, 'battery', false]);
   },
+  async 'Android: voice messages aloud, for one contact and only after consent'() {
+    const ui = await start({status: {platform: 'android'}}), aloud = new Set(), background = {v: 1, alwaysOn: false, batteryUnrestricted: true};
+    const row = async id => { await ui.open(`d:${id}`); await ui.run("action('chat-info')"); return ui.$('#sheet-content [data-action=toggle-voice-aloud]'); };
+    assert.equal(await row('anna'), null, 'no such thing on Windows');
+    ui.context.window.ME55Background = {status: () => JSON.stringify(background), setAlwaysOn: on => { background.alwaysOn = on; return true; }, voiceAloud: id => aloud.has(id), setVoiceAloud: (id, on) => { aloud[on ? 'add' : 'delete'](id); return true; }};
+    assert.equal((await row('anna')).getAttribute('aria-pressed'), 'false');
+    await ui.click('#sheet-content [data-action=toggle-voice-aloud]'); assert.equal(aloud.size, 0); assert.match(ui.sheet(), /услышат все.*круглые сутки/);
+    await ui.click('[data-action=confirm-voice-aloud]'); assert.deepEqual([...aloud], ['anna']); assert.ok(background.alwaysOn); assert.match(ui.sheet(), /даже на заблокированном/);
+    assert.equal((await row('boris')).getAttribute('aria-pressed'), 'false');
+    background.alwaysOn = false; assert.match((await row('anna')).textContent, /с опозданием/);
+    await ui.click('#sheet-content [data-action=toggle-voice-aloud]'); assert.equal(aloud.size, 0);
+  },
   async 'a peer that went back to the old format is named'() {
     const ui = await start({contacts: [{peer_id: 'anna', alias: 'Анна', verification: 'unverified', format_withdrawn: true}, {peer_id: 'boris', alias: 'Борис', verification: 'unverified', format_withdrawn: false}]});
     await ui.open('d:anna'); await ui.run("action('chat-info')"); assert.match(ui.$('#format-withdrawn').textContent, /старый формат/); await ui.open('d:boris'); await ui.run("action('chat-info')"); assert.equal(ui.$('#format-withdrawn'), null);

@@ -209,6 +209,10 @@ pub enum GuiEvent {
     /// A part of our own recording was handed over. `client_id` is 32 hex
     /// digits, `voice_id` the local key from [`super::voice_api::VoiceDto`].
     VoiceProgress { client_id: String, voice_id: String, sent_parts: u32, total_parts: u32 },
+    /// A direct recording from `peer` is complete. Follows its `DmReceived`,
+    /// for Android, which can play it aloud with no page. `voice_id` is the
+    /// local key of [`NodeCommand::QueryVoiceBlob`].
+    VoiceReceived { peer: String, voice_id: i64 },
 }
 
 /// Inputs that travel only on the first message of a fresh session:
