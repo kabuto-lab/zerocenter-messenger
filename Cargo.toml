@@ -1,6 +1,6 @@
 [package]
 name = "ME55-messenger"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 edition = "2021"
 authors = ["ME55 Team"]
 description = "Censorship-Resistant, Zero-Trust, Leaderless P2P Messenger"
