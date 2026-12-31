@@ -58,6 +58,15 @@ const {harness}=require('./ui_transport.cjs');
   h.context.voiceMessage.expires_at=now-1;h.context.voiceMessage.voice.delivery={state:'failed'};
   assert.doesNotMatch(h.run('messageDelivery(voiceMessage)'),/<button/);
 
+  // Contacts without a name differ only by the end of the ID.
+  const unnamed=await harness(),ids=['12D3KooW'+'a'.repeat(39)+'Xy7Qz','12D3KooW'+'a'.repeat(39)+'pR4tK'];
+  unnamed.handlers.get_contacts=()=>[...ids.map(peer_id=>({peer_id,last_incoming_id:0})),{peer_id:ids[0].replace('Xy7Qz','named'),alias:'Анна',last_incoming_id:0}];
+  await unnamed.run('sync()');
+  assert.equal(unnamed.state().contacts.map(c=>c.name).join(),'…Xy7Qz,…pR4tK,Анна');
+  assert.equal(unnamed.state().contacts.map(c=>unnamed.run(`initial('${c.name}')`)).join(),'X,P,А');
+  assert.equal(unnamed.run("personName('12D3KooWstranger12345')"),'…12345');
+  assert.equal(unnamed.run("shortId('friend')"),'friend');
+
   const state=h.state();
   state.contacts=[{key:'d:friend',id:'friend',name:'Friend',group:false}];
   state.selected='d:friend';

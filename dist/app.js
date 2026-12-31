@@ -33,11 +33,12 @@ function allChats(){return[...state.contacts,...state.groups];}
 function chatByKey(key){return allChats().find(c=>c.key===key);}
 function currentChat(){return chatByKey(state.selected);}
 function initial(name){
-  const t=String(name||'').trim();
+  const t=String(name||'').replace(/^…/,'').trim();
   if(!t||t==='Без имени'||t==='Мой профиль')return '?';
   return Array.from(t)[0]?.toLocaleUpperCase()||'?';
 }
-function shortId(id){return id.length>14?id.slice(0,12)+'…':id;}
+// Every ID starts with the same 12D3KooW, only its end tells contacts apart.
+function shortId(id){return id.length>14?'…'+id.slice(-5):id;}
 function personName(id){return state.contacts.find(c=>c.id===id)?.name||shortId(id);}
 function timeText(timestamp){
   if(!timestamp)return'';
